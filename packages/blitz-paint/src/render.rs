@@ -109,8 +109,8 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// Nodes that can paint on each page, used to skip whole off-page subtrees.
     page_paint_membership: Option<Arc<PagePaintMembership>>,
     /// Boxes on the path from the root to a paged margin note. Their content
-    /// boxes clip the flow at fragment boundaries, but a margin note lives
-    /// outside that flow in the page margin.
+    /// boxes clip the flow at fragment boundaries; the note is separately
+    /// clipped to its page's content area.
     margin_note_ancestors: HashSet<NodeId>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
@@ -300,9 +300,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         page.right as f64 * self.scale + self.initial_x,
                         page.bottom as f64 * self.scale + self.initial_y,
                     );
-                    // A page's margin belongs to the page, not to the flow's content
-                    // area: margin notes are laid out there. Clip to the paper while
-                    // still cutting boxes to the content fragment below.
+                    // Clip the page to its paper. The flow and margin notes are
+                    // constrained separately to the page area inside this sheet.
                     let paper_rect = if let Some(size) = self.dom.page_box_size() {
                         let (left, top) = match plan.axis {
                             FlowAxis::X => (index as f32 * size.width, 0.0),
@@ -968,8 +967,8 @@ struct ElementCx<'dom, 'a> {
     /// against (see [`ElementCx::local_cull_rect`]).
     clip_rect: Rect,
     /// The page's content band for an inline root that also paints margin
-    /// notes. Ordinary text and inline notes stay inside this clip; the margin
-    /// notes themselves keep painting on the paper.
+    /// notes. Ordinary text, inline notes, and margin notes stay inside this
+    /// clip; the sheet's outer margin is not a note area.
     page_content_clip: Option<Rect>,
     /// Whether the caller already placed this box in one of its fragmentainers. A page sequence
     /// is cut by [`BlitzDomPainter::paint_scene`] and a column box by
@@ -1726,6 +1725,9 @@ impl ElementCx<'_, '_> {
                             f64::from(group.inline_dx) * self.scale,
                             f64::from(group.inline_dy) * self.scale,
                         ));
+                    if let Some(clip) = self.page_content_clip {
+                        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+                    }
                     crate::text::stroke_margin_note_group(
                         scene,
                         group,
@@ -1742,6 +1744,9 @@ impl ElementCx<'_, '_> {
                             .and_then(|ranges| ranges.first().copied()),
                         &mut draw_text_context,
                     );
+                    if self.page_content_clip.is_some() {
+                        scene.pop_layer();
+                    }
                 } else {
                     for fragment in &group.page_fragments {
                         if self
@@ -1755,6 +1760,9 @@ impl ElementCx<'_, '_> {
                                 f64::from(group.inline_dx) * self.scale,
                                 f64::from(group.inline_dy) * self.scale,
                             ));
+                        if let Some(clip) = self.page_content_clip {
+                            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
+                        }
                         crate::text::stroke_margin_note_group(
                             scene,
                             group,
@@ -1771,6 +1779,9 @@ impl ElementCx<'_, '_> {
                                 .and_then(|ranges| ranges.first().copied()),
                             &mut draw_text_context,
                         );
+                        if self.page_content_clip.is_some() {
+                            scene.pop_layer();
+                        }
                     }
                 }
             }

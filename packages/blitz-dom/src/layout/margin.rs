@@ -501,9 +501,9 @@ fn line_block_extents(group: &MarginNoteGroup, scale: f32) -> Vec<(f32, f32)> {
 /// Slice each placed note into page-local fragments at complete line boundaries.
 ///
 /// The note is shaped and broken once in continuous coordinates. A page break
-/// only chooses a range of those lines and translates it to the next page's
-/// margin; it never re-breaks the note, so a long margin note costs one text
-/// layout regardless of how many pages it spans.
+/// only chooses a range of those lines and translates it to the same-side note
+/// band within the next page's area; it never re-breaks the note, so a long
+/// margin note costs one text layout regardless of how many pages it spans.
 fn paginate_margin_groups(plan: Option<&BreakPlan>, scale: f32, groups: &mut [PlacedGroup]) {
     let Some(plan) = plan else {
         return;
@@ -563,6 +563,13 @@ fn paginate_margin_groups(plan: Option<&BreakPlan>, scale: f32, groups: &mut [Pl
                 if start_local + extent + end_inset <= page_depth + 0.01 {
                     end += 1;
                 } else if end == line_cursor {
+                    if band_index + 1 < plan.bands.len() {
+                        // Keep a line box intact: if it cannot fit in the
+                        // remaining page area, leave it for the next page.
+                        break;
+                    }
+                    // There is no later page band. Preserve the indivisible
+                    // tail line and let normal page overflow clipping apply.
                     end += 1;
                     break;
                 } else {
@@ -570,7 +577,7 @@ fn paginate_margin_groups(plan: Option<&BreakPlan>, scale: f32, groups: &mut [Pl
                 }
             }
             if end == line_cursor {
-                break;
+                continue;
             }
 
             let last = end == lines.len();
