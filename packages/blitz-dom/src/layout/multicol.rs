@@ -165,33 +165,6 @@ fn record_table_fragments(
     }
 }
 
-fn subtree_uses_vertical_axis(doc: &crate::BaseDocument, node_id: crate::NodeId) -> bool {
-    let node = &doc.nodes[node_id];
-    if node.flags.is_table_root() || node.taffy_position() == taffy::Position::Absolute {
-        return true;
-    }
-    if node.primary_styles().is_some_and(|styles| {
-        let display = styles.clone_display();
-        display.outside() == DisplayOutside::InternalTable
-            || matches!(
-                display.inside(),
-                DisplayInside::Table
-                    | DisplayInside::TableCell
-                    | DisplayInside::TableRow
-                    | DisplayInside::TableRowGroup
-                    | DisplayInside::TableHeaderGroup
-                    | DisplayInside::TableFooterGroup
-                    | DisplayInside::TableColumn
-                    | DisplayInside::TableColumnGroup
-            )
-    }) {
-        return true;
-    }
-    node.children
-        .iter()
-        .any(|&child| subtree_uses_vertical_axis(doc, child))
-}
-
 impl LayoutPassState<'_> {
     /// Lay out a multi-column container; see the module docs.
     ///
@@ -233,6 +206,7 @@ impl LayoutPassState<'_> {
             intrinsic_width,
             vertical,
             vertical_rl,
+            page_depth,
         ) = {
             let node = &self.nodes[dom_id];
             let Some(styles) = node.primary_styles() else {
@@ -253,9 +227,10 @@ impl LayoutPassState<'_> {
             // left"), which is the used count dividing a stretched width too, not only a
             // shrink-to-fit one.
             use style::values::computed::Size as ComputedSize;
-            let auto_width = matches!(styles.clone_width(), ComputedSize::Auto);
+            let inline_size = styles.content_inline_size();
+            let auto_width = matches!(inline_size, ComputedSize::Auto);
             let intrinsic_width = matches!(
-                styles.clone_width(),
+                inline_size,
                 ComputedSize::FitContent
                     | ComputedSize::FitContentFunction(_)
                     | ComputedSize::MinContent
@@ -274,36 +249,38 @@ impl LayoutPassState<'_> {
                 top: padding.top + border.top,
                 bottom: padding.bottom + border.bottom,
             };
-            let decorated_box = padding.left + padding.right + padding.top + padding.bottom > 0.0;
-            let vertical = node.writing_mode().is_vertical()
-                && (decorated_box || subtree_uses_vertical_axis(self, dom_id));
+            // A multi-column container's own writing mode defines the axes its columns use,
+            // even when its children are only text and the box has no decoration.
+            let vertical = node.writing_mode().is_vertical();
             let vertical_rl = node.writing_mode().is_vertical_rl();
-            // Two different heights are asked for below, and under `box-sizing: content-box` — the
-            // default — they are not the same number: the height the author wrote is the **content**
-            // box, while the block algorithm is handed a **border box**, exactly as the width below
-            // is handed `columns.width + insets`. Taking the authored height for the border box
-            // measured a bordered container 10px short of its own `height: 200px`, and every
-            // percentage inside it asked for 190 (`multicol-span-all-children-height-002/-003`, whose
-            // references write that very height as 200px).
-            let authored = style_height(&styles, inputs);
+            let inline_insets = insets.left + insets.right;
+            let block_insets = insets.top + insets.bottom;
+            let authored = style_block_size(&styles, inputs);
             let outer = match styles.get_position().box_sizing {
                 style::computed_values::box_sizing::T::BorderBox => authored,
-                _ => authored.map(|height| height + insets.top + insets.bottom),
+                _ => authored.map(|size| size + block_insets),
             };
-            let content_width = if vertical {
-                authored
-                    .map(|height| (height - insets.top - insets.bottom).max(0.0))
-                    .unwrap_or(available_width)
-            } else {
-                (available_width - insets.left - insets.right).max(0.0)
+            let authored_inline = style_inline_size(&styles, inputs);
+            let inline_outer = match styles.get_position().box_sizing {
+                style::computed_values::box_sizing::T::BorderBox => authored_inline,
+                _ => authored_inline.map(|size| size + inline_insets),
             };
+            let content_width = inline_outer
+                .map(|size| (size - inline_insets).max(0.0))
+                .unwrap_or_else(|| (available_width - inline_insets).max(0.0));
             let columns = Columns::measure(&styles, content_width, parent_width);
-            let definite = if vertical {
-                style_width(&styles, inputs)
-                    .map(|width| (width - insets.left - insets.right).max(0.0))
-            } else {
-                outer.map(|height| (height - insets.top - insets.bottom).max(0.0))
-            };
+            let definite = outer.map(|size| (size - block_insets).max(0.0));
+            // In print, a multicol container is fragmented inside the page area. Preserve that
+            // block-size as the depth of each column so a row of columns belongs to one page.
+            let page_depth = self.page_box.as_ref().map(|page| {
+                let area = page.area();
+                let available = match inputs.available_space.height {
+                    AvailableSpace::Definite(height) => height,
+                    _ if vertical => area.width,
+                    _ => area.height,
+                };
+                (available - block_insets).max(1.0)
+            });
             (
                 columns,
                 insets,
@@ -315,8 +292,10 @@ impl LayoutPassState<'_> {
                 intrinsic_width,
                 vertical,
                 vertical_rl,
+                page_depth,
             )
         };
+        let column_limit = definite.or(page_depth);
         let definite_width = if intrinsic_width {
             None
         } else {
@@ -359,18 +338,14 @@ impl LayoutPassState<'_> {
             columns.width = one;
             content_width = one;
         }
-        let flow_depth = if vertical {
-            definite.unwrap_or(columns.width)
-        } else {
-            columns.width
-        };
+        let column_inline_size = columns.width + insets.left + insets.right;
         let narrow = LayoutInput {
             known_dimensions: Size {
-                width: Some(flow_depth + insets.left + insets.right),
+                width: Some(column_inline_size),
                 height: outer,
             },
             available_space: Size {
-                width: AvailableSpace::Definite(flow_depth + insets.left + insets.right),
+                width: AvailableSpace::Definite(column_inline_size),
                 height: match outer {
                     Some(height) => AvailableSpace::Definite(height),
                     None => AvailableSpace::MaxContent,
@@ -399,29 +374,28 @@ impl LayoutPassState<'_> {
             self.remeasure_spanners(dom_id, content_width, columns.width, definite);
         }
 
-        let flow_height = if vertical {
-            (flow.size.width - insets.left - insets.right).max(0.0)
-        } else {
-            (flow.size.height - insets.top - insets.bottom).max(0.0)
-        };
+        // Taffy measures in the container's logical axes: width is inline and height is block
+        // for both horizontal and vertical writing modes. `FlowAxis` below is the physical axis
+        // used by painting, so a vertical flow maps this block depth to physical x there.
+        let flow_height = (flow.size.height - insets.top - insets.bottom).max(0.0);
         let axis = if vertical {
             FlowAxis::X
         } else {
             FlowAxis::Y
         };
-        let flow_measure = if vertical_rl {
-            insets.left + definite.unwrap_or(columns.width)
-        } else {
-            0.0
-        };
         let (edges, units, spans, extent) = edges_of(
             &*self,
             dom_id,
             columns.width,
-            axis,
-            vertical_rl,
-            flow_measure,
-            if columns.sequential { definite } else { None },
+            FlowAxis::Y,
+            vertical,
+            false,
+            0.0,
+            if columns.sequential {
+                column_limit
+            } else {
+                None
+            },
         );
         // The pass knows where the flow ends: its own height. `extent` only sees the blocks of the
         // flow, and a column of text has none — its lines are the container's own. A definite
@@ -429,7 +403,7 @@ impl LayoutPassState<'_> {
         // instead of disappearing.
         let overflow_height = if columns.sequential {
             if vertical {
-                (flow.scrollable_overflow_rect.right - insets.left).max(0.0)
+                (flow.scrollable_overflow_rect.bottom - insets.top).max(0.0)
             } else if edges.len() <= columns.count && has_line_content(&*self, dom_id) {
                 (flow.scrollable_overflow_rect.bottom - insets.top).max(0.0)
             } else {
@@ -451,9 +425,9 @@ impl LayoutPassState<'_> {
         // shortest columns that hold the flow, and Chrome measures a 300px flow in a 200px-tall
         // two-column box as two columns of 150px — the container keeps its own 200px box. Filling
         // sequentially (`column-fill: auto`) instead fills the height the author gave.
-        let (bands, height) = if spanned {
+        let (bands, height, page_rows) = if spanned {
             let segments = self.segments(dom_id, content_width);
-            self.spanner_bands(
+            let (bands, height) = self.spanner_bands(
                 &segments,
                 &edges,
                 &units,
@@ -463,9 +437,10 @@ impl LayoutPassState<'_> {
                 content_width,
                 definite,
                 flow_end,
-            )
+            );
+            (bands, height, 1)
         } else {
-            let height = match definite {
+            let height = match column_limit {
                 Some(limit) if columns.sequential => limit,
                 Some(limit) => limit.min(balance(&edges, &units, &spans, flow_end, columns.count)),
                 None if columns.sequential => flow_height,
@@ -475,25 +450,41 @@ impl LayoutPassState<'_> {
             // multicol box's outer edge. Starting at zero would otherwise take
             // the table's own start edge as a break and print a padding-only
             // fragment before it.
-            let flow_start = if vertical {
-                insets.left
+            // `edges_of` reads the Taffy axes, where the block-start inset is always top.
+            let flow_start = insets.top;
+            let cut = cut_bands(&edges, &units, &spans, flow_start, height, columns.width, flow_end);
+            let page_rows = if let Some(_) = page_depth {
+                cut.len().max(1).div_ceil(columns.count.max(1))
             } else {
-                insets.top
+                1
             };
-            let bands: ThinVec<_> =
-                cut_bands(&edges, &units, &spans, flow_start, height, columns.width, flow_end)
+            let bands: ThinVec<_> = cut
                     .into_iter()
                     .enumerate()
                     .map(|(index, mut band)| {
+                        let (row, slot) = if page_depth.is_some() {
+                            (index / columns.count.max(1), index % columns.count.max(1))
+                        } else {
+                            (0, index)
+                        };
+                        let page_offset = page_depth.unwrap_or(0.0) * row as f32;
                         band.origin = if vertical {
                             taffy::Point {
-                                x: insets.left,
-                                y: insets.top + index as f32 * (columns.width + columns.gap),
+                                // Each page row gets a page-width block band; the two columns in
+                                // that row advance along the vertical inline axis.
+                                x: if vertical_rl {
+                                    page_rows as f32 * page_depth.unwrap_or(height)
+                                        - (row as f32 + 1.0) * page_depth.unwrap_or(height)
+                                        + insets.bottom
+                                } else {
+                                    insets.top + page_offset
+                                },
+                                y: insets.left + slot as f32 * (columns.width + columns.gap),
                             }
                         } else {
                             taffy::Point {
-                                x: insets.left + index as f32 * (columns.width + columns.gap),
-                                y: insets.top,
+                                x: insets.left + slot as f32 * (columns.width + columns.gap),
+                                y: insets.top + page_offset,
                             }
                         };
                         // Chrome measures a column rule by the fragmentainer's own depth: a container
@@ -503,7 +494,7 @@ impl LayoutPassState<'_> {
                         band
                     })
                     .collect();
-            (bands, height)
+            (bands, height, page_rows)
         };
 
         record_table_fragments(&*self, dom_id, &bands, axis);
@@ -569,6 +560,13 @@ impl LayoutPassState<'_> {
         } else {
             used
         };
+        // A paged multicol container has one row of columns per page. Its own
+        // block size spans those page rows so the outer page planner can emit
+        // the matching number of pages.
+        let output_block_depth = match (page_depth, spanned) {
+            (Some(depth), false) => page_rows as f32 * depth,
+            _ => definite.unwrap_or(height),
+        };
 
         // A box of definite width that balanced into fewer columns than it named has to be measured
         // again, because the columns it now uses are wider and its content reflows in them: cutting
@@ -612,7 +610,11 @@ impl LayoutPassState<'_> {
             bands,
             // A column sequence is cut along its own block axis.
             reversed: vertical_rl,
-            measure: flow_measure,
+            measure: if vertical_rl {
+                insets.bottom + output_block_depth
+            } else {
+                0.0
+            },
             depth: if vertical_rl {
                 definite.unwrap_or(height)
             } else {
@@ -621,7 +623,7 @@ impl LayoutPassState<'_> {
             flow_end: if vertical_rl { flow_end } else { 0.0 },
             // The flow was measured at one column's width inside this container's content box, so its
             // children begin at the container's own cross inset and the bands must not add it twice.
-            cross_start: if vertical { insets.top } else { insets.left },
+            cross_start: insets.left,
         }));
 
         // The container is as tall as one column, not as tall as the flow it was cut from —
@@ -629,9 +631,7 @@ impl LayoutPassState<'_> {
         // spanner is as tall as all of its runs together.
         LayoutOutput {
             size: Size {
-                width: if vertical {
-                    definite.unwrap_or(height) + insets.left + insets.right
-                } else if definite_width.is_some() {
+                width: if definite_width.is_some() {
                     available_width
                 } else {
                     // As wide as the columns its content filled, with the room between them.
@@ -641,15 +641,7 @@ impl LayoutPassState<'_> {
                         + insets.left
                         + insets.right
                 },
-                height: if vertical {
-                    let reported = reported as f32;
-                    columns.width * reported
-                        + columns.gap * (reported - 1.0).max(0.0)
-                        + insets.top
-                        + insets.bottom
-                } else {
-                    definite.unwrap_or(height) + insets.top + insets.bottom
-                },
+                height: output_block_depth + insets.top + insets.bottom,
             },
             ..flow
         }
@@ -1006,24 +998,27 @@ struct Segment {
     spanned: bool,
 }
 
-/// The height the author gave the container, in CSS pixels.
-fn style_height(styles: &ComputedValues, inputs: LayoutInput) -> Option<f32> {
-    let basis = inputs.parent_size.height.unwrap_or(0.0);
-    let height = match styles.clone_height() {
+/// A logical size the author gave the container, in CSS pixels.
+fn style_size(size: &style::values::computed::Size, basis: f32) -> Option<f32> {
+    let size = match size {
         style::values::computed::Size::LengthPercentage(value) => resolve(&value.0, basis)?,
         _ => return None,
     };
-    (height > 0.0).then_some(height)
+    (size > 0.0).then_some(size)
 }
 
-/// The width the author gave the container, in CSS pixels.
-fn style_width(styles: &ComputedValues, inputs: LayoutInput) -> Option<f32> {
-    let basis = inputs.parent_size.width.unwrap_or(0.0);
-    let width = match styles.clone_width() {
-        style::values::computed::Size::LengthPercentage(value) => resolve(&value.0, basis)?,
-        _ => return None,
-    };
-    (width > 0.0).then_some(width)
+fn style_inline_size(styles: &ComputedValues, inputs: LayoutInput) -> Option<f32> {
+    style_size(
+        styles.content_inline_size(),
+        inputs.parent_size.width.unwrap_or(0.0),
+    )
+}
+
+fn style_block_size(styles: &ComputedValues, inputs: LayoutInput) -> Option<f32> {
+    style_size(
+        styles.content_block_size(),
+        inputs.parent_size.height.unwrap_or(0.0),
+    )
 }
 
 /// The shortest column height, measured at a legal break point, that holds the flow in `count`

@@ -139,25 +139,22 @@
 //!
 //! - **Vertical multicol** is what `gecko/css-break/vertical-wm-001/-002` (7320px, 2720px) ask for.
 //!   Their markup is `div.col.vl`: the **columned box is itself** `vertical-lr`, with
-//!   `block-size: 90px` and `inline-size: 140px`. Measured off the frame, its border box comes out
-//!   142px in *both* axes — `inline-size` became the width as well as the height, and `block-size`,
-//!   the depth a vertical flow's columns would be cut from, was never applied. So the first thing to
-//!   transpose is the container's own measure in [`multicol`](super::multicol), ahead of any question
-//!   about band axes. The logical properties *inside* that box already follow the writing mode (its
-//!   25px `border-block-start` is a vertical bar, 40px in from the edge), which is why the pair reads
-//!   as "the columns are wrong" rather than "vertical text is broken".
+//!   `block-size: 90px` and `inline-size: 140px`. Its border box is 92px wide and 142px tall: the
+//!   vertical container's inline and block sizes must stay in Taffy's logical axes through the
+//!   column measure and the returned layout size. The logical properties *inside* that box already
+//!   follow the writing mode (its 25px `border-block-start` is a vertical bar, 40px in from the edge),
+//!   which is why the pair reads as "the columns are wrong" rather than "vertical text is broken".
 //! - **The orthogonal island** — a horizontal subtree in a vertical flow, or its mirror — is the walk's
 //!   `foreign_axis`: [`edges_of`] asks each child whether its block axis is the one this plan reads,
 //!   and when it is not, the child becomes a single [`Unit::whole`] with no break point inside it.
 //!   Right for a page name, unfinished for a nested flow that should go on breaking; the plan holds
 //!   one axis for the whole tree, so the change is a per-level axis.
 //!
-//! Each is pinned by its own canvas probe, and each probe asserts what happens **today**, so neither
-//! can be quietly edited to match a change in the other:
-//! `a_vertical_columned_box_still_measures_itself_horizontally` (the 142px-in-both-axes measure) and
+//! Each is pinned by its own canvas probe, so neither can be quietly edited to match a change in the
+//! other: `a_vertical_columned_box_measures_its_logical_axes` (the 92px-by-142px border box) and
 //! `an_orthogonal_island_is_held_whole_by_the_parent` (ink stops at y 60 in column two, column one's
-//! remaining 40px empty). The first fails when the columned box is measured on its own axes; the
-//! second, when the island stops being whole.
+//! remaining 40px empty). The first checks the columned box's own axes; the second pins the current
+//! behavior for a nested orthogonal island.
 
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
@@ -244,15 +241,6 @@ impl FlowAxis {
         }
     }
 
-    /// The axis the flow runs against, given the box's own writing mode: a vertical writing mode
-    /// blocks along x. Horizontal flows are the only ones cut today.
-    pub(crate) fn of(vertical: bool) -> Self {
-        if vertical {
-            FlowAxis::X
-        } else {
-            FlowAxis::Y
-        }
-    }
 }
 
 /// What a position in the flow is worth as a place to cut.
@@ -1530,10 +1518,12 @@ struct Planner<'a> {
     /// Read the unrounded layout rather than the rounded one: a column asks for its flow's break
     /// points while layout is still running, before anything has been rounded.
     unrounded: bool,
-    /// The axis the flow runs along: see [`FlowAxis::along`]. Only [`FlowAxis::Y`] is cut today; the
-    /// walk already measures through this field so that a vertical document has one place left to
-    /// settle rather than a coordinate convention repeated through the file.
+    /// The axis the flow runs along: see [`FlowAxis::along`]. Page planning reads physical layouts;
+    /// a multicol pass reads Taffy's unrounded layouts in the container's logical axes.
     axis: FlowAxis,
+    /// Whether the flow's own writing mode is vertical. During a multicol pass its logical block
+    /// axis is Taffy's y axis, while painting places its bands along physical x.
+    vertical_flow: bool,
     /// Whether the flow runs against the axis (`vertical-rl`), and the far edge its coordinates count
     /// from. A horizontal flow sets neither.
     reversed: bool,
@@ -1760,7 +1750,7 @@ impl<'a> Planner<'a> {
             // they were along this axis is what put a nested page name at the wrong place
             // (`page-name-orthogonal-writing-001/-003-print`).
             #[cfg(feature = "writing-mode")]
-            let foreign_axis = FlowAxis::of(child.writing_mode().is_vertical()) != self.axis;
+            let foreign_axis = child.writing_mode().is_vertical() != self.vertical_flow;
             #[cfg(not(feature = "writing-mode"))]
             let foreign_axis = false;
             let breakable_inside = breakable
@@ -2019,6 +2009,10 @@ impl<'a> Planner<'a> {
         let physical = node.absolute_position(0.0, 0.0);
         let content_left = physical.x + layout.border.left + layout.padding.left;
         let content_top = physical.y + layout.border.top + layout.padding.top;
+        if self.unrounded && self.vertical_flow {
+            // A multicol pass walks the vertical flow in Taffy's logical block axis.
+            return top + text.block_offset;
+        }
         match (self.axis, self.reversed, text.vertical_text) {
             (FlowAxis::Y, _, None) => content_top + text.block_offset,
             (FlowAxis::X, true, Some(vertical)) if vertical.block_axis_starts_at_right => {
@@ -2586,6 +2580,7 @@ pub(crate) fn edges_of(
     container_id: crate::NodeId,
     basis: f32,
     axis: FlowAxis,
+    vertical_flow: bool,
     reversed: bool,
     measure: f32,
     fragmentainer_depth: Option<f32>,
@@ -2594,6 +2589,7 @@ pub(crate) fn edges_of(
         doc,
         unrounded: true,
         axis,
+        vertical_flow,
         // A column sequence is measured along its own block axis and direction.
         reversed,
         measure,
@@ -2936,6 +2932,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         doc,
         unrounded: false,
         axis,
+        vertical_flow: axis == FlowAxis::X,
         reversed,
         measure: flow_measure,
         fragmentainer_depth: Some(depth),
