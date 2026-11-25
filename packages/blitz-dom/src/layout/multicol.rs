@@ -604,6 +604,9 @@ impl LayoutPassState<'_> {
             return self.compute_multicol_layout(node_id, inputs, block_ctx, Some(used));
         }
 
+        // A paged container laid its columns out one page row per sheet; the rows, and so the
+        // sheets, start at the container's own block-start content edge.
+        let page_rows_depth = page_depth.filter(|_| !spanned);
         self.nodes[dom_id].break_plan = Some(Box::new(BreakPlan {
             axis,
             stride: columns.width + columns.gap,
@@ -615,12 +618,18 @@ impl LayoutPassState<'_> {
             } else {
                 0.0
             },
+            // The fragmentainer a reversed column is right-aligned inside is the page row when the
+            // container is paged, not the balanced height its content happened to fill: a column
+            // shorter than its page row still enters at the row's far edge, and taking the
+            // balanced height here slid every band sideways by the difference, so one band's
+            // content spilled into the next one's clip.
             depth: if vertical_rl {
-                definite.unwrap_or(height)
+                page_rows_depth.or(definite).unwrap_or(height)
             } else {
                 0.0
             },
             flow_end: if vertical_rl { flow_end } else { 0.0 },
+            page_depth: page_rows_depth,
             // The flow was measured at one column's width inside this container's content box, so its
             // children begin at the container's own cross inset and the bands must not add it twice.
             cross_start: insets.left,

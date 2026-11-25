@@ -2139,17 +2139,18 @@ impl ElementCx<'_, '_> {
             self.render_node(scene, child_id, transform, clip_rect, Some(frag));
             return;
         }
-        let mut clip = if self.margin_note_ancestors.contains(&child_id) {
-            clip_rect
-        } else {
-            frag.clip_for(
+        // Every child is cut to its fragment, margin-note ancestors included: the note itself is
+        // clipped to the page's content area where it is painted, so it no longer needs the whole
+        // paper. Keeping the paper clip for those ancestors let a page row paint its neighbours'
+        // slices into the sheet's margins.
+        let mut clip = frag
+            .clip_for(
                 bleed,
                 self.scale,
                 cloned || whole_start,
                 cloned || whole_end,
             )
-            .intersect(clip_rect)
-        };
+            .intersect(clip_rect);
         // At an end fragment the clone padding can consume the whole content
         // box. Keep descendants inside the fragment's border box instead of
         // dropping them on the zero-area content edge.

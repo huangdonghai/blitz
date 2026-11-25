@@ -412,6 +412,10 @@ pub struct BreakPlan {
     /// How deep one fragmentainer is along the axis, which is what a reversed flow right-aligns its
     /// content inside.
     pub depth: f32,
+    /// For a multi-column container that lays its columns out one page row per sheet: how deep one
+    /// page row is. The page planner anchors a page sequence on such a container, so the page
+    /// boundaries fall on its row boundaries instead of on the container's position on the paper.
+    pub page_depth: Option<f32>,
     /// Where the flow's content actually stops. The last band is drawn to its fragmentainer's depth,
     /// so without this its content would be measured longer than it is, and every reversed page would
     /// mis-align by exactly the difference.
@@ -888,9 +892,9 @@ fn box_paint_bounds(doc: &BaseDocument, node: &Node) -> Option<(f32, f32, f32, f
         .then_some((left, top, right, bottom))
 }
 
-/// The paper rectangle one page is drawn on. Content may live in its margin
-/// (margin notes), so membership is tested against the paper rather than the
-/// body's narrower fragment clip.
+/// The paper rectangle one page is drawn on. Overflow can remain visible in
+/// the page's outer margin, so membership is tested against the paper rather
+/// than the body's narrower fragment clip.
 fn page_paper_rect(doc: &BaseDocument, plan: &BreakPlan, band: &Band) -> Rect<f32> {
     let Some(page) = doc.page_box.as_ref() else {
         return plan.fragment_rect(band);
@@ -2013,6 +2017,15 @@ impl<'a> Planner<'a> {
             // A multicol pass walks the vertical flow in Taffy's logical block axis.
             return top + text.block_offset;
         }
+        if self.unrounded {
+            // A horizontal multicol pass has the flow's own coordinates in `top`. The box's
+            // absolute position is still the previous pass's — or all zeros — while the narrow
+            // flow is being measured, and taking it recorded every block's lines at that
+            // position: the cutter then saw no legal break inside most paragraphs and could only
+            // cut between blocks, which under-filled every column and carried whole paragraphs to
+            // the next page.
+            return top + layout.border.top + layout.padding.top + text.block_offset;
+        }
         match (self.axis, self.reversed, text.vertical_text) {
             (FlowAxis::Y, _, None) => content_top + text.block_offset,
             (FlowAxis::X, true, Some(vertical)) if vertical.block_axis_starts_at_right => {
@@ -2513,7 +2526,9 @@ pub(crate) fn cut_bands(
         });
         let cut = match forced {
             Some(at) => at,
-            None if content_end <= limit => content_end,
+            // Restatements of the same boundary in floating point can land a fraction of a pixel
+            // apart; content that ends within half a pixel of this fragmentainer's edge ends in it.
+            None if content_end <= limit + 0.5 => content_end,
             None if split_ahead => limit,
             None => match legal {
                 Some(at) => at,
@@ -2524,7 +2539,7 @@ pub(crate) fn cut_bands(
         };
         // The last fragmentainer is a whole page box: content may hang below the flow's own end
         // line (an out-of-flow box does), and the page it belongs to is still printed.
-        let last = cut >= content_end || bands.len() + 1 >= limit_pages;
+        let last = cut >= content_end - 0.5 || bands.len() + 1 >= limit_pages;
         bands.push(Band {
             start: cursor,
             end: if last { cursor + extent } else { cut },
@@ -2972,9 +2987,36 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
     // content is a four-inch abspos box holding eight inches of green prints on the pages the green
     // fills (`monolithic-overflow-027-print`, "four green pages", and `overflowing-block-002-print`,
     // whose abspos content "is printed in two pages").
-    let content_end = planner
+    let mut content_end = planner
         .extent
         .max(anchored_extent(doc, root_id, axis, reversed, flow_measure));
+
+    // A multi-column container that laid its columns out one page row per sheet already knows
+    // where its sheet boundaries are. They start at the container's own block-start content edge,
+    // which its margins (or its parent's) may have left some distance into the paper; cutting
+    // pages from the root's own corner instead put every page boundary that distance off the
+    // rows, so the last line of each row was sliced in half and its top half printed again on the
+    // next sheet. Anchor the page sequence on the rows themselves — the container is one box to
+    // the walk, so there is no legal break inside it to disagree with.
+    let mut page_start = 0.0;
+    let mut page_depth = depth;
+    if let Some((row_start, row_depth)) = page_row_anchor(
+        doc,
+        root_id,
+        axis,
+        reversed,
+        flow_measure,
+        root_layout.location,
+    ) {
+        page_start = row_start;
+        page_depth = row_depth;
+        // Rounding can leave the container's reported block size a fraction of a pixel past its
+        // last row; that is not another sheet.
+        let rows = ((content_end - page_start) / page_depth).round().max(1.0);
+        if content_end <= page_start + rows * page_depth + 1.0 {
+            content_end = page_start + rows * page_depth;
+        }
+    }
 
     /// How far along the flow the boxes anchored to `container` reach, and their own anchored
     /// descendants with them. `measure` is the far edge a reversed flow counts from; unused otherwise.
@@ -3029,7 +3071,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         eprintln!("fragmentation edges ({}): {dump}", doc.base_url());
     }
 
-    let mut bands = planner.bands(0.0, depth, cross, content_end);
+    let mut bands = planner.bands(page_start, page_depth, cross, content_end);
     for (index, band) in bands.iter_mut().enumerate() {
         band.origin = page.area_origin(index, axis);
     }
@@ -3059,10 +3101,65 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         bands,
         reversed,
         measure: flow_measure,
-        depth,
+        depth: page_depth,
+        page_depth: None,
         flow_end: content_end,
         // A page's bands already carry the page's absolute position, and the content laid out into a
         // page starts at that band, so there is nothing to subtract: the shift is the origin itself.
         cross_start: 0.0,
     })
+}
+
+/// Where a page-row grid starts, when the flow's first box is a multi-column container that lays
+/// its columns out one page row per sheet: its block-start edge in the page plan's flow
+/// coordinates, and the depth of one row.
+fn page_row_anchor(
+    doc: &BaseDocument,
+    root_id: NodeId,
+    axis: FlowAxis,
+    reversed: bool,
+    measure: f32,
+    root_location: Point<f32>,
+) -> Option<(f32, f32)> {
+    let children = doc.nodes[root_id].layout_children.borrow();
+    for &child_id in children.as_ref()?.iter() {
+        let child = &doc.nodes[child_id];
+        if child.element_data().is_none() {
+            continue;
+        }
+        let Some(styles) = child.primary_styles() else {
+            continue;
+        };
+        if child.taffy_display() == taffy::Display::None || child.is_out_of_flow() {
+            continue;
+        }
+        let display = styles.clone_display();
+        let in_flow_block = (display.outside() == DisplayOutside::Block || child.is_anonymous())
+            && styles.clone_float() == Float::None
+            && child.taffy_position() == taffy::Position::Static;
+        // Content before the columns means the pages start where the flow does, not at the
+        // columns: a row grid only anchors the sequence when it is what the sequence begins with.
+        if !in_flow_block {
+            return None;
+        }
+        let layout = child.final_layout();
+        // The rows are laid out inside the container's own border and padding, so the first one
+        // starts at its block-start *content* edge, not at the border box.
+        let border_start = match axis {
+            FlowAxis::Y => layout.border.top + layout.padding.top,
+            FlowAxis::X if reversed => layout.border.right + layout.padding.right,
+            FlowAxis::X => layout.border.left + layout.padding.left,
+        };
+        return child
+            .break_plan
+            .as_deref()
+            .and_then(|plan| plan.page_depth)
+            .map(|depth| {
+                (
+                    axis.along(reversed, measure, root_location, &layout) + border_start,
+                    depth,
+                )
+            });
+    }
+    None
 }
