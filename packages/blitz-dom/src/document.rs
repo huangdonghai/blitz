@@ -1417,7 +1417,7 @@ impl BaseDocument {
                 };
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
-            Resource::Font(bytes, overrides) => {
+            Resource::Font(bytes, overrides, face_index) => {
                 let font = Blob::new(Arc::new(bytes));
 
                 // Build a `FontInfoOverride` from the `@font-face` descriptors
@@ -1438,9 +1438,17 @@ impl BaseDocument {
 
                 // TODO: Investigate eliminating double-box
                 let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                global_font_ctx
-                    .collection
-                    .register_fonts(font.clone(), Some(info_override));
+                if let Some(index) = face_index {
+                    global_font_ctx.collection.register_font_face(
+                        font.clone(),
+                        index,
+                        Some(info_override),
+                    );
+                } else {
+                    global_font_ctx
+                        .collection
+                        .register_fonts(font.clone(), Some(info_override));
+                }
 
                 drop(global_font_ctx);
 
@@ -3893,6 +3901,7 @@ mod font_face_override_tests {
                     unicode_ranges: None,
                     font_features: None,
                 },
+                None,
             )),
         };
         document.load_resource(response);
@@ -3913,5 +3922,53 @@ mod font_face_override_tests {
             "registered family should report the CSS-declared name, \
              not the font file's internal `name` table entry",
         );
+    }
+
+    /// A `local()` source that names one face of a collection must register
+    /// that face, not every face in the file.
+    #[test]
+    fn a_local_face_index_selects_one_face() {
+        const ALIAS: &str = "IndexedFamily";
+
+        fn response(face_index: Option<u32>) -> ResourceLoadResponse {
+            ResourceLoadResponse {
+                request_id: 0,
+                node_id: None,
+                resolved_url: Some(String::from("test://indexed-family")),
+                result: Ok(Resource::Font(
+                    blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
+                    FontFaceOverrides {
+                        family_name: Some(String::from(ALIAS)),
+                        weight: Some(400.0),
+                        style: Some(parley::fontique::FontStyle::Normal),
+                        unicode_ranges: None,
+                        font_features: None,
+                    },
+                    face_index,
+                )),
+            }
+        }
+
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        // The bullet font has a single face; an index past it registers
+        // nothing instead of silently falling back to the first face.
+        document.load_resource(response(Some(1)));
+        {
+            let mut ctx = document.font_ctx.lock().unwrap();
+            assert!(ctx.collection.family_id(ALIAS).is_none());
+        }
+
+        document.load_resource(response(Some(0)));
+        let mut ctx = document.font_ctx.lock().unwrap();
+        let family_id = ctx
+            .collection
+            .family_id(ALIAS)
+            .expect("face 0 should be registered under the alias");
+        let family = ctx
+            .collection
+            .family(family_id)
+            .expect("registered family should exist");
+        assert_eq!(family.fonts().len(), 1, "only the named face is registered");
+        assert_eq!(family.fonts()[0].index(), 0);
     }
 }

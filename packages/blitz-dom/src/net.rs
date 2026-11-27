@@ -68,7 +68,10 @@ pub enum Resource {
     Css(DocumentStyleSheet),
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
-    Font(Bytes, FontFaceOverrides),
+    /// Font bytes, the `@font-face` descriptors, and the face index when the
+    /// source names one face of a collection (a `local()` reference); `None`
+    /// registers every face in an ordinary font file.
+    Font(Bytes, FontFaceOverrides, Option<u32>),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
     None,
@@ -379,7 +382,11 @@ impl FontFaceHandler {
             _ => {}
         }
 
-        Ok(Resource::Font(bytes, std::mem::take(&mut self.overrides)))
+        Ok(Resource::Font(
+            bytes,
+            std::mem::take(&mut self.overrides),
+            None,
+        ))
     }
 }
 
@@ -479,6 +486,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                 && overrides.family_name.is_some()
             {
                 let mut bytes = None;
+                let mut face_index = None;
                 {
                     let mut ctx = font_ctx.lock().unwrap();
                     for source in &source_list.0 {
@@ -511,6 +519,10 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         let Some(info) = info else { continue };
                         if let Some(blob) = info.load(Some(&mut ctx.source_cache)) {
                             bytes = Some(blob.as_ref().to_vec());
+                            // The file may be a collection; remember which
+                            // face `local()` named so registration does not
+                            // fall back to the first one.
+                            face_index = Some(info.index());
                             break;
                         }
                     }
@@ -524,7 +536,11 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         request_id: 0,
                         node_id,
                         resolved_url: None,
-                        result: Ok(Resource::Font(Bytes::from(bytes), overrides)),
+                        result: Ok(Resource::Font(
+                            Bytes::from(bytes),
+                            overrides,
+                            face_index,
+                        )),
                     }));
                     return;
                 }
