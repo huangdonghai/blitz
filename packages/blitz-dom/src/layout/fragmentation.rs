@@ -1600,12 +1600,27 @@ impl<'a> Planner<'a> {
             } else {
                 child.final_layout()
             };
-            // A percentage margin resolves against the containing block's inline size; `auto`
-            // resolves to nothing, which is what it means in a block flow.
-            let margin = child
-                .layout_style()
-                .margin()
-                .resolve_or_zero(Some(inline_size), resolve_calc_value);
+            // Where the margin comes from depends on the coordinate space this walk reads.
+            //
+            // A multicol pass walks Taffy's logical block axis, so the style's rect — expressed
+            // in the node's own writing mode — is the space that flow sees: a percentage
+            // resolves against the containing block's inline size, and `auto` resolves to
+            // nothing, which is what it means in a block flow.
+            //
+            // The page plan reads the physical layout, whose `margin` is already transposed out
+            // of the box's own axes. Reading the style rect there instead mixed logical sides
+            // into physical coordinates: on a `vertical-rl` page the physical bottom margin
+            // (CSS `margin-bottom`) arrives as the rect's `right`, which `start_edge` takes as
+            // the room *before* the box, so a break point landed inside the box's own line and
+            // the page cut the line in half.
+            let margin = if self.unrounded {
+                child
+                    .layout_style()
+                    .margin()
+                    .resolve_or_zero(Some(inline_size), resolve_calc_value)
+            } else {
+                layout.margin
+            };
             // Where the box sits along the flow, and how far it reaches — both asked of
             // [`FlowAxis`], so that one place decides what "further along the flow" means. See
             // [`FlowAxis::along`] for the coordinate choice a vertical document has to settle.
@@ -3032,10 +3047,8 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         for &child in hoisted.iter() {
             let node = &doc.nodes[child];
             let layout = node.final_layout();
-            let margin = node
-                .layout_style()
-                .margin()
-                .resolve_or_zero(None, resolve_calc_value);
+            // Physical, like the rest of `final_layout`; see the note in `Planner::walk`.
+            let margin = layout.margin;
             let (start, own, ink) = match axis {
                 FlowAxis::Y => (
                     layout.location.y,
