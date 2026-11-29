@@ -38,12 +38,17 @@ use crate::stylo_to_parley;
 /// `sideways` rotates all of them, `upright` keeps all of them upright, and the initial
 /// `mixed` follows UAX #50.
 #[cfg(feature = "writing-mode")]
-fn set_vertical_advances(
+fn resolve_vertical_advances(
     layout: &mut parley::layout::Layout<crate::node::TextBrush>,
     text: &str,
     orientation: TextOrientation,
+    native: bool,
 ) {
-    layout.set_vertical_advances(text, orientation);
+    if native && layout.vertical_upright_runs() > 0 {
+        layout.apply_vertical_shaping_compatibility(text, orientation);
+    } else {
+        layout.set_vertical_advances(text, orientation);
+    }
 }
 
 #[cfg(feature = "writing-mode")]
@@ -2642,10 +2647,11 @@ impl LayoutPassState<'_> {
             let wm = self.layout_wm_of(node_id);
             inline_layout.layout.set_vertical(wm.is_vertical());
             if wm.is_vertical() {
-                set_vertical_advances(
+                resolve_vertical_advances(
                     &mut inline_layout.layout,
                     &inline_layout.text,
                     text_orientation(wm.is_sideways(), wm.is_upright()),
+                    inline_layout.native_vertical,
                 );
             }
         }
@@ -2722,10 +2728,11 @@ impl LayoutPassState<'_> {
                 let wm = self.layout_wm_of(node_id);
                 inline_layout.layout.set_vertical(wm.is_vertical());
                 if wm.is_vertical() {
-                    set_vertical_advances(
+                    resolve_vertical_advances(
                         &mut inline_layout.layout,
                         &inline_layout.text,
                         text_orientation(wm.is_sideways(), wm.is_upright()),
+                        inline_layout.native_vertical,
                     );
                 }
             }

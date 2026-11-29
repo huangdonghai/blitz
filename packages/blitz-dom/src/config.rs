@@ -66,6 +66,12 @@ pub struct DocumentConfig {
     /// Whether final layout boxes are snapped to integer CSS pixels. Defaults
     /// to `true`; disabling it preserves fractional CSS geometry for rendering.
     pub round_layout: bool,
+    /// Whether upright text in vertical writing modes is shaped top-to-bottom.
+    ///
+    /// Defaults to `true`. Set it to `false` to keep horizontal shaping and
+    /// rebuild the vertical advances from the font afterwards, which is the
+    /// path kept for comparison and for documents that need its exact output.
+    pub vertical_shaping_native: bool,
     /// If set, every sub-resource `Request` blitz-dom creates for this
     /// document will carry this signal. Aborting it cancels every in-flight
     /// fetch tied to this document.
@@ -90,6 +96,7 @@ impl Default for DocumentConfig {
             style_threading: StyleThreading::default(),
             incremental: None,
             round_layout: true,
+            vertical_shaping_native: true,
             abort_signal: None,
             subdocument_depth: 0,
         }

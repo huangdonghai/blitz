@@ -71,6 +71,7 @@ impl BaseDocument {
             style_threading: self.style_threading,
             incremental: Some(self.incremental_layout),
             round_layout: self.round_layout,
+            vertical_shaping_native: self.vertical_shaping_native,
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
         }
