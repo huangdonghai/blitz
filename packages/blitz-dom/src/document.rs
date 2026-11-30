@@ -263,8 +263,6 @@ pub struct BaseDocument {
     pub(crate) incremental_layout: bool,
     /// Whether final layout boxes are snapped to integer CSS pixels.
     pub(crate) round_layout: bool,
-    /// Whether upright vertical text is shaped top-to-bottom.
-    pub(crate) vertical_shaping_native: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -507,7 +505,6 @@ impl BaseDocument {
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
             round_layout: config.round_layout,
-            vertical_shaping_native: config.vertical_shaping_native,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,

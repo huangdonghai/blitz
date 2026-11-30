@@ -408,7 +408,6 @@ impl BaseDocument {
                         &mut layout,
                         self.viewport.scale(),
                         task.node_id,
-                        self.vertical_shaping_native,
                     );
 
                     #[cfg(feature = "parallel-construct")]

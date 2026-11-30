@@ -904,7 +904,6 @@ pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
             scale,
             wm.is_vertical(),
             base_direction,
-            doc.vertical_shaping_native,
         );
         if content.text.is_empty() && content.layout.inline_boxes().len() == 0 {
             continue;
@@ -986,17 +985,9 @@ pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
                 .primary_styles()
                 .map(|style| stylo_to_parley::text_orientation(style.clone_text_orientation()))
                 .unwrap_or(parley::TextOrientation::Mixed);
-            if note.content.native_vertical
-                && note.content.layout.vertical_upright_runs() > 0
-            {
-                note.content
-                    .layout
-                    .apply_vertical_shaping_compatibility(&note.content.text, orientation);
-            } else {
-                note.content
-                    .layout
-                    .set_vertical_advances(&note.content.text, orientation);
-            }
+            note.content
+                .layout
+                .apply_vertical_shaping_compatibility(&note.content.text, orientation);
         }
         #[cfg(feature = "writing-mode")]
         note.content.layout.set_vertical(note.wm.is_vertical());

@@ -94,9 +94,6 @@ pub struct TextLayout {
     /// The marks are shaped like text, so the painter needs to know which runs to paint in the
     /// emphasis colour rather than the text's.
     pub emphasis_ranges: Vec<(std::ops::Range<usize>, crate::util::Color)>,
-    /// Whether upright runs were shaped top-to-bottom, so the vertical
-    /// advances and origins came from shaping rather than the font post-pass.
-    pub native_vertical: bool,
     /// Vertical writing mode geometry, recorded by each `RunMode::PerformLayout`
     /// run of inline layout. `None` for horizontal writing modes.
     ///

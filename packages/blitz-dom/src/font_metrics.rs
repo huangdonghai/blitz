@@ -131,9 +131,8 @@ impl FontMetricsProvider for BlitzFontMetricsProvider {
             let char_map = Charmap::new(&font_ref);
             let glyph_id = char_map.map(ch)?;
             let advance = if vertical {
-                // Vertical advances are not exposed by `GlyphMetrics`; read `vmtx` directly, as
-                // Parley's `set_vertical_advances` does. A font without vertical metrics has no
-                // vertical advance here, so the caller falls back to 1em.
+                // Read the raw `vmtx` advance for CSS units, independent of the compatibility
+                // adjustments made to shaped glyphs. If it is absent, the caller falls back to 1em.
                 font_ref.vmtx().ok()?.advance(glyph_id)? as f32
             } else {
                 glyph_metrics.advance_width(glyph_id)?

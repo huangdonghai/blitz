@@ -1739,7 +1739,6 @@ pub(crate) fn build_inline_layout_into(
     text_layout: &mut TextLayout,
     scale: f32,
     inline_context_root_node_id: NodeId,
-    native_vertical: bool,
 ) {
     let note_nodes = collect_inline_note_nodes(nodes, inline_context_root_node_id);
     let mut inline_notes = Vec::with_capacity(note_nodes.len());
@@ -1757,7 +1756,6 @@ pub(crate) fn build_inline_layout_into(
             None,
             None,
             None,
-            native_vertical,
         );
         if note_layout.text.is_empty() && note_layout.layout.inline_boxes().len() == 0 {
             continue;
@@ -1772,17 +1770,9 @@ pub(crate) fn build_inline_layout_into(
                     .primary_styles()
                     .map(|style| stylo_to_parley::text_orientation(style.clone_text_orientation()))
                     .unwrap_or(parley::TextOrientation::Mixed);
-                if note_layout.native_vertical
-                    && note_layout.layout.vertical_upright_runs() > 0
-                {
-                    note_layout
-                        .layout
-                        .apply_vertical_shaping_compatibility(&note_layout.text, orientation);
-                } else {
-                    note_layout
-                        .layout
-                        .set_vertical_advances(&note_layout.text, orientation);
-                }
+                note_layout
+                    .layout
+                    .apply_vertical_shaping_compatibility(&note_layout.text, orientation);
             }
         }
         note_layout
@@ -1874,7 +1864,6 @@ pub(crate) fn build_inline_layout_into(
             Some(&interline_nodes),
             None,
             None,
-            native_vertical,
         );
         #[cfg(feature = "writing-mode")]
         {
@@ -1888,17 +1877,9 @@ pub(crate) fn build_inline_layout_into(
                     .primary_styles()
                     .map(|style| stylo_to_parley::text_orientation(style.clone_text_orientation()))
                     .unwrap_or(parley::TextOrientation::Mixed);
-                if stream_layout.native_vertical
-                    && stream_layout.layout.vertical_upright_runs() > 0
-                {
-                    stream_layout
-                        .layout
-                        .apply_vertical_shaping_compatibility(&stream_layout.text, orientation);
-                } else {
-                    stream_layout
-                        .layout
-                        .set_vertical_advances(&stream_layout.text, orientation);
-                }
+                stream_layout
+                    .layout
+                    .apply_vertical_shaping_compatibility(&stream_layout.text, orientation);
             }
         }
         stream_layout
@@ -2003,7 +1984,6 @@ pub(crate) fn build_inline_layout_into(
         None,
         None,
         None,
-        native_vertical,
     );
     let mut assigned = std::collections::HashSet::new();
     let source_intrinsics: std::collections::HashMap<_, _> = inline_notes
@@ -2044,7 +2024,6 @@ pub(crate) fn build_margin_note_content_layout(
     scale: f32,
     vertical: bool,
     base_direction: parley::BaseDirection,
-    native_vertical: bool,
 ) -> TextLayout {
     let mut text_layout = TextLayout::default();
     build_inline_layout_into_inner(
@@ -2059,7 +2038,6 @@ pub(crate) fn build_margin_note_content_layout(
         None,
         Some(vertical),
         Some(base_direction),
-        native_vertical,
     );
     text_layout
 }
@@ -2076,7 +2054,6 @@ fn build_inline_layout_into_inner(
     interline_note_nodes: Option<&[NodeId]>,
     forced_vertical: Option<bool>,
     forced_base_direction: Option<parley::BaseDirection>,
-    native_vertical: bool,
 ) {
     // Get the inline context's root node's text styles
     let root_node = &nodes[inline_context_root_node_id];
@@ -2091,14 +2068,11 @@ fn build_inline_layout_into_inner(
     let body_sideways = context_root_style
         .as_deref()
         .is_some_and(|style| style.writing_mode.is_sideways());
-    // Native vertical shaping has to be known before the builder shapes the text;
-    // `Layout::set_vertical` survives the builder's own reset.
+    // Set both modes before shaping, including when reusing a layout whose
+    // writing mode changed. The builder's reset preserves these flags.
     let vertical_layout = forced_vertical.unwrap_or(body_vertical);
-    text_layout.native_vertical = native_vertical;
-    if native_vertical && vertical_layout {
-        text_layout.layout.set_vertical(true);
-        text_layout.layout.set_sideways(body_sideways);
-    }
+    text_layout.layout.set_vertical(vertical_layout);
+    text_layout.layout.set_sideways(vertical_layout && body_sideways);
     let root_node_style = match interline_note_nodes.and_then(|notes| notes.first()) {
         Some(note_id) => nodes[*note_id].primary_styles(),
         None => root_node.primary_styles().or_else(|| {
