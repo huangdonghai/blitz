@@ -9,8 +9,6 @@ use blitz_dom::{
     util::ToColorColor,
 };
 use icu_properties::{CodePointMapData, props::VerticalOrientation};
-#[cfg(feature = "writing-mode")]
-use icu_properties::props::{NamedEnumeratedProperty, Script};
 use kurbo::{Affine, BezPath, Cap, Circle, Point, Rect, Stroke, Vec2};
 use parley::{Affinity, Cursor, Layout, Line, LineMetrics, PositionedLayoutItem, Selection};
 use peniko::{Fill, Mix};
@@ -134,63 +132,6 @@ fn win_ascent_ratio(font: &parley::FontData) -> Option<f32> {
 }
 
 #[cfg(feature = "writing-mode")]
-fn opentype_vertical_central_baseline_offset(
-    font: &parley::FontData,
-    font_size: f32,
-    script_tag: [u8; 4],
-) -> Option<f32> {
-    use skrifa::raw::{FontRef, TableProvider as _};
-    use skrifa::Tag;
-
-    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
-    let units_per_em = i32::from(font_ref.head().ok()?.units_per_em());
-    if units_per_em == 0 {
-        return None;
-    }
-
-    let base = font_ref.base().ok()?;
-    let axis = base.vert_axis()?.ok()?;
-    let tag_list = axis.base_tag_list()?.ok()?;
-    let script_list = axis.base_script_list().ok()?;
-    let open_type_script = Tag::new(&script_tag);
-    let default_script = Tag::new(b"DFLT");
-    let script_record = script_list
-        .base_script_records()
-        .iter()
-        .find(|record| record.base_script_tag() == open_type_script)
-        .or_else(|| {
-            script_list
-                .base_script_records()
-                .iter()
-                .find(|record| record.base_script_tag() == default_script)
-        })?;
-    let script = script_record
-        .base_script(script_list.offset_data())
-        .ok()?;
-    let values = script.base_values()?.ok()?;
-    let tags = tag_list.baseline_tags();
-    let ideo_index = tags.iter().position(|tag| tag.get() == Tag::new(b"ideo"));
-    let idtp_index = tags.iter().position(|tag| tag.get() == Tag::new(b"idtp"));
-    if ideo_index.is_none() && idtp_index.is_none() {
-        return None;
-    }
-
-    // Format 1 carries a direct design-unit coordinate. Point- and device-based
-    // BASE coordinates need glyph-point and ppem resolution that this painter does
-    // not currently expose, so let CSS's em-box synthesis handle those fonts.
-    let coordinate = |index: usize| {
-        let coord = values.base_coords().get(index).ok()?;
-        (coord.base_coord_format() == 1).then(|| i32::from(coord.coordinate()))
-    };
-    let left = ideo_index.map(coordinate).unwrap_or(Some(0))?;
-    let right = idtp_index
-        .map(coordinate)
-        .unwrap_or(Some(units_per_em))?;
-    let centre = (left + right) / 2;
-    Some(centre as f32 * font_size / units_per_em as f32)
-}
-
-#[cfg(feature = "writing-mode")]
 fn aat_central_baseline_offset(font: &parley::FontData, font_size: f32) -> Option<f32> {
     use skrifa::raw::{FontRef, TableProvider as _};
     use skrifa::Tag;
@@ -213,22 +154,20 @@ fn aat_central_baseline_offset(font: &parley::FontData, font_size: f32) -> Optio
 }
 
 #[cfg(feature = "writing-mode")]
-fn css_central_baseline_offset(
-    font: &parley::FontData,
-    font_size: f32,
-    script_tag: [u8; 4],
-) -> Option<f32> {
-    aat_central_baseline_offset(font, font_size)
-        .or_else(|| opentype_vertical_central_baseline_offset(font, font_size, script_tag))
-        .or_else(|| ink_sample_central_baseline_offset(font, font_size))
+fn css_central_baseline_offset(font: &parley::FontData, font_size: f32) -> Option<f32> {
+    // The drawn glyphs are the final authority for the cell centre: declared
+    // metrics (`BASE`, `OS/2`, `hhea`) can disagree with where the outlines
+    // actually sit. Declared data is only a fallback when the font has no
+    // usable ideographic samples.
+    ink_sample_central_baseline_offset(font, font_size)
+        .or_else(|| aat_central_baseline_offset(font, font_size))
 }
 
 /// Estimate the central baseline from the union of ordinary ideograph ink.
 ///
-/// Used only when the font declares no central baseline and no `BASE` edges.
 /// Hand-picked simplified, traditional and shared samples avoid letting one
 /// shallow glyph or a full-width punctuation mark move the estimate; the
-/// result is a single font-wide offset, not a per-glyph centring.
+/// result is a single font-wide offset, not per-glyph centring.
 #[cfg(feature = "writing-mode")]
 fn ink_sample_central_baseline_offset(font: &parley::FontData, font_size: f32) -> Option<f32> {
     use skrifa::MetadataProvider as _;
@@ -282,20 +221,6 @@ fn ink_sample_central_baseline_offset(font: &parley::FontData, font_size: f32) -
         return None;
     }
     Some(((top + bottom) / 2.0) * font_size / units_per_em)
-}
-
-#[cfg(feature = "writing-mode")]
-fn open_type_script_tag(script: Script) -> [u8; 4] {
-    let short_name = script.short_name().as_bytes();
-    if short_name == b"Zyyy" || short_name == b"Zinh" || short_name == b"Zzzz" {
-        return *b"DFLT";
-    }
-
-    let mut tag = [0; 4];
-    for (slot, byte) in tag.iter_mut().zip(short_name.iter().copied()) {
-        *slot = byte.to_ascii_lowercase();
-    }
-    tag
 }
 
 /// Mirrors Blink's `SelectBestDashGap`: choose the gap length (as close as possible to
@@ -1596,8 +1521,6 @@ pub(crate) fn stroke_text_with_data<'a>(
     let layout_text = text;
     #[cfg(feature = "writing-mode")]
     let vo_map = CodePointMapData::<VerticalOrientation>::new();
-    #[cfg(feature = "writing-mode")]
-    let script_map = CodePointMapData::<Script>::new();
 
     // Persistent stack mirroring the ancestor path (document root -> current run's
     // node) as we walk the runs. The `text-decoration-*` properties are *not*
@@ -1736,6 +1659,13 @@ pub(crate) fn stroke_text_with_data<'a>(
                     transform * Affine::translate((rel_dx * scale, rel_dy * scale))
                 };
 
+                // The rotated run's central baseline comes from the font's
+                // horizontal midpoint, matching Blink's `kCentral`; the
+                // ideographic em box (`BASE.ideo`/`idtp`) describes upright
+                // cells, not a horizontally shaped run.
+                let central_baseline_offset = css_central_baseline_offset(font, font_size)
+                    .unwrap_or((metrics.ascent - metrics.descent) / 2.0);
+
                 let embolden = if FONT_EMBOLDEN_ENABLED {
                     let fs = font_size as f64 / scale;
                     kurbo::Vec2::new((0.015125 * fs).min(0.3), (0.0121 * fs).min(0.3))
@@ -1775,7 +1705,6 @@ pub(crate) fn stroke_text_with_data<'a>(
                     let mut pen = glyph_run.offset();
                     let mut upright = Vec::new();
                     let mut rotated = Vec::new();
-                    let mut central_baseline_offsets = HashMap::<[u8; 4], f32>::new();
 
                     // Walk clusters rather than `positioned_glyphs`, because the
                     // orientation is decided per character and glyphs do not carry
@@ -1875,26 +1804,7 @@ pub(crate) fn stroke_text_with_data<'a>(
                                         block_pos - (line_metrics.baseline - line_centre)
                                     }
                                     TextOrientation::Mixed => {
-                                        // CSS Writing Modes makes the central baseline dominant
-                                        // for `mixed`. Use AAT's direct central value or derive it
-                                        // from the vertical BASE em-box edges; synthesize it from
-                                        // the font metrics when neither table is usable.
-                                        let fallback = (metrics.ascent - metrics.descent) / 2.0;
-                                        let baseline_offset = cluster_char
-                                            .map(|character| {
-                                                let script_tag =
-                                                    open_type_script_tag(script_map.get(character));
-                                                *central_baseline_offsets
-                                                    .entry(script_tag)
-                                                    .or_insert_with(|| {
-                                                        css_central_baseline_offset(
-                                                            font, font_size, script_tag,
-                                                        )
-                                                        .unwrap_or(fallback)
-                                                    })
-                                            })
-                                            .unwrap_or(fallback);
-                                        block_pos - baseline_offset
+                                        block_pos - central_baseline_offset
                                     }
                                     TextOrientation::Upright => block_pos,
                                 };
@@ -3085,8 +2995,6 @@ fn paint_inline_note_row(
     let mut base_centre = None;
     #[cfg(feature = "writing-mode")]
     let vo_map = CodePointMapData::<VerticalOrientation>::new();
-    #[cfg(feature = "writing-mode")]
-    let script_map = CodePointMapData::<Script>::new();
 
     let first_run = run_spans.partition_point(|span| span.text_range.end <= text_range.start);
     let mut selected_run_indices: Vec<_> = run_spans[first_run..]
@@ -3131,7 +3039,8 @@ fn paint_inline_note_row(
             .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
         let mut upright = Vec::new();
         let mut rotated = Vec::new();
-        let mut central_baseline_offsets = HashMap::<[u8; 4], f32>::new();
+        let central_baseline_offset = css_central_baseline_offset(font, font_size)
+            .unwrap_or((run_metrics.ascent - run_metrics.descent) / 2.0);
         let mut selected_start = usize::MAX;
         let mut selected_end = 0usize;
         let mut run_ink_start = None;
@@ -3288,23 +3197,7 @@ fn paint_inline_note_row(
                                 block_pos - (relative_baseline - relative_line_centre)
                             }
                             TextOrientation::Mixed => {
-                                let fallback =
-                                    (run_metrics.ascent - run_metrics.descent) / 2.0;
-                                let baseline_offset = cluster_char
-                                    .map(|character| {
-                                        let script_tag =
-                                            open_type_script_tag(script_map.get(character));
-                                        *central_baseline_offsets
-                                            .entry(script_tag)
-                                            .or_insert_with(|| {
-                                                css_central_baseline_offset(
-                                                    font, font_size, script_tag,
-                                                )
-                                                .unwrap_or(fallback)
-                                            })
-                                    })
-                                    .unwrap_or(fallback);
-                                block_pos - baseline_offset
+                                block_pos - central_baseline_offset
                             }
                             TextOrientation::Upright => block_pos,
                         };
