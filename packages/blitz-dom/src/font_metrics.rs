@@ -102,13 +102,12 @@ impl FontMetricsProvider for BlitzFontMetricsProvider {
             font
         }
 
-        /// Scales the advance the same way as Parley's shaped glyph advances (font units × size / upem)
-        /// rather than with skrifa's FreeType-compatible fixed-point scale, so that `ch`/`ic`
-        /// lengths exactly match the width of the corresponding laid-out text.
+        /// Scales a font advance in font units × size / upem, matching Parley's unmodified glyph
+        /// metrics rather than skrifa's FreeType-compatible fixed-point scale.
         ///
         /// `vertical` selects the advance along the vertical axis (the `vmtx` advance) instead of
-        /// the horizontal one. Parley's upright vertical layout reads the same table, so `ic` and
-        /// `ih` stay in step with the laid-out text.
+        /// the horizontal one. Upright vertical layout can cap oversized advances, so CSS `ic` and
+        /// `ih` may differ from a laid-out advance when that cap applies.
         fn advance_of(
             query: &mut Query,
             ch: char,
