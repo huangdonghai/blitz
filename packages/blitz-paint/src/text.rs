@@ -220,6 +220,68 @@ fn css_central_baseline_offset(
 ) -> Option<f32> {
     aat_central_baseline_offset(font, font_size)
         .or_else(|| opentype_vertical_central_baseline_offset(font, font_size, script_tag))
+        .or_else(|| ink_sample_central_baseline_offset(font, font_size))
+}
+
+/// Estimate the central baseline from the union of ordinary ideograph ink.
+///
+/// Used only when the font declares no central baseline and no `BASE` edges.
+/// Hand-picked simplified, traditional and shared samples avoid letting one
+/// shallow glyph or a full-width punctuation mark move the estimate; the
+/// result is a single font-wide offset, not a per-glyph centring.
+#[cfg(feature = "writing-mode")]
+fn ink_sample_central_baseline_offset(font: &parley::FontData, font_size: f32) -> Option<f32> {
+    use skrifa::MetadataProvider as _;
+    use skrifa::raw::{FontRef, TableProvider as _};
+    use skrifa::{instance::LocationRef, instance::Size};
+
+    const SIMPLIFIED: &[char] = &[
+        '国', '图', '门', '问', '学', '华', '体', '语', '书', '画', '声', '树',
+    ];
+    const TRADITIONAL: &[char] = &[
+        '國', '圖', '門', '問', '學', '華', '體', '語', '書', '畫', '聲', '樹',
+    ];
+    const COMMON: &[char] = &[
+        '中', '目', '田', '回', '自', '永', '高', '重', '水', '青', '日', '同',
+    ];
+
+    let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    let units_per_em = f32::from(font_ref.head().ok()?.units_per_em());
+    if units_per_em == 0.0 {
+        return None;
+    }
+    let charmap = font_ref.charmap();
+    let glyph_metrics = font_ref.glyph_metrics(Size::unscaled(), LocationRef::default());
+    let hmtx = font_ref.hmtx().ok();
+
+    let mut top = f32::NEG_INFINITY;
+    let mut bottom = f32::INFINITY;
+    let mut sampled = 0;
+    for ch in SIMPLIFIED.iter().chain(TRADITIONAL).chain(COMMON) {
+        let Some(glyph) = charmap.map(*ch) else {
+            continue;
+        };
+        let fullwidth = hmtx
+            .as_ref()
+            .and_then(|hmtx| hmtx.advance(glyph))
+            .is_some_and(|advance| (0.8..=1.3).contains(&(f32::from(advance) / units_per_em)));
+        if !fullwidth {
+            continue;
+        }
+        let Some(bounds) = glyph_metrics.bounds(glyph) else {
+            continue;
+        };
+        if bounds.y_max <= bounds.y_min {
+            continue;
+        }
+        top = top.max(bounds.y_max);
+        bottom = bottom.min(bounds.y_min);
+        sampled += 1;
+    }
+    if sampled < 4 || !top.is_finite() || !bottom.is_finite() {
+        return None;
+    }
+    Some(((top + bottom) / 2.0) * font_size / units_per_em)
 }
 
 #[cfg(feature = "writing-mode")]
