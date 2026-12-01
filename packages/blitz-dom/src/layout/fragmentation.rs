@@ -2082,17 +2082,35 @@ impl<'a> Planner<'a> {
                 end: f32,
                 content_start: f32,
                 content_end: f32,
+                box_start: Option<f32>,
+                box_end: Option<f32>,
             }
 
             let bounds = |line: parley::Line<'_, crate::node::TextBrush>| {
                 let metrics = line.metrics();
-                let content_start = origin + metrics.content_block_min_coord / scale;
-                let content_end = origin + metrics.content_block_max_coord / scale;
+                let mut content_start = origin + metrics.content_block_min_coord / scale;
+                let mut content_end = origin + metrics.content_block_max_coord / scale;
+                // Inline boxes such as the version badge paint their whole box,
+                // background included, so a page must not be cut through one.
+                let mut box_start: Option<f32> = None;
+                let mut box_end: Option<f32> = None;
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::InlineBox(inline_box) = item {
+                        let start = origin + inline_box.y / scale;
+                        let end = origin + (inline_box.y + inline_box.height) / scale;
+                        content_start = content_start.min(start);
+                        content_end = content_end.max(end);
+                        box_start = Some(box_start.map_or(start, |value: f32| value.min(start)));
+                        box_end = Some(box_end.map_or(end, |value: f32| value.max(end)));
+                    }
+                }
                 SlotBounds {
                     start: content_start.min(origin + metrics.block_min_coord / scale),
                     end: content_end.max(origin + metrics.block_max_coord / scale),
                     content_start,
                     content_end,
+                    box_start,
+                    box_end,
                 }
             };
             let mut slots = Vec::new();
@@ -2113,14 +2131,41 @@ impl<'a> Planner<'a> {
                 slot.end = slot.end.max(fragment.end);
                 slot.content_start = slot.content_start.min(fragment.content_start);
                 slot.content_end = slot.content_end.max(fragment.content_end);
+                slot.box_start = match (slot.box_start, fragment.box_start) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                slot.box_end = match (slot.box_end, fragment.box_end) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
             }
             let slots: Vec<_> = slots.into_iter().flatten().collect();
             if let Some(mut group) = slots.first().copied() {
                 for (index, next) in slots.iter().enumerate().skip(1) {
-                    // Quantized line boxes can overlap slightly. Cut between the
-                    // contents of neighbouring slots, keeping the note and body together.
-                    let cut = group.end.min(next.start).max(group.content_end);
-                    if cut <= next.content_start && cut > group.start {
+                    // Neighbouring slots can overlap through half-leading, so
+                    // there need not be a gap between their line boxes. Cut where
+                    // this group's ink ends or the next group's ink begins,
+                    // whichever comes first: the note and the body line it
+                    // belongs to stay on one page, and this line's ink that
+                    // reaches past the cut is clipped at the page edge instead of
+                    // cutting through the next line's badge or glyphs.
+                    let cut = group.content_end.min(next.content_start);
+                    // A cut inside an inline box would slice its background in
+                    // two. Try the other edge of the overlap first, then merge the
+                    // two groups so the box stays whole on one page.
+                    let cuts_box = |bounds: &SlotBounds, at: f32| match (bounds.box_start, bounds.box_end) {
+                        (Some(start), Some(end)) => at > start + 0.05 && at < end - 0.05,
+                        _ => false,
+                    };
+                    let cut = if !cuts_box(&group, cut) && !cuts_box(next, cut) {
+                        cut
+                    } else if !cuts_box(&group, group.content_end) && !cuts_box(next, group.content_end) {
+                        group.content_end
+                    } else {
+                        f32::NAN
+                    };
+                    if cut.is_finite() && cut > group.start {
                         self.units.push(Unit::whole(group.start, cut));
                         self.push_at(
                             cut,
@@ -2133,6 +2178,14 @@ impl<'a> Planner<'a> {
                     } else {
                         group.end = group.end.max(next.end);
                         group.content_end = group.content_end.max(next.content_end);
+                        group.box_start = match (group.box_start, next.box_start) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                        group.box_end = match (group.box_end, next.box_end) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
                     }
                 }
                 let content_end = origin + text.layout.height() / scale;
