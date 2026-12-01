@@ -270,6 +270,9 @@ pub struct InterlineNoteSource {
     pub text_range: std::ops::Range<usize>,
     /// Whether the note generated any in-flow content.
     pub active: bool,
+    /// Whether the note's inline-end margin edge, rather than its inline-start
+    /// edge, is anchored to the declaration point.
+    pub end_anchored: bool,
     pub strut_line_height: f32,
     pub strut_over: f32,
     pub strut_under: f32,

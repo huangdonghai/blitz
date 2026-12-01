@@ -1912,6 +1912,10 @@ pub(crate) fn build_inline_layout_into(
             let text_range =
                 marker_text_indices[source_index]..marker_text_indices[source_index + 1];
             let note_style = nodes[note_node_id].primary_styles();
+            let end_anchored = note_style.as_ref().is_some_and(|style| {
+                style.clone__hutu_note_anchor()
+                    == stylo_to_parley::stylo::HutuNoteAnchor::End
+            });
             let font_size = note_style
                 .as_ref()
                 .map(|style| style.get_font().font_size.computed_size().px() * scale)
@@ -1952,6 +1956,7 @@ pub(crate) fn build_inline_layout_into(
                 node_id: note_node_id,
                 text_range,
                 active,
+                end_anchored,
                 strut_line_height,
                 strut_over: strut_line_height,
                 strut_under: 0.0,

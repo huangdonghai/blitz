@@ -8,6 +8,7 @@ use crate::node::TextBrush;
 
 // Module of type aliases so we can refer to stylo types with nicer names
 pub(crate) mod stylo {
+    pub(crate) use style::computed_values::_hutu_note_anchor::T as HutuNoteAnchor;
     pub(crate) use style::computed_values::_hutu_note_placement::T as HutuNotePlacement;
     pub(crate) use style::computed_values::_hutu_note_side::T as HutuNoteSide;
     pub(crate) use style::computed_values::direction::T as Direction;
