@@ -193,6 +193,7 @@ fn interline_slot_geometry(
 struct EndAnchoredNoteTrial {
     overflow: bool,
     ends_in_anchor: bool,
+    first_advance: f32,
     last_advance: f32,
     next: Option<YieldData>,
     finished_slots: Vec<usize>,
@@ -223,6 +224,7 @@ fn trial_end_anchored_note(
     anchor_slot: usize,
     anchor_position: f32,
     first_width: f32,
+    first_line: Option<(f32, f32)>,
     last_line: Option<(f32, f32)>,
     marker_count: usize,
 ) -> EndAnchoredNoteTrial {
@@ -235,7 +237,7 @@ fn trial_end_anchored_note(
     let first_geometry = if first_slot == anchor_slot {
         last_line.unwrap_or_else(measurement_last)
     } else {
-        (slot_geometries[first_slot].0, first_width.max(0.0))
+        first_line.unwrap_or((slot_geometries[first_slot].0, first_width.max(0.0)))
     };
     set_breaker_line_geometry(breaker, first_geometry.0, first_geometry.1);
     breaker.resolve_custom_inline_box(
@@ -258,6 +260,9 @@ fn trial_end_anchored_note(
         };
         match yield_data {
             YieldData::LineBreak(data) => {
+                if current_slot == first_slot {
+                    trial.first_advance = data.metrics.advance;
+                }
                 trial.finished_slots.push(current_slot);
                 if data.reason == BreakReason::None {
                     // The layout's final line. It ends the note's content when
@@ -3437,6 +3442,7 @@ impl LayoutPassState<'_> {
                                     anchor.slot,
                                     anchor_position,
                                     line_limit,
+                                    None,
                                     Some((line_start, line_limit)),
                                     marker_count,
                                 );
@@ -3465,7 +3471,7 @@ impl LayoutPassState<'_> {
                                 continue;
                             }
 
-                            let mut accepted: Option<(usize, f32, f32)> = None;
+                            let mut accepted: Option<(usize, f32, f32, f32)> = None;
                             if !line_occupied {
                                 for first_slot in (free_start..anchor.slot).rev() {
                                     let first_width = slot_geometries[first_slot].1;
@@ -3482,14 +3488,19 @@ impl LayoutPassState<'_> {
                                         anchor_position,
                                         first_width,
                                         None,
+                                        None,
                                         marker_count,
                                     );
                                     if full.overflow {
                                         continue;
                                     }
                                     if full.ends_in_anchor {
-                                        accepted =
-                                            Some((first_slot, first_width, full.last_advance));
+                                        accepted = Some((
+                                            first_slot,
+                                            first_width,
+                                            full.first_advance,
+                                            full.last_advance,
+                                        ));
                                         break;
                                     }
                                     // A full first line leaves the note short of the
@@ -3504,6 +3515,7 @@ impl LayoutPassState<'_> {
                                         anchor.slot,
                                         anchor_position,
                                         0.0,
+                                        None,
                                         None,
                                         marker_count,
                                     );
@@ -3527,6 +3539,7 @@ impl LayoutPassState<'_> {
                                             anchor_position,
                                             mid,
                                             None,
+                                            None,
                                             marker_count,
                                         );
                                         if trial.overflow {
@@ -3545,19 +3558,55 @@ impl LayoutPassState<'_> {
                                         anchor_position,
                                         hi,
                                         None,
+                                        None,
                                         marker_count,
                                     );
                                     if trial.ends_in_anchor && !trial.overflow {
-                                        accepted = Some((first_slot, hi, trial.last_advance));
+                                        accepted = Some((
+                                            first_slot,
+                                            hi,
+                                            trial.first_advance,
+                                            trial.last_advance,
+                                        ));
                                         break;
                                     }
                                 }
                             }
 
-                            if let Some((first_slot, first_width, last_advance)) = accepted {
+                            if let Some((first_slot, first_width, first_advance, last_advance)) =
+                                accepted
+                            {
                                 let last_start = anchor_position - last_advance;
                                 let last_width =
                                     (slot_start + slot_width - last_start).max(0.0);
+                                let (first_start, first_slot_width) =
+                                    slot_geometries[first_slot];
+                                let note_alignment = self.nodes[source.node_id]
+                                    .primary_styles()
+                                    .map(|style| {
+                                        stylo_to_parley::text_align(style.clone_text_align())
+                                    })
+                                    .unwrap_or(alignment);
+                                let first_line = if first_advance > 0.0 {
+                                    let first_end = first_start + first_slot_width;
+                                    match note_alignment {
+                                        parley::layout::Alignment::Justify
+                                        | parley::layout::Alignment::End
+                                        | parley::layout::Alignment::Right => Some((
+                                            first_end - first_advance,
+                                            first_advance,
+                                        )),
+                                        parley::layout::Alignment::Center => Some((
+                                            first_start
+                                                + (first_slot_width - first_advance) * 0.5,
+                                            first_advance,
+                                        )),
+                                        parley::layout::Alignment::Start
+                                        | parley::layout::Alignment::Left => None,
+                                    }
+                                } else {
+                                    None
+                                };
                                 let trial = trial_end_anchored_note(
                                     &mut breaker,
                                     &anchor_state,
@@ -3567,6 +3616,7 @@ impl LayoutPassState<'_> {
                                     anchor.slot,
                                     anchor_position,
                                     first_width,
+                                    first_line,
                                     Some((last_start, last_width)),
                                     marker_count,
                                 );
