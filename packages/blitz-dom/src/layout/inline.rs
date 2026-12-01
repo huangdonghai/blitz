@@ -3288,6 +3288,7 @@ impl LayoutPassState<'_> {
                 let mut line_width = slot_width;
                 let mut slot_of_line = Vec::new();
                 let mut no_justify_lines = Vec::new();
+                let mut justified_lines = Vec::new();
                 let mut pending: Option<YieldData> = None;
                 let mut breaker = stream.layout.break_lines();
                 {
@@ -3424,6 +3425,12 @@ impl LayoutPassState<'_> {
                             };
 
                             let anchor_state = breaker.state().clone();
+                            let note_alignment = self.nodes[source.node_id]
+                                .primary_styles()
+                                .map(|style| {
+                                    stylo_to_parley::text_align(style.clone_text_align())
+                                })
+                                .unwrap_or(alignment);
                             // A one-line end note only needs a fixed positioning
                             // gap before itself. Moving the whole line start here
                             // would drag earlier notes on the same line along with
@@ -3581,12 +3588,6 @@ impl LayoutPassState<'_> {
                                     (slot_start + slot_width - last_start).max(0.0);
                                 let (first_start, first_slot_width) =
                                     slot_geometries[first_slot];
-                                let note_alignment = self.nodes[source.node_id]
-                                    .primary_styles()
-                                    .map(|style| {
-                                        stylo_to_parley::text_align(style.clone_text_align())
-                                    })
-                                    .unwrap_or(alignment);
                                 let first_line = if first_advance > 0.0 {
                                     let first_end = first_start + first_slot_width;
                                     match note_alignment {
@@ -3607,6 +3608,17 @@ impl LayoutPassState<'_> {
                                 } else {
                                     None
                                 };
+                                let fill_last = matches!(
+                                    note_alignment,
+                                    parley::layout::Alignment::Justify
+                                        | parley::layout::Alignment::Start
+                                        | parley::layout::Alignment::Left
+                                );
+                                let last_line = if fill_last {
+                                    Some((slot_start, last_limit))
+                                } else {
+                                    Some((last_start, last_width))
+                                };
                                 let trial = trial_end_anchored_note(
                                     &mut breaker,
                                     &anchor_state,
@@ -3617,15 +3629,48 @@ impl LayoutPassState<'_> {
                                     anchor_position,
                                     first_width,
                                     first_line,
-                                    Some((last_start, last_width)),
+                                    last_line,
                                     marker_count,
                                 );
                                 if trial.ends_in_anchor && !trial.overflow {
+                                    let anchor_committed =
+                                        trial.finished_slots.last().copied() == Some(anchor.slot);
                                     slot_of_line.extend(trial.finished_slots);
                                     current_slot = anchor.slot;
-                                    line_start = last_start;
-                                    line_width = last_width;
-                                    pending = trial.next;
+                                    let next = trial.next;
+                                    if fill_last {
+                                        // The anchor line fills [S_i, P]. There is
+                                        // no room after P on this line, so any
+                                        // following note starts on the next slot.
+                                        line_start = slot_start;
+                                        line_width = last_limit;
+                                        if anchor_committed {
+                                            justified_lines.push(slot_of_line.len() - 1);
+                                        } else if next.is_some() {
+                                            if breaker.break_current_line().is_some() {
+                                                slot_of_line.push(current_slot);
+                                                justified_lines.push(slot_of_line.len() - 1);
+                                                current_slot += 1;
+                                                (slot_start, slot_width) =
+                                                    interline_slot_geometry(
+                                                        &body_lines,
+                                                        width,
+                                                        current_slot,
+                                                    );
+                                                line_start = slot_start;
+                                                line_width = slot_width;
+                                                let state = breaker.state_mut();
+                                                state.set_line_max_advance(line_width);
+                                                state.set_line_x(line_start);
+                                            }
+                                        } else {
+                                            justified_lines.push(slot_of_line.len());
+                                        }
+                                    } else {
+                                        line_start = last_start;
+                                        line_width = last_width;
+                                    }
+                                    pending = next;
                                     continue;
                                 }
                             }
@@ -3659,6 +3704,9 @@ impl LayoutPassState<'_> {
                 breaker.finish();
                 for line_index in no_justify_lines {
                     stream.layout.suppress_line_justification(line_index);
+                }
+                for line_index in justified_lines {
+                    stream.layout.set_line_justify(line_index, true);
                 }
 
                 while slot_of_line.len() < stream.layout.len() {
