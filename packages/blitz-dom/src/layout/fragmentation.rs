@@ -2075,67 +2075,69 @@ impl<'a> Planner<'a> {
         let scale = text.layout.scale();
         let widows = styles.clone_widows().max(1) as usize;
         let orphans = styles.clone_orphans().max(1) as usize;
-        if !text.interline_lines.is_empty() {
-            let body_lines = text.layout.lines().collect::<Vec<_>>();
-            let content_end = origin + text.layout.height() / scale;
-            let mut groups = Vec::<(f32, f32)>::new();
-            for (index, line) in body_lines.iter().enumerate() {
-                let metrics = line.metrics();
-                let body_top = origin
-                    + metrics
-                        .block_min_coord
-                        .min(metrics.content_block_min_coord)
-                        / scale;
-                let body_bottom = origin
-                    + metrics
-                        .block_max_coord
-                        .max(metrics.content_block_max_coord)
-                        / scale;
-                let note_top = text
-                    .interline_lines
-                    .iter()
-                    .filter(|note| note.slot_index == index)
-                    .map(|note| origin + note.block_offset)
-                    .min_by(f32::total_cmp)
-                    .unwrap_or(body_top);
-                groups.push((note_top.min(body_top), body_bottom));
+        if let Some(stream) = text.interline.as_ref() {
+            #[derive(Clone, Copy)]
+            struct SlotBounds {
+                start: f32,
+                end: f32,
+                content_start: f32,
+                content_end: f32,
             }
-            let mut synthetic = text
-                .interline_lines
-                .iter()
-                .filter(|note| note.slot_index >= body_lines.len())
-                .collect::<Vec<_>>();
-            synthetic.sort_by(|left, right| left.block_offset.total_cmp(&right.block_offset));
-            for (index, note) in synthetic.iter().enumerate() {
-                let start = origin + note.block_offset;
-                let end = synthetic
-                    .get(index + 1)
-                    .map(|next| origin + next.block_offset)
-                    .unwrap_or(content_end);
-                groups.push((start, end.max(start)));
-            }
-            groups.sort_by(|left, right| left.0.total_cmp(&right.0));
 
-            let mut cursor = origin;
-            let mut ends = Vec::with_capacity(groups.len() + 1);
-            for (start, end) in groups {
-                let start = cursor.max(start);
-                let end = end.max(start);
-                self.units.push(Unit::whole(start, end));
-                ends.push(end);
-                cursor = end;
+            let bounds = |line: parley::Line<'_, crate::node::TextBrush>| {
+                let metrics = line.metrics();
+                let content_start = origin + metrics.content_block_min_coord / scale;
+                let content_end = origin + metrics.content_block_max_coord / scale;
+                SlotBounds {
+                    start: content_start.min(origin + metrics.block_min_coord / scale),
+                    end: content_end.max(origin + metrics.block_max_coord / scale),
+                    content_start,
+                    content_end,
+                }
+            };
+            let mut slots = Vec::new();
+            for (line, &slot) in text.layout.lines().zip(&text.interline_body_slots) {
+                slots.resize(slot + 1, None);
+                slots[slot] = Some(bounds(line));
             }
-            if cursor < content_end {
-                self.units.push(Unit::whole(cursor, content_end));
-                ends.push(content_end);
-            }
-            for (index, end) in ends.iter().enumerate() {
-                let before = index + 1;
-                let after = ends.len() - before;
-                if after == 0 {
+            for (line, note) in stream.layout.lines().zip(&text.interline_lines) {
+                let fragment = bounds(line);
+                if fragment.end <= fragment.start {
                     continue;
                 }
-                self.push_at(*end, line_rank(before, after, orphans, widows), true, true);
+                if slots.len() <= note.slot_index {
+                    slots.resize(note.slot_index + 1, None);
+                }
+                let slot = slots[note.slot_index].get_or_insert(fragment);
+                slot.start = slot.start.min(fragment.start);
+                slot.end = slot.end.max(fragment.end);
+                slot.content_start = slot.content_start.min(fragment.content_start);
+                slot.content_end = slot.content_end.max(fragment.content_end);
+            }
+            let slots: Vec<_> = slots.into_iter().flatten().collect();
+            if let Some(mut group) = slots.first().copied() {
+                for (index, next) in slots.iter().enumerate().skip(1) {
+                    // Quantized line boxes can overlap slightly. Cut between the
+                    // contents of neighbouring slots, keeping the note and body together.
+                    let cut = group.end.min(next.start).max(group.content_end);
+                    if cut <= next.content_start && cut > group.start {
+                        self.units.push(Unit::whole(group.start, cut));
+                        self.push_at(
+                            cut,
+                            line_rank(index, slots.len() - index, orphans, widows),
+                            true,
+                            true,
+                        );
+                        group = *next;
+                        group.start = group.start.max(cut);
+                    } else {
+                        group.end = group.end.max(next.end);
+                        group.content_end = group.content_end.max(next.content_end);
+                    }
+                }
+                let content_end = origin + text.layout.height() / scale;
+                self.units
+                    .push(Unit::whole(group.start, group.end.max(content_end)));
             }
             return;
         }

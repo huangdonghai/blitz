@@ -69,6 +69,8 @@ pub struct TextLayout {
     pub interline_anchors: Vec<InterlineAnchor>,
     /// Note lines selected for the interlinear slots.
     pub interline_lines: Vec<InterlineLine>,
+    /// Visual slot of each body line, including room for continuation before forced breaks.
+    pub interline_body_slots: Vec<usize>,
     /// Extra block-axis offset of each body line, in CSS pixels.
     pub line_block_offsets: Vec<f32>,
     /// Margin-note declarations found in this inline formatting context.
@@ -487,24 +489,23 @@ impl TextLayout {
         // click on the note lands on the body text that happens to be there.
         let (note_x, note_y) = (layout_x * scale, layout_y * scale);
 
-        if let Some(stream) = self.interline.as_ref()
-            && let Some((cluster, side)) = Cluster::from_point_exact(
-                &stream.layout,
-                layout_x * scale,
-                layout_y * scale,
-            )
-        {
-            let range = cluster.text_range();
-            if let Some(source) = stream.sources.iter().find(|source| {
-                source.active
-                    && source.text_range.start <= range.start
-                    && range.end <= source.text_range.end
-            }) {
-                let offset = cluster_offset(&cluster, side);
-                return Some((
-                    source.node_id,
-                    offset.saturating_sub(source.text_range.start),
-                ));
+        if let Some(stream) = self.interline.as_ref() {
+            // The stream keeps DOM order even when an end-anchored fragment is
+            // laid out before an earlier note or beside it on the same slot.
+            for line in stream.layout.lines() {
+                let Some((cluster, side)) = Cluster::from_line_point_exact(&line, note_x, note_y)
+                else {
+                    continue;
+                };
+                let range = cluster.text_range();
+                if let Some(source) = stream.sources.iter().find(|source| {
+                    source.active
+                        && source.text_range.start <= range.start
+                        && range.end <= source.text_range.end
+                }) {
+                    let offset = cluster_offset(&cluster, side);
+                    return Some((source.node_id, offset - source.text_range.start));
+                }
             }
         }
 
