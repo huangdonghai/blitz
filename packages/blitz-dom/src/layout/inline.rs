@@ -193,10 +193,14 @@ fn interline_slot_geometry(
 struct EndAnchoredNoteTrial {
     overflow: bool,
     ends_in_anchor: bool,
+    last_line_committed: bool,
+    last_line_forced: bool,
+    broke_anchor_line: bool,
     first_advance: f32,
     last_advance: f32,
     next: Option<YieldData>,
     finished_slots: Vec<usize>,
+    finished_ends: Vec<(usize, f32)>,
 }
 
 fn set_breaker_line_geometry(
@@ -209,20 +213,22 @@ fn set_breaker_line_geometry(
     state.set_line_max_advance(width.max(0.0));
 }
 
-/// Break one end-anchored note into a contiguous run of slots ending at
-/// `anchor_slot`.
+/// Break one end-anchored note into a run of slots ending at `anchor_slot`.
 ///
-/// `first_width` bounds the note's first line when it starts before the anchor
-/// slot. `last_line` overrides the anchor slot's geometry for the accepted
-/// second pass, once the last line's width is known.
+/// Each slot's `(start, width)` range is the part of that slot's note line left
+/// after any notes already placed there. The note's first line starts at
+/// `first_slot`'s range; `first_width` bounds it, and `last_line` overrides the
+/// anchor slot's range for the accepted second pass. `break_anchor_line` moves
+/// an already filled anchor line out of the way so the note's own lines can
+/// start on a fresh line.
 fn trial_end_anchored_note(
     breaker: &mut parley::layout::BreakLines<'_, crate::node::TextBrush>,
     anchor_state: &parley::layout::BreakerState,
     box_break: &parley::layout::BoxBreakData,
-    slot_geometries: &[(f32, f32)],
+    slot_ranges: &[(f32, f32)],
     first_slot: usize,
     anchor_slot: usize,
-    anchor_position: f32,
+    break_anchor_line: bool,
     first_width: f32,
     first_line: Option<(f32, f32)>,
     last_line: Option<(f32, f32)>,
@@ -230,15 +236,25 @@ fn trial_end_anchored_note(
 ) -> EndAnchoredNoteTrial {
     breaker.revert_to(anchor_state.clone());
 
-    let measurement_last = || {
-        let (start, _) = slot_geometries[anchor_slot];
-        (start, (anchor_position - start).max(0.0))
-    };
+    let mut trial = EndAnchoredNoteTrial::default();
+    if break_anchor_line {
+        if let Some(YieldData::LineBreak(data)) = breaker.break_current_line() {
+            trial.broke_anchor_line = true;
+            trial.finished_slots.push(anchor_slot);
+            trial.finished_ends.push((
+                anchor_slot,
+                data.metrics.inline_min_coord + data.metrics.offset + data.metrics.advance,
+            ));
+        }
+    }
+
     let first_geometry = if first_slot == anchor_slot {
-        last_line.unwrap_or_else(measurement_last)
+        last_line.unwrap_or(slot_ranges[anchor_slot])
     } else {
-        first_line.unwrap_or((slot_geometries[first_slot].0, first_width.max(0.0)))
+        let (start, available) = slot_ranges[first_slot];
+        first_line.unwrap_or((start, first_width.min(available).max(0.0)))
     };
+    let mut line_start = first_geometry.0;
     set_breaker_line_geometry(breaker, first_geometry.0, first_geometry.1);
     breaker.resolve_custom_inline_box(
         box_break.inline_box_index,
@@ -250,7 +266,6 @@ fn trial_end_anchored_note(
         parley::InlineBoxKind::CustomInFlow,
     );
 
-    let mut trial = EndAnchoredNoteTrial::default();
     let mut current_slot = first_slot;
     loop {
         let Some(yield_data) = breaker.break_next() else {
@@ -264,10 +279,14 @@ fn trial_end_anchored_note(
                     trial.first_advance = data.metrics.advance;
                 }
                 trial.finished_slots.push(current_slot);
+                trial
+                    .finished_ends
+                    .push((current_slot, line_start + data.metrics.advance));
                 if data.reason == BreakReason::None {
                     // The layout's final line. It ends the note's content when
                     // it lands in the anchor slot.
                     trial.ends_in_anchor = current_slot == anchor_slot;
+                    trial.last_line_committed = current_slot == anchor_slot;
                     trial.last_advance = data.metrics.advance;
                     return trial;
                 }
@@ -276,11 +295,15 @@ fn trial_end_anchored_note(
                     return trial;
                 }
                 current_slot += 1;
+                if current_slot == anchor_slot {
+                    trial.last_line_forced = data.reason == BreakReason::Explicit;
+                }
                 let geometry = if current_slot == anchor_slot {
-                    last_line.unwrap_or_else(measurement_last)
+                    last_line.unwrap_or(slot_ranges[anchor_slot])
                 } else {
-                    slot_geometries[current_slot]
+                    slot_ranges[current_slot]
                 };
+                line_start = geometry.0;
                 set_breaker_line_geometry(breaker, geometry.0, geometry.1);
             }
             YieldData::InlineBoxBreak(next_box) => {
@@ -3280,6 +3303,10 @@ impl LayoutPassState<'_> {
                     .map(|slot| interline_slot_geometry(&body_lines, width, slot))
                     .collect::<Vec<_>>();
                 let marker_count = stream.sources.len();
+                // Content end already occupied on each slot's note line. The
+                // next note sharing that line starts after this point.
+                let mut slot_cursors: std::collections::HashMap<usize, f32> =
+                    std::collections::HashMap::new();
 
                 let mut current_slot = first_slot;
                 let (mut slot_start, mut slot_width) =
@@ -3308,7 +3335,18 @@ impl LayoutPassState<'_> {
                         },
                     };
                     match yield_data {
-                        YieldData::LineBreak(_) => {
+                        YieldData::LineBreak(data) => {
+                            let end = if data.reason == BreakReason::None {
+                                data.metrics.inline_min_coord
+                                    + data.metrics.offset
+                                    + data.metrics.advance
+                            } else {
+                                data.metrics.inline_max_coord
+                            };
+                            let cursor = slot_cursors.entry(current_slot).or_insert(end);
+                            if end > *cursor {
+                                *cursor = end;
+                            }
                             slot_of_line.push(current_slot);
                             current_slot += 1;
                             (slot_start, slot_width) =
@@ -3363,8 +3401,16 @@ impl LayoutPassState<'_> {
                             let mut current_advance = box_break.advance;
                             if anchor.slot > current_slot {
                                 if current_advance > 0.0
-                                    && breaker.break_current_line().is_some()
+                                    && let Some(YieldData::LineBreak(data)) =
+                                        breaker.break_current_line()
                                 {
+                                    let end = data.metrics.inline_min_coord
+                                        + data.metrics.offset
+                                        + data.metrics.advance;
+                                    let cursor = slot_cursors.entry(current_slot).or_insert(end);
+                                    if end > *cursor {
+                                        *cursor = end;
+                                    }
                                     no_justify_lines.push(slot_of_line.len());
                                     slot_of_line.push(current_slot);
                                 }
@@ -3417,13 +3463,6 @@ impl LayoutPassState<'_> {
                                 continue;
                             }
 
-                            let line_occupied = current_advance > 0.0;
-                            let free_start = match slot_of_line.last().copied() {
-                                Some(last_slot) if last_slot < anchor.slot => last_slot + 1,
-                                Some(_) => anchor.slot,
-                                None => 0,
-                            };
-
                             let anchor_state = breaker.state().clone();
                             let note_alignment = self.nodes[source.node_id]
                                 .primary_styles()
@@ -3431,23 +3470,42 @@ impl LayoutPassState<'_> {
                                     stylo_to_parley::text_align(style.clone_text_align())
                                 })
                                 .unwrap_or(alignment);
-                            // A one-line end note only needs a fixed positioning
-                            // gap before itself. Moving the whole line start here
-                            // would drag earlier notes on the same line along with
-                            // it.
+                            let anchor_cursor = line_start + current_advance;
+                            let anchor_line_occupied = current_advance > 0.0;
+
+                            // The part of each slot's note line that this note may
+                            // still use: the slot's existing content is before the
+                            // range, and the note's line shares the same visual line.
+                            let mut slot_ranges = Vec::with_capacity(anchor.slot + 1);
+                            for slot in 0..=anchor.slot {
+                                let (start, width) = slot_geometries[slot];
+                                if slot == anchor.slot {
+                                    slot_ranges.push((
+                                        anchor_cursor,
+                                        (anchor_position - anchor_cursor).max(0.0),
+                                    ));
+                                } else {
+                                    let cursor =
+                                        slot_cursors.get(&slot).copied().unwrap_or(start);
+                                    let end = start + width;
+                                    slot_ranges.push((cursor, (end - cursor).max(0.0)));
+                                }
+                            }
+
+                            // A one-line note shares the anchor line after any
+                            // content already on it; the fixed gap before the note
+                            // leaves the earlier content untouched.
                             let line_limit = anchor_position - line_start;
                             let mut single_advance = None;
-                            if line_limit > 0.0
-                                && anchor_position > line_start + current_advance
-                            {
+                            if line_limit > 0.0 && anchor_position > anchor_cursor {
                                 let trial = trial_end_anchored_note(
                                     &mut breaker,
                                     &anchor_state,
                                     &box_break,
-                                    &slot_geometries,
+                                    &slot_ranges,
                                     anchor.slot,
                                     anchor.slot,
-                                    anchor_position,
+                                    false,
                                     line_limit,
                                     None,
                                     Some((line_start, line_limit)),
@@ -3479,9 +3537,9 @@ impl LayoutPassState<'_> {
                             }
 
                             let mut accepted: Option<(usize, f32, f32, f32)> = None;
-                            if !line_occupied {
-                                for first_slot in (free_start..anchor.slot).rev() {
-                                    let first_width = slot_geometries[first_slot].1;
+                            if slot_ranges[anchor.slot].1 > 0.0 {
+                                for first_slot in (0..anchor.slot).rev() {
+                                    let first_width = slot_ranges[first_slot].1;
                                     if first_width <= 0.0 {
                                         continue;
                                     }
@@ -3489,10 +3547,10 @@ impl LayoutPassState<'_> {
                                         &mut breaker,
                                         &anchor_state,
                                         &box_break,
-                                        &slot_geometries,
+                                        &slot_ranges,
                                         first_slot,
                                         anchor.slot,
-                                        anchor_position,
+                                        anchor_line_occupied,
                                         first_width,
                                         None,
                                         None,
@@ -3501,7 +3559,11 @@ impl LayoutPassState<'_> {
                                     if full.overflow {
                                         continue;
                                     }
-                                    if full.ends_in_anchor {
+                                    if full.ends_in_anchor
+                                        && (full.last_line_forced
+                                            || full.last_advance + 0.01
+                                                >= slot_ranges[anchor.slot].1)
+                                    {
                                         accepted = Some((
                                             first_slot,
                                             first_width,
@@ -3517,10 +3579,10 @@ impl LayoutPassState<'_> {
                                         &mut breaker,
                                         &anchor_state,
                                         &box_break,
-                                        &slot_geometries,
+                                        &slot_ranges,
                                         first_slot,
                                         anchor.slot,
-                                        anchor_position,
+                                        anchor_line_occupied,
                                         0.0,
                                         None,
                                         None,
@@ -3540,10 +3602,10 @@ impl LayoutPassState<'_> {
                                             &mut breaker,
                                             &anchor_state,
                                             &box_break,
-                                            &slot_geometries,
+                                            &slot_ranges,
                                             first_slot,
                                             anchor.slot,
-                                            anchor_position,
+                                            anchor_line_occupied,
                                             mid,
                                             None,
                                             None,
@@ -3559,10 +3621,10 @@ impl LayoutPassState<'_> {
                                         &mut breaker,
                                         &anchor_state,
                                         &box_break,
-                                        &slot_geometries,
+                                        &slot_ranges,
                                         first_slot,
                                         anchor.slot,
-                                        anchor_position,
+                                        anchor_line_occupied,
                                         hi,
                                         None,
                                         None,
@@ -3583,13 +3645,10 @@ impl LayoutPassState<'_> {
                             if let Some((first_slot, first_width, first_advance, last_advance)) =
                                 accepted
                             {
-                                let last_start = anchor_position - last_advance;
-                                let last_width =
-                                    (slot_start + slot_width - last_start).max(0.0);
                                 let (first_start, first_slot_width) =
-                                    slot_geometries[first_slot];
+                                    slot_ranges[first_slot];
+                                let first_end = first_start + first_slot_width;
                                 let first_line = if first_advance > 0.0 {
-                                    let first_end = first_start + first_slot_width;
                                     match note_alignment {
                                         parley::layout::Alignment::Justify
                                         | parley::layout::Alignment::End
@@ -3603,7 +3662,9 @@ impl LayoutPassState<'_> {
                                             first_advance,
                                         )),
                                         parley::layout::Alignment::Start
-                                        | parley::layout::Alignment::Left => None,
+                                        | parley::layout::Alignment::Left => {
+                                            Some((first_start, first_advance))
+                                        }
                                     }
                                 } else {
                                     None
@@ -3614,40 +3675,66 @@ impl LayoutPassState<'_> {
                                         | parley::layout::Alignment::Start
                                         | parley::layout::Alignment::Left
                                 );
+                                let anchor_range = slot_ranges[anchor.slot];
                                 let last_line = if fill_last {
-                                    Some((slot_start, last_limit))
+                                    Some(anchor_range)
                                 } else {
-                                    Some((last_start, last_width))
+                                    let anchor_end = slot_geometries[anchor.slot].0
+                                        + slot_geometries[anchor.slot].1;
+                                    let last_start = anchor_position - last_advance;
+                                    Some((last_start, (anchor_end - last_start).max(0.0)))
                                 };
                                 let trial = trial_end_anchored_note(
                                     &mut breaker,
                                     &anchor_state,
                                     &box_break,
-                                    &slot_geometries,
+                                    &slot_ranges,
                                     first_slot,
                                     anchor.slot,
-                                    anchor_position,
+                                    anchor_line_occupied,
                                     first_width,
                                     first_line,
                                     last_line,
                                     marker_count,
                                 );
                                 if trial.ends_in_anchor && !trial.overflow {
-                                    let anchor_committed =
-                                        trial.finished_slots.last().copied() == Some(anchor.slot);
+                                    if trial.broke_anchor_line {
+                                        no_justify_lines.push(slot_of_line.len());
+                                    }
+                                    for (slot, end) in &trial.finished_ends {
+                                        let cursor = slot_cursors.entry(*slot).or_insert(*end);
+                                        if *end > *cursor {
+                                            *cursor = *end;
+                                        }
+                                    }
+                                    let cursor =
+                                        slot_cursors.entry(anchor.slot).or_insert(anchor_position);
+                                    if anchor_position > *cursor {
+                                        *cursor = anchor_position;
+                                    }
+                                    let last_line_committed = trial.last_line_committed;
                                     slot_of_line.extend(trial.finished_slots);
                                     current_slot = anchor.slot;
                                     let next = trial.next;
                                     if fill_last {
-                                        // The anchor line fills [S_i, P]. There is
-                                        // no room after P on this line, so any
-                                        // following note starts on the next slot.
-                                        line_start = slot_start;
-                                        line_width = last_limit;
-                                        if anchor_committed {
+                                        // The anchor line fills [P - available, P].
+                                        // There is no room after P on this line, so
+                                        // any following note starts on the next slot.
+                                        line_start = anchor_range.0;
+                                        line_width = anchor_range.1;
+                                        if last_line_committed {
                                             justified_lines.push(slot_of_line.len() - 1);
                                         } else if next.is_some() {
-                                            if breaker.break_current_line().is_some() {
+                                            if let Some(YieldData::LineBreak(data)) =
+                                                breaker.break_current_line()
+                                            {
+                                                let end = data.metrics.inline_max_coord;
+                                                let cursor = slot_cursors
+                                                    .entry(current_slot)
+                                                    .or_insert(end);
+                                                if end > *cursor {
+                                                    *cursor = end;
+                                                }
                                                 slot_of_line.push(current_slot);
                                                 justified_lines.push(slot_of_line.len() - 1);
                                                 current_slot += 1;
@@ -3667,27 +3754,17 @@ impl LayoutPassState<'_> {
                                             justified_lines.push(slot_of_line.len());
                                         }
                                     } else {
-                                        line_start = last_start;
-                                        line_width = last_width;
+                                        line_start = last_line.unwrap().0;
+                                        line_width = last_line.unwrap().1;
                                     }
                                     pending = next;
                                     continue;
                                 }
                             }
 
-                            // No exact end anchor is possible; clamp to the
-                            // earliest reachable position and flow forward.
+                            // No exact end anchor is possible; keep the current
+                            // stream cursor and flow forward.
                             breaker.revert_to(anchor_state);
-                            if !line_occupied && free_start < anchor.slot {
-                                current_slot = free_start;
-                                (slot_start, slot_width) =
-                                    interline_slot_geometry(&body_lines, width, current_slot);
-                                line_start = slot_start;
-                                line_width = slot_width;
-                                let state = breaker.state_mut();
-                                state.set_line_max_advance(line_width);
-                                state.set_line_x(line_start);
-                            }
                             breaker.resolve_custom_inline_box(
                                 box_break.inline_box_index,
                                 0.0,
@@ -3749,7 +3826,7 @@ impl LayoutPassState<'_> {
                     },
                 );
 
-                let mut line_by_slot = vec![None; stream.layout.len()];
+                let mut line_by_slot: Vec<Vec<usize>> = vec![Vec::new(); stream.layout.len()];
                 let mut line_slots = vec![0usize; stream.layout.len()];
                 let mut line_heights = vec![0.0; stream.layout.len()];
                 let mut line_advances = vec![0.0; stream.layout.len()];
@@ -3758,9 +3835,9 @@ impl LayoutPassState<'_> {
                 for (line_index, line) in stream.layout.lines().enumerate() {
                     let slot = slot_of_line[line_index];
                     if slot >= line_by_slot.len() {
-                        line_by_slot.resize(slot + 1, None);
+                        line_by_slot.resize(slot + 1, Vec::new());
                     }
-                    line_by_slot[slot] = Some(line_index);
+                    line_by_slot[slot].push(line_index);
                     line_slots[line_index] = slot;
                     line_heights[line_index] = line.metrics().line_height;
                     line_advances[line_index] = line.metrics().advance;
@@ -3773,7 +3850,7 @@ impl LayoutPassState<'_> {
                     line_parts[line_index] = parts;
                 }
                 while line_by_slot.len() < body_lines.len() {
-                    line_by_slot.push(None);
+                    line_by_slot.push(Vec::new());
                 }
 
                 let virtual_line_count = line_by_slot.len().max(body_lines.len());
@@ -3788,7 +3865,16 @@ impl LayoutPassState<'_> {
                         body_original_height
                             + (slot - body_lines.len()) as f32 * body_strut_line_height
                     };
-                    let note_line = line_by_slot.get(slot).and_then(|line| *line);
+                    let note_lines = line_by_slot
+                        .get(slot)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let note_line = note_lines
+                        .iter()
+                        .copied()
+                        .max_by(|&left, &right| {
+                            line_heights[left].total_cmp(&line_heights[right])
+                        });
                     let note_height = note_line
                         .map(|line_index| line_heights[line_index])
                         .unwrap_or(0.0);
@@ -3818,15 +3904,17 @@ impl LayoutPassState<'_> {
                     if slot < body_lines.len() {
                         body_offsets[slot] = cumulative + extra;
                     }
-                    if let Some(line_index) = note_line {
-                        let original_note_top = stream
-                            .layout
-                            .get(line_index)
-                            .map(|line| line.metrics().block_min_coord)
-                            .unwrap_or(0.0);
+                    if !note_lines.is_empty() {
                         let target_top = original_top + cumulative;
-                        note_deltas[line_index] = target_top - original_note_top;
-                        note_tops[line_index] = target_top;
+                        for &line_index in note_lines {
+                            let original_note_top = stream
+                                .layout
+                                .get(line_index)
+                                .map(|line| line.metrics().block_min_coord)
+                                .unwrap_or(0.0);
+                            note_deltas[line_index] = target_top - original_note_top;
+                            note_tops[line_index] = target_top;
+                        }
                     }
                     cumulative += extra;
                 }
