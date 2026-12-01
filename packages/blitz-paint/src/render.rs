@@ -211,7 +211,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ///
     /// This assumes styles are resolved and layout is complete.
     /// Make sure you do those before trying to render
-    pub fn paint_scene(&self, scene: &mut impl PaintScene) {
+    pub fn paint_scene(&self, scene: &mut impl PaintScene, page: Option<usize>) {
         if self.dom.has_pending_critical_resources() {
             return;
         }
@@ -291,7 +291,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // fragmentation needs of paint — a box broken across two pages loses its far-edge
                 // decorations to the clip, which is `box-decoration-break: slice`.
                 let last = plan.bands.len().saturating_sub(1);
-                for (index, band) in plan.bands.iter().enumerate() {
+                let range = page.map_or(0..plan.bands.len(), |page| page..page.saturating_add(1));
+                for index in range {
+                    let Some(band) = plan.bands.get(index) else {
+                        break;
+                    };
                     let shift = plan.translate(band);
                     let page = plan.fragment_rect(band);
                     let band_rect = Rect::new(
@@ -2486,7 +2490,7 @@ impl ElementCx<'_, '_> {
                 initial_y,
                 self.custom_widget_scenes,
             );
-            painter.paint_scene(scene);
+            painter.paint_scene(scene, None);
         }
     }
 

@@ -49,6 +49,46 @@ pub fn paint_scene(
     x_offset: u32,
     y_offset: u32,
 ) {
+    paint_region(
+        scene,
+        doc,
+        scale,
+        width,
+        height,
+        (x_offset.into(), y_offset.into()),
+        None,
+    );
+}
+
+/// Paint just one sheet, with its paper origin at the surface origin.
+pub fn paint_page(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    page: usize,
+) {
+    let Some(size) = doc.page_box_size() else {
+        return;
+    };
+    let offset = if doc.page_flow_is_vertical() {
+        (f64::from(page as f32 * size.width) * scale, 0.0)
+    } else {
+        (0.0, f64::from(page as f32 * size.height) * scale)
+    };
+    paint_region(scene, doc, scale, width, height, offset, Some(page));
+}
+
+fn paint_region(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    offset: (f64, f64),
+    page: Option<usize>,
+) {
     // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
     // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
     //
@@ -63,11 +103,11 @@ pub fn paint_scene(
         scale,
         width,
         height,
-        -(x_offset as f64),
-        -(y_offset as f64),
+        -offset.0,
+        -offset.1,
         &custom_widget_scenes,
     );
-    generator.paint_scene(scene);
+    generator.paint_scene(scene, page);
 
     // println!(
     //     "Rendered using {} clips (depth: {}) (wanted: {})",
