@@ -2157,20 +2157,35 @@ fn build_inline_layout_into_inner(
     if let Some(ListItemLayout {
         marker,
         position: ListItemLayoutPosition::Inside,
+        marker_style,
     }) = root_node
         .element_data()
         .and_then(|el| el.list_item_data.as_deref())
     {
+        let mut marker_parley_style = marker_style
+            .as_deref()
+            .map(|style| stylo_to_parley::style(inline_context_root_node_id, style, false))
+            .unwrap_or_else(|| parley_style.clone());
+        if let Some(style) = marker_style.as_deref() {
+            use crate::util::ToColorColor as _;
+            marker_parley_style.brush.color =
+                Some(style.get_inherited_text().color.as_color_color());
+        }
         match marker {
             // Bullet glyphs live in the bundled bullet font. The position-outside
             // path already asks for it; without the same span here a marker like
             // disclosure-closed (U+25B8) falls back to the element's own font and
             // renders as a missing glyph.
             Marker::Char(char) => {
-                let mut marker_style = parley_style.clone();
-                marker_style.font_family = BULLET_FONT_FAMILY.into();
-                builder.push_style_span(marker_style);
+                let mut marker_parley_style = marker_parley_style;
+                marker_parley_style.font_family = BULLET_FONT_FAMILY.into();
+                builder.push_style_span(marker_parley_style);
                 builder.push_text(&format!("{char} "));
+                builder.pop_style_span();
+            }
+            Marker::String(str) if marker_style.is_some() => {
+                builder.push_style_span(marker_parley_style);
+                builder.push_text(str);
                 builder.pop_style_span();
             }
             Marker::String(str) => builder.push_text(str),

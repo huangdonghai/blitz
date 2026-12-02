@@ -9,18 +9,21 @@ use parley::{
     PositionedLayoutItem,
 };
 
-use crate::util::ACTION_MOD;
+use crate::util::{ACTION_MOD, Color};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 /// Parley Brush type for Blitz which contains the Blitz node id
 pub struct TextBrush {
     /// The node id for the span
     pub id: NodeId,
+    /// A colour that overrides the node's inherited text colour, used by
+    /// generated boxes such as `::marker` that have no node of their own.
+    pub color: Option<Color>,
 }
 
 impl TextBrush {
     pub(crate) fn from_id(id: NodeId) -> Self {
-        Self { id }
+        Self { id, color: None }
     }
 }
 

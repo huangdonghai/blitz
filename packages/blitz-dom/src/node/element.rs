@@ -918,6 +918,10 @@ impl std::fmt::Debug for SpecialElementData {
 pub struct ListItemLayout {
     pub marker: Marker,
     pub position: ListItemLayoutPosition,
+    /// Computed style of the item's `::marker` pseudo-element, when Stylo
+    /// returns one. The marker layout and its ink use this style; the list
+    /// item's own primary style remains the fallback.
+    pub marker_style: Option<ServoArc<style::properties::ComputedValues>>,
 }
 
 //We seperate chars from strings in order to optimise rendering - ie not needing to

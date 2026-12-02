@@ -1913,6 +1913,7 @@ impl ElementCx<'_, '_> {
         if let Some(ListItemLayout {
             marker,
             position: ListItemLayoutPosition::Outside(layout),
+            ..
         }) = self.list_item
         {
             // Right align and pad the bullet when rendering outside

@@ -1633,7 +1633,9 @@ pub(crate) fn stroke_text_with_data<'a>(
 
                 // The glyph colour comes from the run's own node (the stack top): `color`
                 // inherits, so the innermost inline element already carries the right value.
-                let mut text_color = stack.last().map(|e| e.text_color).unwrap_or(Color::BLACK);
+                let mut text_color = glyph_run.style().brush.color.unwrap_or_else(|| {
+                    stack.last().map(|e| e.text_color).unwrap_or(Color::BLACK)
+                });
                 if let Some(start) = glyph_run
                     .visual_clusters()
                     .next()
