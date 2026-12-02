@@ -4104,6 +4104,7 @@ impl LayoutPassState<'_> {
                 let mut line_by_slot: Vec<Vec<usize>> = vec![Vec::new(); slot_tops.len()];
                 let mut line_slots = vec![0usize; stream.layout.len()];
                 let mut line_heights = vec![0.0; stream.layout.len()];
+                let mut line_ihs = vec![0.0; stream.layout.len()];
                 let mut line_extents = vec![(0.0, 0.0); stream.layout.len()];
                 let mut line_advances = vec![0.0; stream.layout.len()];
                 let mut line_half_leadings = vec![0.0; stream.layout.len()];
@@ -4125,6 +4126,15 @@ impl LayoutPassState<'_> {
                     line_extents[line_index] =
                         (before_baseline, metrics.line_height - before_baseline);
                     line_heights[line_index] = metrics.line_height;
+                    line_ihs[line_index] = line
+                        .items()
+                        .find_map(|item| match item {
+                            parley::PositionedLayoutItem::GlyphRun(run) => {
+                                Some(ideograph_height(run.run().font(), run.run().font_size()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(metrics.line_height);
                     line_advances[line_index] = metrics.advance;
                     let parts = interline_line_parts(&stream, line, scale);
                     if let Some(part) = parts.first() {
@@ -4189,7 +4199,20 @@ impl LayoutPassState<'_> {
                         // A note hugs its own body line: its box bottom sits on the
                         // line's effective top boundary, spare blank stays above.
                         let baseline = if let Some(line) = body_line.filter(|_| simple_previous) {
-                            top + cumulative + extra + top_insets[line] - note_under
+                            // The note's ideographic cell sits centred in its line
+                            // box; hugging means the cell's bottom edge reaches the
+                            // line's boundary, so the box moves down by half the
+                            // difference. Otherwise the ink would look closer to
+                            // the line above.
+                            let note_ih = note_lines
+                                .iter()
+                                .map(|&line| line_ihs[line])
+                                .fold(0.0, f32::max);
+                            top + cumulative
+                                + extra
+                                + top_insets[line]
+                                + (note_height - note_ih) * 0.5
+                                - note_under
                         } else {
                             top + cumulative + note_over
                         };
