@@ -23,6 +23,7 @@ use taffy::{
 };
 
 pub(crate) mod construct;
+pub(crate) mod counter_style;
 pub(crate) mod damage;
 pub mod fragmentation;
 pub(crate) mod inline;

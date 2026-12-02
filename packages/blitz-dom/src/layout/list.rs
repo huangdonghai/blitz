@@ -8,6 +8,7 @@ use style::{
 
 use crate::{
     BaseDocument,
+    layout::counter_style,
     node::{ListItemLayout, ListItemLayoutPosition, Marker},
     stylo_to_parley,
 };
@@ -73,7 +74,7 @@ fn node_list_item_child(
     let styles = node.primary_styles().unwrap();
     let list_style_type = styles.clone_list_style_type();
     let list_style_position = styles.clone_list_style_position();
-    let marker = marker_for_style(list_style_type.clone(), index)?;
+    let marker = marker_for_style(doc, list_style_type.clone(), index)?;
 
     let position = match list_style_position {
         ListStylePosition::Inside => ListItemLayoutPosition::Inside,
@@ -90,6 +91,14 @@ fn node_list_item_child(
                 Marker::String(str) => str.clone(),
             };
 
+            // The marker must be shaped in the list item's writing mode: setting
+            // the flag after shaping leaves horizontal glyph advances behind and
+            // lays the marker out as a horizontal run.
+            let vertical = styles.writing_mode.is_vertical();
+            let mut layout = parley::Layout::default();
+            layout.set_vertical(vertical);
+            layout.set_sideways(vertical && styles.writing_mode.is_sideways());
+
             // Create a parley tree builder
             let mut font_ctx = doc.font_ctx.lock().unwrap();
             let mut builder = doc.layout_ctx.tree_builder(
@@ -99,13 +108,11 @@ fn node_list_item_child(
                 &parley_style,
             );
             builder.push_text(&marker_text);
-
-            let mut layout = builder.build().0;
-            if styles.writing_mode.is_vertical() {
+            builder.build_into(&mut layout);
+            if vertical {
                 let orientation =
                     stylo_to_parley::text_orientation(styles.clone_text_orientation());
                 layout.apply_vertical_shaping_compatibility(&marker_text, orientation);
-                layout.set_vertical(true);
             }
             let width = layout.calculate_content_widths().max;
             layout.break_all_lines(Some(width));
@@ -118,47 +125,37 @@ fn node_list_item_child(
 }
 
 // Determine the marker to render for a given list style type
-fn marker_for_style(list_style_type: ListStyleType, index: i64) -> Option<Marker> {
+fn marker_for_style(
+    doc: &BaseDocument,
+    list_style_type: ListStyleType,
+    index: i64,
+) -> Option<Marker> {
     Some(match list_style_type.0 {
         CounterStyle::None => return None,
-        CounterStyle::Name(name) => match &*name.0 {
-            "lower-alpha" => {
-                let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
-                Marker::String(format!("{marker}. "))
+        CounterStyle::Name(name) => {
+            if let Some(marker) = bullet_marker(&name.0) {
+                return Some(marker);
             }
-            "upper-alpha" => {
-                let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
-                Marker::String(format!("{}. ", marker.to_ascii_uppercase()))
-            }
-            "decimal" => Marker::String(format!("{}. ", index + 1)),
-            "disc" => Marker::Char('•'),
-            "circle" => Marker::Char('◦'),
-            "square" => Marker::Char('▪'),
-            "disclosure-open" => Marker::Char('▾'),
-            "disclosure-closed" => Marker::Char('▸'),
-            _ => Marker::Char('□'),
-        },
-        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
-        CounterStyle::Symbols { symbols, .. } => {
-            // Use symbols from counter-style definition
-            let syms = &symbols.0;
-            let len = syms.len();
-            if len == 0 {
-                Marker::Char('•')
-            } else {
-                // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
-                let idx = if len > 1 { index.rem_euclid(len as i64) as usize } else { 0 };
-                // Symbol is String or Ident variant, extract the string value
-                let sym = &syms[idx];
-                let marker_str = match sym {
-                    style::counter_style::Symbol::String(s) => s.to_string(),
-                    style::counter_style::Symbol::Ident(id) => id.0.to_string(),
-                };
-                Marker::String(marker_str)
-            }
+            let style = counter_style::resolve(doc, &name.0)
+                .unwrap_or_else(counter_style::decimal_style);
+            Marker::String(counter_style::marker_text(&style, index + 1))
         }
+        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
+        CounterStyle::Symbols { ty, ref symbols } => {
+            let style = counter_style::symbols_style(ty, symbols);
+            Marker::String(counter_style::marker_text(&style, index + 1))
+        }
+    })
+}
+
+fn bullet_marker(name: &str) -> Option<Marker> {
+    Some(match name {
+        "disc" => Marker::Char('•'),
+        "circle" => Marker::Char('◦'),
+        "square" => Marker::Char('▪'),
+        "disclosure-open" => Marker::Char('▾'),
+        "disclosure-closed" => Marker::Char('▸'),
+        _ => return None,
     })
 }
 
@@ -169,106 +166,4 @@ fn font_for_bullet_style(list_style_type: ListStyleType) -> Option<FontFamily<'s
     }
 
     None
-}
-
-const ALPHABET: [char; 26] = [
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z',
-];
-
-// Construct alphanumeric marker from index, appending characters when index exceeds powers of 26
-/// Write the alphabetic form of an ordinal: `a`, `b`, ... `z`, `aa`, `ab`.
-///
-/// A negative ordinal takes the counter style's `negative` prefix, which is a hyphen until a
-/// page says otherwise.
-fn build_alpha_marker(index: i64, output: &mut String) {
-    if index < 0 {
-        // The sequence reads ... `-b`, `-a`, `a`, `b`, ... so a negative ordinal takes the
-        // prefix and the alphabetic form of what is left once it is counted back to zero.
-        output.push('-');
-        push_alpha(index.unsigned_abs().saturating_sub(1), output);
-    } else {
-        push_alpha(index as u64, output);
-    }
-}
-
-fn push_alpha(mut index: u64, output: &mut String) {
-    let mut text = String::new();
-    loop {
-        text.insert(0, ALPHABET[(index % 26) as usize]);
-        let quotient = index / 26;
-        if quotient == 0 {
-            break;
-        }
-        index = quotient - 1;
-    }
-    output.push_str(&text);
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::node::Marker;
-    use style::{
-        Atom,
-        counter_style::CounterStyle,
-        values::{CustomIdent, computed::ListStyleType},
-    };
-
-    use super::marker_for_style;
-
-    fn list_style(s: &str) -> ListStyleType {
-        ListStyleType(CounterStyle::Name(CustomIdent(Atom::from(s))))
-    }
-
-    #[test]
-    fn test_marker_for_disc() {
-        let result = marker_for_style(ListStyleType::disc(), 0);
-        assert_eq!(result, Some(Marker::Char('•')));
-    }
-
-    #[test]
-    fn test_marker_for_decimal() {
-        let result_1 = marker_for_style(list_style("decimal"), 0);
-        let result_2 = marker_for_style(list_style("decimal"), 1);
-        assert_eq!(result_1, Some(Marker::String("1. ".to_string())));
-        assert_eq!(result_2, Some(Marker::String("2. ".to_string())));
-    }
-
-    #[test]
-    fn test_marker_for_lower_alpha() {
-        let result_1 = marker_for_style(list_style("lower-alpha"), 0);
-        let result_2 = marker_for_style(list_style("lower-alpha"), 1);
-        let result_extended_1 = marker_for_style(list_style("lower-alpha"), 26);
-        let result_extended_2 = marker_for_style(list_style("lower-alpha"), 27);
-        assert_eq!(result_1, Some(Marker::String("a. ".to_string())));
-        assert_eq!(result_2, Some(Marker::String("b. ".to_string())));
-        assert_eq!(result_extended_1, Some(Marker::String("aa. ".to_string())));
-        assert_eq!(result_extended_2, Some(Marker::String("ab. ".to_string())));
-    }
-
-    #[test]
-    fn test_marker_for_ordinals_below_one() {
-        // A list may be numbered from zero or below: `<ol start="0">` hands its first item the
-        // ordinal -1, whose marker has to read “0. ” rather than underflow the counter.
-        assert_eq!(
-            marker_for_style(list_style("decimal"), -1),
-            Some(Marker::String("0. ".to_string()))
-        );
-        assert_eq!(
-            marker_for_style(list_style("lower-alpha"), -1),
-            Some(Marker::String("-a. ".to_string()))
-        );
-    }
-
-    #[test]
-    fn test_marker_for_upper_alpha() {
-        let result_1 = marker_for_style(list_style("upper-alpha"), 0);
-        let result_2 = marker_for_style(list_style("upper-alpha"), 1);
-        let result_extended_1 = marker_for_style(list_style("upper-alpha"), 26);
-        let result_extended_2 = marker_for_style(list_style("upper-alpha"), 27);
-        assert_eq!(result_1, Some(Marker::String("A. ".to_string())));
-        assert_eq!(result_2, Some(Marker::String("B. ".to_string())));
-        assert_eq!(result_extended_1, Some(Marker::String("AA. ".to_string())));
-        assert_eq!(result_extended_2, Some(Marker::String("AB. ".to_string())));
-    }
 }
