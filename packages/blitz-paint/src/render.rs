@@ -112,6 +112,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// boxes clip the flow at fragment boundaries; the note is separately
     /// clipped to its page's content area.
     margin_note_ancestors: HashSet<NodeId>,
+    /// The page-fragment shift of each inline box inside a paged margin note,
+    /// keyed by node. The note painter moves its text into the fragment;
+    /// the box's element background and border have to move with it.
+    margin_note_shifts: RefCell<HashMap<NodeId, (usize, Vec2)>>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
     pub(crate) hovered_scrollbar: Option<blitz_dom::node::ScrollbarRef>,
@@ -195,6 +199,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             root_element_id,
             page_paint_membership,
             margin_note_ancestors,
+            margin_note_shifts: RefCell::new(HashMap::new()),
             #[cfg(feature = "scrollbars")]
             hovered_scrollbar: dom.hovered_scrollbar(),
             #[cfg(feature = "scrollbars")]
@@ -551,10 +556,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None => Affine::IDENTITY,
         };
 
-        let transform = parent_style_transform
+        let mut transform = parent_style_transform
             * Affine::translate(box_position)
             * node.transform().as_deref().copied().unwrap_or_default()
             * combine_transform;
+        // An inline box in a page-fragmented margin note lives in the note's
+        // shared layout. The note painter gives its text a page-fragment
+        // shift; give the box's background and border the same shift so the
+        // two stay aligned.
+        if let Some(fragment) = frag
+            && let Some(&(page_index, shift)) = self.margin_note_shifts.borrow().get(&node_id)
+            && page_index == fragment.index
+        {
+            transform = transform.then_translate(shift);
+        }
 
         // A box that a fragmentainer cuts, and that asks for `box-decoration-break: clone`, is drawn
         // as its fragment: its own border box shortened to the band, and its content moved inside
@@ -1764,6 +1779,35 @@ impl ElementCx<'_, '_> {
                                 f64::from(group.inline_dx) * self.scale,
                                 f64::from(group.inline_dy) * self.scale,
                             ));
+                        let shift = crate::text::margin_note_fragment_shift(
+                            group,
+                            fragment,
+                            self.context.dom,
+                            note_transform,
+                            page_transform,
+                            self.scale,
+                            self.node.id,
+                        );
+                        {
+                            let mut shifts = self.context.margin_note_shifts.borrow_mut();
+                            let lines = group
+                                .layout
+                                .lines()
+                                .skip(fragment.line_start)
+                                .take(fragment.line_end.saturating_sub(fragment.line_start));
+                            for line in lines {
+                                for item in line.items() {
+                                    let parley::PositionedLayoutItem::InlineBox(inline_box) = item
+                                    else {
+                                        continue;
+                                    };
+                                    shifts.insert(
+                                        NodeId::from_u64(inline_box.id),
+                                        (fragment.page_index, shift),
+                                    );
+                                }
+                            }
+                        }
                         if let Some(clip) = self.page_content_clip {
                             scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
                         }

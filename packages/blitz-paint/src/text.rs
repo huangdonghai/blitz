@@ -3,8 +3,8 @@ use anyrender::filters::{Filter, FilterEffect};
 use blitz_dom::{
     BaseDocument, NodeId,
     node::{
-        InlineNoteFragment, InlineNoteSource, MarginNotePageFragment, RubyPlacement, TextBrush,
-        TextLayout, TextOrientation, VerticalTextPaint,
+        InlineNoteFragment, InlineNoteSource, MarginNoteGroup, MarginNotePageFragment,
+        RubyPlacement, TextBrush, TextLayout, TextOrientation, VerticalTextPaint,
     },
     util::ToColorColor,
 };
@@ -2293,6 +2293,51 @@ pub(crate) fn stroke_interline_notes(
     );
 }
 
+/// The translation from a margin note's continuous coordinates to one page
+/// fragment, in device pixels along the page's block axis.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn margin_note_fragment_shift(
+    group: &MarginNoteGroup,
+    fragment: &MarginNotePageFragment,
+    doc: &BaseDocument,
+    note_transform: Affine,
+    box_transform: Affine,
+    scale: f64,
+    inline_root_id: NodeId,
+) -> Vec2 {
+    #[cfg(feature = "writing-mode")]
+    let vertical = vertical_text(doc, inline_root_id, scale);
+    #[cfg(not(feature = "writing-mode"))]
+    let vertical: Option<VerticalTextPaint> = None;
+    let Some(first_line) = group.layout.get(fragment.line_start) else {
+        return Vec2::ZERO;
+    };
+    let content_box = fragment.content_box;
+    let expected = box_transform.transform_rect_bbox(Rect::new(
+        f64::from(content_box.left),
+        f64::from(content_box.top),
+        f64::from(content_box.right),
+        f64::from(content_box.bottom),
+    ));
+    let block_start = f64::from(first_line.metrics().block_min_coord);
+    match vertical.as_ref() {
+        Some(vertical) if vertical.block_axis_starts_at_right => {
+            let current = (note_transform
+                * Point::new(f64::from(vertical.block_extent) - block_start, 0.0))
+            .x;
+            Vec2::new(expected.x1 - current, 0.0)
+        }
+        Some(_) => {
+            let current = (note_transform * Point::new(block_start, 0.0)).x;
+            Vec2::new(expected.x0 - current, 0.0)
+        }
+        None => {
+            let current = (note_transform * Point::new(0.0, block_start)).y;
+            Vec2::new(0.0, expected.y0 - current)
+        }
+    }
+}
+
 pub(crate) fn stroke_margin_note_group(
     scene: &mut impl PaintScene,
     group: &blitz_dom::node::MarginNoteGroup,
@@ -2319,7 +2364,6 @@ pub(crate) fn stroke_margin_note_group(
         .resolve_to_absolute(&current_color)
         .as_srgb_color();
     let border = styles.get_border();
-    let content_box = fragment.map_or(group.content_box, |fragment| fragment.content_box);
     let padding_box = fragment.map_or(group.padding_box, |fragment| fragment.padding_box);
     let border_box = fragment.map_or(group.border_box, |fragment| fragment.border_box);
     let line_start = fragment.map_or(0, |fragment| fragment.line_start);
@@ -2412,35 +2456,16 @@ pub(crate) fn stroke_margin_note_group(
     let vertical: Option<VerticalTextPaint> = None;
 
     let mut text_transform = transform;
-    if fragment.is_some()
-        && let Some(first_line) = group.layout.get(line_start)
-    {
-        let expected = box_transform.transform_rect_bbox(Rect::new(
-            f64::from(content_box.left),
-            f64::from(content_box.top),
-            f64::from(content_box.right),
-            f64::from(content_box.bottom),
-        ));
-        let block_start = f64::from(first_line.metrics().block_min_coord);
-        let shift = match vertical.as_ref() {
-            Some(vertical) if vertical.block_axis_starts_at_right => {
-                let current = (text_transform
-                    * Point::new(
-                        f64::from(vertical.block_extent) - block_start,
-                        0.0,
-                    ))
-                .x;
-                Vec2::new(expected.x1 - current, 0.0)
-            }
-            Some(_) => {
-                let current = (text_transform * Point::new(block_start, 0.0)).x;
-                Vec2::new(expected.x0 - current, 0.0)
-            }
-            None => {
-                let current = (text_transform * Point::new(0.0, block_start)).y;
-                Vec2::new(0.0, expected.y0 - current)
-            }
-        };
+    if let Some(fragment) = fragment {
+        let shift = margin_note_fragment_shift(
+            group,
+            fragment,
+            doc,
+            transform,
+            box_transform,
+            scale,
+            inline_root_id,
+        );
         text_transform = Affine::translate(shift) * text_transform;
     }
 
