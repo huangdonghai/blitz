@@ -1257,6 +1257,36 @@ fn inline_note_range_height(
     )
 }
 
+/// The block-axis advance of 「水」 at `font_size`: the font's ideographic cell
+/// height (`ih`), which the interline notes use to measure the blank between
+/// two body lines.
+fn ideograph_height(font: &parley::FontData, font_size: f32) -> f32 {
+    use skrifa::MetadataProvider as _;
+    use skrifa::raw::TableProvider as _;
+
+    let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
+        return font_size;
+    };
+    let Some(glyph_id) = font_ref.charmap().map('水') else {
+        return font_size;
+    };
+    let Some(units_per_em) = font_ref
+        .head()
+        .ok()
+        .map(|head| head.units_per_em() as f32)
+    else {
+        return font_size;
+    };
+    let Some(advance) = font_ref
+        .vmtx()
+        .ok()
+        .and_then(|vmtx| vmtx.advance(glyph_id))
+    else {
+        return font_size;
+    };
+    advance as f32 / units_per_em * font_size
+}
+
 fn note_unit_range_height(
     vertical: bool,
     strut_line_height: f32,
@@ -3680,10 +3710,11 @@ impl LayoutPassState<'_> {
                         .unwrap_or(fragment.first_line_height);
                     let first_gap =
                         ((fragment.first_line_height - first_font_size) * 0.5).max(0.0);
-                    let first_boundary =
-                        (line.metrics().line_height - inline_box.height) * 0.5
-                            + fragment.block_start_inset;
-                    inline_boundaries[line_index].push((first_boundary, first_gap));
+                    let centering =
+                        (line.metrics().line_height - inline_box.height) * 0.5;
+                    let first_boundary = centering + fragment.block_start_inset;
+                    let second_boundary = centering + fragment.block_end_inset;
+                    inline_boundaries[line_index].push((first_boundary, first_gap, second_boundary));
 
                     if !source.layout.is_rtl() {
                         let box_ids = source
@@ -3743,6 +3774,39 @@ impl LayoutPassState<'_> {
                     .map(|line| line.metrics().block_min_coord)
                     .collect::<Vec<_>>();
                 let body_original_height = height;
+                let body_ihs = body_lines
+                    .iter()
+                    .map(|line| {
+                        line.items()
+                            .find_map(|item| match item {
+                                parley::PositionedLayoutItem::GlyphRun(run) => {
+                                    Some(ideograph_height(run.run().font(), run.run().font_size()))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(body_font_size)
+                    })
+                    .collect::<Vec<_>>();
+                // The blank above a body line starts at its effective top boundary:
+                // the first subline of an inline note when it has one, otherwise the
+                // character cell's top, which is `ih` inside the line box.
+                let mut top_insets = vec![0.0; body_lines.len()];
+                let mut bottom_insets = vec![0.0; body_lines.len()];
+                for line in 0..body_lines.len() {
+                    let (mut top, mut bottom) = (f32::INFINITY, f32::INFINITY);
+                    for &(fragment_top, _, fragment_bottom) in &inline_boundaries[line] {
+                        top = top.min(fragment_top);
+                        bottom = bottom.min(fragment_bottom);
+                    }
+                    if top.is_finite() {
+                        top_insets[line] = top;
+                        bottom_insets[line] = bottom;
+                    } else {
+                        let half = ((body_line_heights[line] - body_ihs[line]) * 0.5).max(0.0);
+                        top_insets[line] = half;
+                        bottom_insets[line] = half;
+                    }
+                }
                 let first_slot = InterlineSlot::body(anchors[0].slot);
                 let mut anchor_by_source = vec![None; stream.sources.len()];
                 for anchor in &anchors {
@@ -4100,19 +4164,35 @@ impl LayoutPassState<'_> {
                     {
                         inline_boundaries[line]
                             .iter()
-                            .map(|(boundary, inline_gap)| {
+                            .map(|(boundary, inline_gap, _)| {
                                 boundary + note_gap.min(*inline_gap)
                             })
                             .fold(f32::INFINITY, f32::min)
                     } else {
                         note_gap.min(body_gap_for_line)
                     };
-                    let extra = note_height - adjustment;
+                    let simple_previous = body_line.is_some_and(|line| {
+                        line == 0 || body_slots[line] == body_slots[line - 1] + 1
+                    });
+                    let extra = if let Some(line) = body_line
+                        && simple_previous
+                    {
+                        let prev_bottom = if line == 0 { 0.0 } else { bottom_insets[line - 1] };
+                        (note_height - (prev_bottom + top_insets[line])).max(0.0)
+                    } else {
+                        note_height - adjustment
+                    };
                     if let Some(line) = body_line {
                         body_offsets[line] = top - body_line_tops[line] + cumulative + extra;
                     }
                     if !note_lines.is_empty() {
-                        let baseline = top + cumulative + note_over;
+                        // A note hugs its own body line: its box bottom sits on the
+                        // line's effective top boundary, spare blank stays above.
+                        let baseline = if let Some(line) = body_line.filter(|_| simple_previous) {
+                            top + cumulative + extra + top_insets[line] - note_under
+                        } else {
+                            top + cumulative + note_over
+                        };
                         for &line_index in note_lines {
                             let original_note_top = stream
                                 .layout
