@@ -4105,6 +4105,7 @@ impl LayoutPassState<'_> {
                 let mut line_slots = vec![0usize; stream.layout.len()];
                 let mut line_heights = vec![0.0; stream.layout.len()];
                 let mut line_ihs = vec![0.0; stream.layout.len()];
+                let mut line_font_sizes = vec![0.0; stream.layout.len()];
                 let mut line_extents = vec![(0.0, 0.0); stream.layout.len()];
                 let mut line_advances = vec![0.0; stream.layout.len()];
                 let mut line_half_leadings = vec![0.0; stream.layout.len()];
@@ -4135,6 +4136,15 @@ impl LayoutPassState<'_> {
                             _ => None,
                         })
                         .unwrap_or(metrics.line_height);
+                    line_font_sizes[line_index] = line
+                        .items()
+                        .filter_map(|item| match item {
+                            parley::PositionedLayoutItem::GlyphRun(run) => {
+                                Some(run.run().font_size())
+                            }
+                            _ => None,
+                        })
+                        .fold(0.0, f32::max);
                     line_advances[line_index] = metrics.advance;
                     let parts = interline_line_parts(&stream, line, scale);
                     if let Some(part) = parts.first() {
@@ -4159,6 +4169,13 @@ impl LayoutPassState<'_> {
                                 )
                             });
                     let note_height = note_over + note_under;
+                    // Keep one tenth of the note's own em between the note's
+                    // ideographic cell and the body line it annotates.
+                    let note_clearance = note_lines
+                        .iter()
+                        .map(|&line| line_font_sizes[line])
+                        .fold(0.0, f32::max)
+                        * 0.1;
                     let note_gap = note_lines
                         .iter()
                         .map(|&line| line_half_leadings[line] + note_under - line_extents[line].1)
@@ -4184,11 +4201,16 @@ impl LayoutPassState<'_> {
                     let simple_previous = body_line.is_some_and(|line| {
                         line == 0 || body_slots[line] == body_slots[line - 1] + 1
                     });
-                    let extra = if let Some(line) = body_line
-                        && simple_previous
-                    {
-                        let prev_bottom = if line == 0 { 0.0 } else { bottom_insets[line - 1] };
-                        (note_height - (prev_bottom + top_insets[line])).max(0.0)
+                    let extra = if let Some(line) = body_line {
+                        if simple_previous {
+                            let prev_bottom =
+                                if line == 0 { 0.0 } else { bottom_insets[line - 1] };
+                            (note_height + note_clearance
+                                - (prev_bottom + top_insets[line]))
+                                .max(0.0)
+                        } else {
+                            note_height + note_clearance - adjustment
+                        }
                     } else {
                         note_height - adjustment
                     };
@@ -4213,6 +4235,7 @@ impl LayoutPassState<'_> {
                                 + top_insets[line]
                                 + (note_height - note_ih) * 0.5
                                 - note_under
+                                - note_clearance
                         } else {
                             top + cumulative + note_over
                         };
