@@ -85,6 +85,11 @@ fn node_list_item_child(
                 parley_style.font_family = font_family;
             }
 
+            let marker_text = match &marker {
+                Marker::Char(char) => char.to_string(),
+                Marker::String(str) => str.clone(),
+            };
+
             // Create a parley tree builder
             let mut font_ctx = doc.font_ctx.lock().unwrap();
             let mut builder = doc.layout_ctx.tree_builder(
@@ -93,16 +98,15 @@ fn node_list_item_child(
                 true,
                 &parley_style,
             );
-
-            match &marker {
-                Marker::Char(char) => {
-                    let mut buf = [0u8; 4];
-                    builder.push_text(char.encode_utf8(&mut buf));
-                }
-                Marker::String(str) => builder.push_text(str),
-            };
+            builder.push_text(&marker_text);
 
             let mut layout = builder.build().0;
+            if styles.writing_mode.is_vertical() {
+                let orientation =
+                    stylo_to_parley::text_orientation(styles.clone_text_orientation());
+                layout.apply_vertical_shaping_compatibility(&marker_text, orientation);
+                layout.set_vertical(true);
+            }
             let width = layout.calculate_content_widths().max;
             layout.break_all_lines(Some(width));
 

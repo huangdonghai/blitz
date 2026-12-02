@@ -1920,40 +1920,84 @@ impl ElementCx<'_, '_> {
                 Marker::Char(_) => 8.0,
                 Marker::String(_) => 0.0,
             };
+            let marker_text = match marker {
+                Marker::Char(char) => char.to_string(),
+                Marker::String(str) => str.clone(),
+            };
             // Outside markers are placed outside the list item's border box
             // (`pos` is the origin of its content box)
             let item_layout = self.node.final_layout();
-            let x_offset = -(layout.full_width() / layout.scale()
-                + x_padding
-                + item_layout.padding.left
-                + item_layout.border.left);
-
-            // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some((text_layout, first_text_line)) = self
-                .element
-                .inline_layout_data
-                .as_ref()
-                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
-                .filter(|_| !at_content_edge)
-            {
-                (first_text_line.metrics().baseline
-                    - layout.lines().next().unwrap().metrics().baseline)
-                    / layout.scale()
-                    + text_layout.block_offset
+            let vertical =
+                crate::text::vertical_text(self.context.dom, self.node.id, self.scale);
+            let (x_offset, y_offset) = if let Some(vertical) = vertical.as_ref() {
+                // In a vertical writing mode the outside marker stands above the
+                // list item's first column (below it when the inline axis is
+                // mirrored), and its block start stays on the item's block-start
+                // edge.
+                let marker_inline = f64::from(layout.full_width() / layout.scale());
+                let gap = f64::from(x_padding);
+                if vertical.inline_axis_needs_mirror {
+                    let content_height = f64::from(item_layout.size.height)
+                        - f64::from(
+                            item_layout.padding.top
+                                + item_layout.padding.bottom
+                                + item_layout.border.top
+                                + item_layout.border.bottom,
+                        );
+                    let inline_extent = f64::from(vertical.inline_extent) / self.scale;
+                    (
+                        0.0,
+                        content_height
+                            + f64::from(item_layout.padding.bottom + item_layout.border.bottom)
+                            + gap
+                            - inline_extent
+                            + marker_inline,
+                    )
+                } else {
+                    (
+                        0.0,
+                        -(marker_inline
+                            + gap
+                            + f64::from(item_layout.padding.top)
+                            + f64::from(item_layout.border.top)),
+                    )
+                }
             } else {
-                0.0
+                let x_offset = -(layout.full_width() / layout.scale()
+                    + x_padding
+                    + item_layout.padding.left
+                    + item_layout.border.left);
+
+                // Align the marker with the baseline of the first line of text in the list item
+                let y_offset = if let Some((text_layout, first_text_line)) = self
+                    .element
+                    .inline_layout_data
+                    .as_ref()
+                    .and_then(|text_layout| {
+                        Some((text_layout, text_layout.layout.lines().next()?))
+                    })
+                    .filter(|_| !at_content_edge)
+                {
+                    (first_text_line.metrics().baseline
+                        - layout.lines().next().unwrap().metrics().baseline)
+                        / layout.scale()
+                        + text_layout.block_offset
+                } else {
+                    0.0
+                };
+                (f64::from(x_offset), f64::from(y_offset))
             };
 
             let pos = Point {
-                x: pos.x + x_offset as f64,
-                y: pos.y + y_offset as f64,
+                x: pos.x + x_offset,
+                y: pos.y + y_offset,
             };
 
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-            crate::text::stroke_text(
+            crate::text::stroke_text_with_data(
                 scene,
                 layout.lines(),
                 self.context.dom,
@@ -1961,6 +2005,11 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 self.local_cull_rect(transform),
+                &marker_text,
+                &[],
+                &[],
+                0,
+                &[],
                 &mut draw_text_context,
             );
         }
