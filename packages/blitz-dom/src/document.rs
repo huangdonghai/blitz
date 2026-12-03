@@ -29,7 +29,7 @@ use cursor_icon::CursorIcon;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
 use parley::{
-    BreakReason, Cluster, ClusterSide, FontContext, PlainEditorDriver, PositionedLayoutItem,
+    BreakReason, Cluster, ClusterSide, Cursor, FontContext, PlainEditorDriver, PositionedLayoutItem,
 };
 use selectors::{Element, matching::QuirksMode};
 use smallvec::SmallVec;
@@ -1692,6 +1692,7 @@ impl BaseDocument {
         if !self.has_margin_notes {
             return None;
         }
+        let plan = self.root_element().break_plan.as_deref();
         for &root_id in &self.margin_note_roots {
             let Some(node) = self.get_node(root_id) else {
                 continue;
@@ -1708,13 +1709,9 @@ impl BaseDocument {
                     if let Some(hit) = margin_note_atomic_offset(
                         self,
                         &group.layout,
-                        group.content_box,
-                        0,
-                        group.layout.lines().count(),
+                        0..group.layout.len(),
                         x,
                         y,
-                        scale,
-                        text.vertical_text.as_ref(),
                     ) {
                         return Some(hit);
                     }
@@ -1729,40 +1726,28 @@ impl BaseDocument {
                     ) {
                         return Some((group.node_id, offset));
                     }
-                } else {
+                } else if let Some(plan) = plan {
                     for fragment in &group.page_fragments {
-                        // Pointer coordinates are document-flow coordinates,
-                        // while a fragment's box is stated on its own page's
-                        // canvas. Shift the pointer to that page's canvas
-                        // before testing the fragment.
-                        let (x, y) = self
-                            .page_flow_origin(fragment.page_index)
-                            .map_or((x, y), |(origin_x, origin_y)| {
-                                let (canvas_x, canvas_y) = self
-                                    .root_element()
-                                    .break_plan
-                                    .as_deref()
-                                    .map(|plan| match plan.axis {
-                                        crate::layout::fragmentation::FlowAxis::Y => {
-                                            (0.0, fragment.page_index as f32 * plan.stride)
-                                        }
-                                        crate::layout::fragmentation::FlowAxis::X => {
-                                            (fragment.page_index as f32 * plan.stride, 0.0)
-                                        }
-                                    })
-                                    .unwrap_or((0.0, 0.0));
-                                (x + canvas_x - origin_x, y + canvas_y - origin_y)
-                            });
+                        let Some(band) = plan.bands.get(fragment.page_index) else {
+                            continue;
+                        };
+                        let page_shift = plan.translate(band);
+                        let canvas_x = x + page_shift.x;
+                        let canvas_y = y + page_shift.y;
+                        // The note's page fragment overrides the normal page
+                        // translation on the block axis. Undo that shift to
+                        // hit the inline children's boxes in continuous flow.
+                        let (child_x, child_y) = if text.vertical_text.is_some() {
+                            (canvas_x - fragment.shift_x, y)
+                        } else {
+                            (x, canvas_y - fragment.shift_y)
+                        };
                         if let Some(hit) = margin_note_atomic_offset(
                             self,
                             &group.layout,
-                            fragment.content_box,
-                            fragment.line_start,
-                            fragment.line_end,
-                            x,
-                            y,
-                            scale,
-                            text.vertical_text.as_ref(),
+                            fragment.line_start..fragment.line_end,
+                            child_x,
+                            child_y,
                         ) {
                             return Some(hit);
                         }
@@ -1770,8 +1755,8 @@ impl BaseDocument {
                             &group.layout,
                             fragment.content_box,
                             fragment.line_start,
-                            x,
-                            y,
+                            canvas_x,
+                            canvas_y,
                             scale,
                             text.vertical_text.as_ref(),
                         ) {
@@ -3203,6 +3188,9 @@ impl BaseDocument {
     /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
     /// Returns empty vec if no selection.
     pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
+        if !self.text_selection.is_active() {
+            return Vec::new();
+        }
         let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
 
         let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
@@ -3377,38 +3365,11 @@ impl AsMut<BaseDocument> for BaseDocument {
 fn margin_note_atomic_offset(
     doc: &BaseDocument,
     layout: &parley::layout::Layout<TextBrush>,
-    content_box: crate::node::MarginNoteRect,
-    first_line_index: usize,
-    end_line_index: usize,
+    lines: std::ops::Range<usize>,
     x: f32,
     y: f32,
-    scale: f32,
-    vertical: Option<&crate::node::VerticalTextPaint>,
 ) -> Option<(NodeId, usize)> {
-    let first_line = layout.get(first_line_index)?;
-    let first_block = first_line.metrics().block_min_coord;
-    for line in layout.lines().skip(first_line_index).take(end_line_index.saturating_sub(first_line_index)) {
-        let metrics = line.metrics();
-        let block_delta = (metrics.block_min_coord - first_block) / scale;
-        let (line_x, line_y) = match vertical {
-            Some(vertical) => {
-                let block = if vertical.block_axis_starts_at_right {
-                    content_box.right - block_delta
-                } else {
-                    content_box.left + block_delta
-                };
-                let inline = if vertical.inline_axis_needs_mirror {
-                    content_box.bottom - metrics.inline_min_coord / scale
-                } else {
-                    content_box.top + metrics.inline_min_coord / scale
-                };
-                (block, inline)
-            }
-            None => (
-                content_box.left + metrics.inline_min_coord / scale,
-                content_box.top + block_delta,
-            ),
-        };
+    for line in layout.lines().skip(lines.start).take(lines.len()) {
         for item in line.items() {
             let PositionedLayoutItem::InlineBox(inline_box) = item else {
                 continue;
@@ -3416,74 +3377,37 @@ fn margin_note_atomic_offset(
             if inline_box.kind != parley::InlineBoxKind::InFlow {
                 continue;
             }
-            let (box_x, box_y) = match vertical {
-                Some(vertical) => {
-                    let y = if vertical.inline_axis_needs_mirror {
-                        line_y - inline_box.x / scale
-                    } else {
-                        line_y + inline_box.x / scale
-                    };
-                    let block_delta = (inline_box.y - first_block) / scale;
-                    let x = if vertical.block_axis_starts_at_right {
-                        content_box.right - block_delta
-                    } else {
-                        content_box.left + block_delta
-                    };
-                    (x, y)
-                }
-                None => (
-                    line_x + inline_box.x / scale,
-                    content_box.top + (inline_box.y - first_block) / scale,
-                ),
-            };
-            let box_w = inline_box.width / scale;
-            let box_h = inline_box.height / scale;
-            if x < box_x || x > box_x + box_w || y < box_y || y > box_y + box_h {
-                continue;
-            }
-            if let Some(offset) = atomic_child_offset(
-                doc,
-                NodeId::from_u64(inline_box.id),
-                x - box_x,
-                y - box_y,
-            ) {
-                return Some((NodeId::from_u64(inline_box.id), offset));
+            let id = NodeId::from_u64(inline_box.id);
+            if let Some(offset) = doc.get_node(id).and_then(|node| atomic_child_offset(node, x, y)) {
+                return Some((id, offset));
             }
         }
     }
     None
 }
 
-fn atomic_child_offset(doc: &BaseDocument, node_id: NodeId, x: f32, y: f32) -> Option<usize> {
-    let node = doc.get_node(node_id)?;
-    let layout = node
-        .element_data()
-        .and_then(|element| element.inline_layout_data.as_ref())?;
+fn atomic_child_offset(node: &Node, x: f32, y: f32) -> Option<usize> {
+    let layout = node.element_data()?.inline_layout_data.as_ref()?;
+    if layout.text.is_empty() {
+        return None;
+    }
+    // Use the physical border box paint uses. The Parley placeholder gives
+    // logical margin-box dimensions and does not include final positioning.
     let box_layout = node.final_layout();
-    let content_x = x - box_layout.margin.left - box_layout.border.left - box_layout.padding.left;
-    let content_y = y - box_layout.margin.top - box_layout.border.top - box_layout.padding.top;
+    let scroll = node.scroll_offset();
+    let origin = node.absolute_position(scroll.x as f32, scroll.y as f32);
+    let (x, y) = (x - origin.x, y - origin.y);
+    if !(0.0..=box_layout.size.width).contains(&x) || !(0.0..=box_layout.size.height).contains(&y) {
+        return None;
+    }
+    let content_x = x + scroll.x as f32 - box_layout.border.left - box_layout.padding.left;
+    let content_y = y + scroll.y as f32 - box_layout.border.top - box_layout.padding.top;
     let scale = layout.layout.scale();
     let (layout_x, layout_y) = layout.layout_point(content_x, content_y);
-    let Some((cluster, side)) =
-        Cluster::from_point_exact(&layout.layout, layout_x * scale, layout_y * scale)
-    else {
-        // A border, padding or background edge still belongs to the badge.
-        // Without a glyph there is no cluster, but selecting the atom from
-        // its start gives the user the element they visibly clicked.
-        return Some(0);
-    };
-    let is_leading = side == ClusterSide::Left;
-    Some(if cluster.is_rtl() {
-        if is_leading {
-            cluster.text_range().end
-        } else {
-            cluster.text_range().start
-        }
-    } else if is_leading || cluster.is_line_break() == Some(BreakReason::Explicit) {
-        cluster.text_range().start
-    } else {
-        cluster.text_range().end
-    })
+    // Resolve padding and borders to the nearest caret as well, so dragging
+    // to the trailing edge still reaches the end of the last character.
+    let caret = Cursor::from_point(&layout.layout, layout_x * scale, layout_y * scale);
+    Some(caret.index())
 }
 
 fn margin_note_offset(
