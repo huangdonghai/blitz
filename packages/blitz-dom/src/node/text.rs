@@ -495,20 +495,82 @@ impl TextLayout {
         if let Some(stream) = self.interline.as_ref() {
             // The stream keeps DOM order even when an end-anchored fragment is
             // laid out before an earlier note or beside it on the same slot.
+            // A point inside a note's slot that misses its glyphs is still in
+            // that note's line, not in the body line painted behind the slot;
+            // clamp it to the slot's near end instead of letting the body
+            // nearest-hit take the drag into a line the pointer never reached.
+            let mut clamped: Option<(f32, NodeId, usize)> = None;
             for line in stream.layout.lines() {
-                let Some((cluster, side)) = Cluster::from_line_point_exact(&line, note_x, note_y)
-                else {
+                let metrics = line.metrics();
+                if let Some((cluster, side)) =
+                    Cluster::from_line_point_exact(&line, note_x, note_y)
+                {
+                    let range = cluster.text_range();
+                    if let Some(source) = stream.sources.iter().find(|source| {
+                        source.active
+                            && source.text_range.start <= range.start
+                            && range.end <= source.text_range.end
+                    }) {
+                        let offset = cluster_offset(&cluster, side);
+                        return Some((source.node_id, offset - source.text_range.start));
+                    }
+                }
+                if note_y < metrics.block_min_coord || note_y >= metrics.block_max_coord {
+                    continue;
+                }
+                let start = metrics.offset + metrics.inline_min_coord;
+                let end = start + metrics.advance;
+                let at_end = note_x >= end;
+                if note_x >= start && !at_end {
+                    continue;
+                }
+                let mut edge = None;
+                for item in line.items() {
+                    if let PositionedLayoutItem::GlyphRun(run) = item {
+                        let cluster = if at_end {
+                            run.run().visual_clusters().last()
+                        } else {
+                            run.run().visual_clusters().next()
+                        };
+                        if let Some(cluster) = cluster
+                            && !cluster.is_hard_line_break()
+                        {
+                            edge = Some(cluster.text_range());
+                            if !at_end {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some(range) = edge else {
                     continue;
                 };
-                let range = cluster.text_range();
-                if let Some(source) = stream.sources.iter().find(|source| {
+                let Some(source) = stream.sources.iter().find(|source| {
                     source.active
                         && source.text_range.start <= range.start
                         && range.end <= source.text_range.end
-                }) {
-                    let offset = cluster_offset(&cluster, side);
-                    return Some((source.node_id, offset - source.text_range.start));
+                }) else {
+                    continue;
+                };
+                let distance = if at_end {
+                    note_x - end
+                } else {
+                    start - note_x
+                };
+                if clamped.is_none_or(|(best, _, _)| distance < best) {
+                    clamped = Some((
+                        distance,
+                        source.node_id,
+                        if at_end {
+                            range.end - source.text_range.start
+                        } else {
+                            range.start - source.text_range.start
+                        },
+                    ));
                 }
+            }
+            if let Some((_, node, offset)) = clamped {
+                return Some((node, offset));
             }
         }
 
