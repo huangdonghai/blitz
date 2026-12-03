@@ -28,7 +28,9 @@ use blitz_traits::shell::{DummyShellProvider, ShellProvider, Viewport};
 use cursor_icon::CursorIcon;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
-use parley::{BreakReason, Cluster, ClusterSide, FontContext, PlainEditorDriver};
+use parley::{
+    BreakReason, Cluster, ClusterSide, FontContext, PlainEditorDriver, PositionedLayoutItem,
+};
 use selectors::{Element, matching::QuirksMode};
 use smallvec::SmallVec;
 use std::any::Any;
@@ -243,6 +245,9 @@ pub struct BaseDocument {
     pub(crate) page_box: Option<crate::layout::fragmentation::PageBox>,
     /// Conservative per-page node membership, rebuilt when geometry changes.
     page_paint_membership: RefCell<Option<Arc<crate::layout::fragmentation::PagePaintMembership>>>,
+    /// Painted-order selection segments, rebuilt when layout changes.
+    pub(crate) selection_segments:
+        RefCell<Option<(u64, Rc<Vec<crate::selection_order::Segment>>)>>,
     /// Whether the last layout produced any margin-note groups.
     pub(crate) has_margin_notes: bool,
     /// Inline roots that own at least one margin-note group.
@@ -498,6 +503,7 @@ impl BaseDocument {
             media_type,
             page_box: None,
             page_paint_membership: RefCell::new(None),
+            selection_segments: RefCell::new(None),
             page_paint_epoch: 1,
             has_margin_notes: false,
             margin_note_roots: Vec::new(),
@@ -1699,6 +1705,19 @@ impl BaseDocument {
             let scale = text.layout.scale();
             for group in &text.margin_note_groups {
                 if group.page_fragments.is_empty() {
+                    if let Some(hit) = margin_note_atomic_offset(
+                        self,
+                        &group.layout,
+                        group.content_box,
+                        0,
+                        group.layout.lines().count(),
+                        x,
+                        y,
+                        scale,
+                        text.vertical_text.as_ref(),
+                    ) {
+                        return Some(hit);
+                    }
                     if let Some(offset) = margin_note_offset(
                         &group.layout,
                         group.content_box,
@@ -1712,6 +1731,19 @@ impl BaseDocument {
                     }
                 } else {
                     for fragment in &group.page_fragments {
+                        if let Some(hit) = margin_note_atomic_offset(
+                            self,
+                            &group.layout,
+                            fragment.content_box,
+                            fragment.line_start,
+                            fragment.line_end,
+                            x,
+                            y,
+                            scale,
+                            text.vertical_text.as_ref(),
+                        ) {
+                            return Some(hit);
+                        }
                         if let Some(offset) = margin_note_offset(
                             &group.layout,
                             fragment.content_box,
@@ -2822,19 +2854,22 @@ impl BaseDocument {
 
         let mut result = String::new();
         let mut previous: Option<NodeId> = None;
+        let atomic_note_roots = crate::selection_order::atomic_note_roots(self);
         for (node_id, start, end) in &ranges {
             let Some(text) = self.selection_text(*node_id, *start, *end) else {
                 continue;
             };
 
-            // Stretches of one root's text, and a note's text at its anchor
-            // inside that root, are contiguous in the document and must not be
-            // separated. A space marks the boundary between two inline roots
-            // (two paragraphs, say).
+            // Ranges arrive in painted order. Keep a space only at the
+            // boundary between two inline roots (two paragraphs, say), not
+            // between a root and a note layout or an atomic badge inside a
+            // note.
             if let Some(previous) = previous
                 && previous != *node_id
                 && self.is_inline_root_node(previous)
                 && self.is_inline_root_node(*node_id)
+                && !atomic_note_roots.contains(&previous)
+                && !atomic_note_roots.contains(node_id)
             {
                 result.push(' ');
             }
@@ -3048,13 +3083,13 @@ impl BaseDocument {
         }
     }
 
-    /// The selection's ranges in reading order.
+    /// Document-order fallback for endpoints that the painted-order walk
+    /// cannot place.
     ///
     /// A root's text is cut at every note anchored inside the selected part
-    /// and the note's own range takes its place, so the same root can appear
-    /// more than once and note text keeps its position for copying. When a
-    /// note is one of the endpoints, only the selected part of its text is
-    /// emitted and the root ends at the note's anchor.
+    /// and the note's own range takes its place. The painted-order path in
+    /// [`crate::selection_order`] is preferred for ordinary note selections;
+    /// this path keeps anonymous-block and other non-layout endpoints usable.
     #[allow(clippy::type_complexity)]
     fn ordered_selection_ranges(
         &self,
@@ -3168,9 +3203,20 @@ impl BaseDocument {
             return Vec::new();
         }
 
-        // Both endpoints land in a text source this document can place (an
-        // inline root, or a note anchored in one): walk them in reading order.
-        // This is the only path that can interleave note text with the body.
+        // Prefer the painted order: notes are selected where they are drawn,
+        // not at their declaration anchors.
+        if let Some(ranges) = crate::selection_order::selection_ranges(
+            self,
+            anchor_node,
+            self.text_selection.anchor.offset,
+            focus_node,
+            self.text_selection.focus.offset,
+        ) {
+            return ranges;
+        }
+
+        // Fall back to document order for endpoints that are not part of an
+        // inline layout this document can place.
         if let (Some(anchor), Some(focus)) = (
             self.selection_position(anchor_node, self.text_selection.anchor.offset),
             self.selection_position(focus_node, self.text_selection.focus.offset),
@@ -3304,6 +3350,108 @@ impl AsMut<BaseDocument> for BaseDocument {
     fn as_mut(&mut self) -> &mut BaseDocument {
         self
     }
+}
+
+fn margin_note_atomic_offset(
+    doc: &BaseDocument,
+    layout: &parley::layout::Layout<TextBrush>,
+    content_box: crate::node::MarginNoteRect,
+    first_line_index: usize,
+    end_line_index: usize,
+    x: f32,
+    y: f32,
+    scale: f32,
+    vertical: Option<&crate::node::VerticalTextPaint>,
+) -> Option<(NodeId, usize)> {
+    let first_line = layout.get(first_line_index)?;
+    let first_block = first_line.metrics().block_min_coord;
+    for line in layout.lines().skip(first_line_index).take(end_line_index.saturating_sub(first_line_index)) {
+        let metrics = line.metrics();
+        let block_delta = (metrics.block_min_coord - first_block) / scale;
+        let (line_x, line_y) = match vertical {
+            Some(vertical) => {
+                let block = if vertical.block_axis_starts_at_right {
+                    content_box.right - block_delta
+                } else {
+                    content_box.left + block_delta
+                };
+                let inline = if vertical.inline_axis_needs_mirror {
+                    content_box.bottom - metrics.inline_min_coord / scale
+                } else {
+                    content_box.top + metrics.inline_min_coord / scale
+                };
+                (block, inline)
+            }
+            None => (
+                content_box.left + metrics.inline_min_coord / scale,
+                content_box.top + block_delta,
+            ),
+        };
+        for item in line.items() {
+            let PositionedLayoutItem::InlineBox(inline_box) = item else {
+                continue;
+            };
+            if inline_box.kind != parley::InlineBoxKind::InFlow {
+                continue;
+            }
+            let (box_x, box_y) = match vertical {
+                Some(vertical) => {
+                    let y = if vertical.inline_axis_needs_mirror {
+                        line_y - inline_box.x / scale
+                    } else {
+                        line_y + inline_box.x / scale
+                    };
+                    let x = if vertical.block_axis_starts_at_right {
+                        line_x - inline_box.y / scale
+                    } else {
+                        line_x + inline_box.y / scale
+                    };
+                    (x, y)
+                }
+                None => (line_x + inline_box.x / scale, line_y + inline_box.y / scale),
+            };
+            let box_w = inline_box.width / scale;
+            let box_h = inline_box.height / scale;
+            if x < box_x || x > box_x + box_w || y < box_y || y > box_y + box_h {
+                continue;
+            }
+            if let Some(offset) = atomic_child_offset(
+                doc,
+                NodeId::from_u64(inline_box.id),
+                x - box_x,
+                y - box_y,
+            ) {
+                return Some((NodeId::from_u64(inline_box.id), offset));
+            }
+        }
+    }
+    None
+}
+
+fn atomic_child_offset(doc: &BaseDocument, node_id: NodeId, x: f32, y: f32) -> Option<usize> {
+    let node = doc.get_node(node_id)?;
+    let layout = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref())?;
+    let box_layout = node.final_layout();
+    let content_x = x - box_layout.margin.left - box_layout.border.left - box_layout.padding.left;
+    let content_y = y - box_layout.margin.top - box_layout.border.top - box_layout.padding.top;
+    let scale = layout.layout.scale();
+    let (layout_x, layout_y) = layout.layout_point(content_x, content_y);
+    let (cluster, side) =
+        Cluster::from_point_exact(&layout.layout, layout_x * scale, layout_y * scale)?;
+    let is_leading = side == ClusterSide::Left;
+    Some(if cluster.is_rtl() {
+        if is_leading {
+            cluster.text_range().end
+        } else {
+            cluster.text_range().start
+        }
+    } else if is_leading || cluster.is_line_break() == Some(BreakReason::Explicit) {
+        cluster.text_range().start
+    } else {
+        cluster.text_range().end
+    })
 }
 
 fn margin_note_offset(
