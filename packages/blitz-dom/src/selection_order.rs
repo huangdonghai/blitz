@@ -33,6 +33,8 @@ pub(crate) struct Segment {
     block: f32,
     inline: f32,
     order: u32,
+    /// An atomic inline (an inline-block badge), selected as one unit.
+    atomic: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -457,6 +459,7 @@ fn push_segment(
         block: key.1,
         inline,
         order: *order,
+        atomic: false,
     });
     *order += 1;
 }
@@ -576,6 +579,9 @@ fn push_atomic_lines(
             key,
             inline + line.metrics().inline_min_coord / scale,
         );
+        if let Some(segment) = segments.last_mut() {
+            segment.atomic = true;
+        }
     }
 }
 
@@ -709,16 +715,26 @@ pub(crate) fn selection_ranges(
     let (anchor_index, anchor_offset) = locate(&segments, anchor_node, anchor_offset)?;
     let (focus_index, focus_offset) = locate(&segments, focus_node, focus_offset)?;
 
-    let (first_index, first_offset, last_index, last_offset) = if anchor_index <= focus_index {
-        (anchor_index, anchor_offset, focus_index, focus_offset)
-    } else {
-        (focus_index, focus_offset, anchor_index, anchor_offset)
-    };
+    let (first_index, mut first_offset, last_index, mut last_offset) =
+        if anchor_index <= focus_index {
+            (anchor_index, anchor_offset, focus_index, focus_offset)
+        } else {
+            (focus_index, focus_offset, anchor_index, anchor_offset)
+        };
+    if segments[first_index].atomic {
+        first_offset = segments[first_index].range.start;
+    }
+    if segments[last_index].atomic {
+        last_offset = segments[last_index].range.end;
+    }
 
     if first_index == last_index {
         let segment = &segments[first_index];
-        let start = first_offset.min(last_offset);
-        let end = first_offset.max(last_offset);
+        let (start, end) = if segment.atomic {
+            (segment.range.start, segment.range.end)
+        } else {
+            (first_offset.min(last_offset), first_offset.max(last_offset))
+        };
         return Some(if start < end {
             vec![(segment.node_id, start, end)]
         } else {

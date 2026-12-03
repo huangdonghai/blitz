@@ -3464,8 +3464,14 @@ fn atomic_child_offset(doc: &BaseDocument, node_id: NodeId, x: f32, y: f32) -> O
     let content_y = y - box_layout.margin.top - box_layout.border.top - box_layout.padding.top;
     let scale = layout.layout.scale();
     let (layout_x, layout_y) = layout.layout_point(content_x, content_y);
-    let (cluster, side) =
-        Cluster::from_point_exact(&layout.layout, layout_x * scale, layout_y * scale)?;
+    let Some((cluster, side)) =
+        Cluster::from_point_exact(&layout.layout, layout_x * scale, layout_y * scale)
+    else {
+        // A border, padding or background edge still belongs to the badge.
+        // Without a glyph there is no cluster, but selecting the atom from
+        // its start gives the user the element they visibly clicked.
+        return Some(0);
+    };
     let is_leading = side == ClusterSide::Left;
     Some(if cluster.is_rtl() {
         if is_leading {
