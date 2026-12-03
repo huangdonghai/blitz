@@ -2854,7 +2854,7 @@ impl BaseDocument {
 
         let mut result = String::new();
         let mut previous: Option<NodeId> = None;
-        let atomic_note_roots = crate::selection_order::atomic_note_roots(self);
+        let atomic_note_roots = crate::selection_order::atomic_inline_roots(self);
         for (node_id, start, end) in &ranges {
             let Some(text) = self.selection_text(*node_id, *start, *end) else {
                 continue;

@@ -27,9 +27,19 @@ pub(crate) struct Segment {
     node_id: NodeId,
     range: Range<usize>,
     page: usize,
+    lane: u32,
+    lane_block: f32,
+    lane_priority: u8,
     block: f32,
     inline: f32,
     order: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Lane {
+    id: u32,
+    block: f32,
+    priority: u8,
 }
 
 struct RootFrame {
@@ -188,12 +198,13 @@ fn segments(doc: &BaseDocument) -> Rc<Vec<Segment>> {
 fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut order = 0u32;
-    // Atomic inlines inside a note are painted as part of the note line, not
-    // as independent body boxes. Their own inline roots are skipped; their
-    // text is emitted from the note's placeholder instead.
-    let atomic_note_roots = atomic_note_roots(doc);
+    let mut next_lane = 0u32;
+    // Atomic inlines (inline-block badges) are painted as part of the line
+    // that contains their placeholder, not as independent body boxes. Their
+    // own inline roots are skipped; their text is emitted from the placeholder.
+    let atomic_inline_roots = atomic_inline_roots(doc);
     for (_, node) in doc.tree().iter() {
-        if atomic_note_roots.contains(&node.id) {
+        if atomic_inline_roots.contains(&node.id) {
             continue;
         }
         let Some(layout) = node
@@ -204,11 +215,10 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
         };
         let frame = RootFrame::new(node, layout);
 
-        // Body lines, split at inline-note anchors. The note's own text and
-        // atomic children are emitted at the anchor in line-item order.
+        // Body lines, in line-item order. This keeps atomic inlines and inline
+        // notes between the text runs that surround them.
         let mut inline_notes_seen = HashSet::new();
         for line in layout.layout.lines() {
-            let line_range = line.text_range();
             let metrics = line.metrics();
             let key = line_key(
                 doc,
@@ -217,46 +227,57 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 metrics.block_min_coord,
                 metrics.inline_min_coord,
             );
-            let mut anchors = layout
-                .inline_notes
-                .iter()
-                .filter_map(|source| {
-                    let insertion = inline_anchor(layout, source.node_id)?;
-                    (line_range.start <= insertion && insertion <= line_range.end)
-                        .then_some((insertion, source))
-                })
-                .collect::<Vec<_>>();
-            anchors.sort_by_key(|(insertion, _)| *insertion);
-
-            let mut cursor = line_range.start;
-            for (insertion, source) in anchors {
-                if inline_notes_seen.contains(&source.node_id) {
-                    continue;
+            let lane = Lane {
+                id: next_lane,
+                block: key.1,
+                priority: 1,
+            };
+            next_lane += 1;
+            let scale = layout.layout.scale();
+            for item in line.items() {
+                match item {
+                    PositionedLayoutItem::GlyphRun(run) => {
+                        push_segment(
+                            &mut segments,
+                            &mut order,
+                            node.id,
+                            run.run().text_range(),
+                            lane,
+                            key,
+                            key.2 + run.offset() / scale,
+                        );
+                    }
+                    PositionedLayoutItem::InlineBox(inline_box) => {
+                        let id = NodeId::from_u64(inline_box.id);
+                        if let Some(source) = layout
+                            .inline_notes
+                            .iter()
+                            .find(|source| source.node_id == id)
+                        {
+                            if inline_notes_seen.insert(id) {
+                                push_inline_note_segments(
+                                    &mut segments,
+                                    &mut order,
+                                    doc,
+                                    source,
+                                    lane,
+                                    key,
+                                    key.2 + inline_box.x / scale,
+                                );
+                            }
+                        } else if inline_box.kind == InlineBoxKind::InFlow {
+                            push_atomic_lines(
+                                &mut segments,
+                                &mut order,
+                                doc,
+                                inline_box.id,
+                                lane,
+                                key,
+                                key.2 + inline_box.x / scale,
+                            );
+                        }
+                    }
                 }
-                let insertion = insertion.clamp(cursor, line_range.end);
-                if cursor < insertion {
-                    push_segment(
-                        &mut segments,
-                        &mut order,
-                        node.id,
-                        cursor..insertion,
-                        key,
-                        key.2,
-                    );
-                }
-                push_inline_note_segments(&mut segments, &mut order, doc, source, key);
-                inline_notes_seen.insert(source.node_id);
-                cursor = insertion;
-            }
-            if cursor < line_range.end {
-                push_segment(
-                    &mut segments,
-                    &mut order,
-                    node.id,
-                    cursor..line_range.end,
-                    key,
-                    key.2,
-                );
             }
         }
 
@@ -268,7 +289,13 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 continue;
             }
             let key = line_key(doc, &frame, layout, 0.0, 0.0);
-            push_inline_note_segments(&mut segments, &mut order, doc, source, key);
+            let lane = Lane {
+                id: next_lane,
+                block: key.1,
+                priority: 1,
+            };
+            next_lane += 1;
+            push_inline_note_segments(&mut segments, &mut order, doc, source, lane, key, key.2);
         }
 
         // Interline notes are ordinary layout lines whose block offsets were
@@ -284,7 +311,21 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                     metrics.block_min_coord,
                     metrics.inline_min_coord,
                 );
-                push_interline_line_segments(&mut segments, &mut order, doc, stream, line, key);
+                let lane = Lane {
+                    id: next_lane,
+                    block: key.1,
+                    priority: 0,
+                };
+                next_lane += 1;
+                push_interline_line_segments(
+                    &mut segments,
+                    &mut order,
+                    doc,
+                    stream,
+                    line,
+                    lane,
+                    key,
+                );
             }
         }
 
@@ -292,6 +333,16 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
         // owns a line range; unpaged groups have a single content box.
         for group in &layout.margin_note_groups {
             let scale = group.layout.scale();
+            let group_lane = Lane {
+                id: next_lane,
+                block: 0.0,
+                priority: match group.side {
+                    crate::node::MarginNoteSide::InlineStart => 0,
+                    crate::node::MarginNoteSide::InlineEnd => 2,
+                },
+            };
+            next_lane += 1;
+            let mut fragment_lane: Option<(usize, f32)> = None;
             let first_line_block = group
                 .layout
                 .lines()
@@ -326,6 +377,18 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 let inline_delta = metrics.inline_min_coord / scale;
                 let (x, y) = margin_physical(base, block_delta, inline_delta, frame.vertical);
                 let key = margin_key(page, x, y, frame.vertical);
+                let fragment_start = fragment.map_or(0, |fragment| fragment.line_start);
+                let lane_block = match fragment_lane {
+                    Some((start, block)) if start == fragment_start => block,
+                    _ => {
+                        fragment_lane = Some((fragment_start, key.1));
+                        key.1
+                    }
+                };
+                let lane = Lane {
+                    block: lane_block,
+                    ..group_lane
+                };
                 for item in line.items() {
                     match item {
                         PositionedLayoutItem::GlyphRun(run) => {
@@ -334,6 +397,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                                 &mut order,
                                 group.node_id,
                                 run.run().text_range(),
+                                lane,
                                 key,
                                 key.2 + run.offset() / scale,
                             );
@@ -346,6 +410,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                                 &mut order,
                                 doc,
                                 inline_box.id,
+                                lane,
                                 key,
                                 key.2 + inline_box.x / scale,
                             );
@@ -360,6 +425,9 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
     segments.sort_by(|a, b| {
         a.page
             .cmp(&b.page)
+            .then_with(|| a.lane_block.total_cmp(&b.lane_block))
+            .then_with(|| a.lane_priority.cmp(&b.lane_priority))
+            .then_with(|| a.lane.cmp(&b.lane))
             .then_with(|| a.block.total_cmp(&b.block))
             .then_with(|| a.inline.total_cmp(&b.inline))
             .then_with(|| a.order.cmp(&b.order))
@@ -372,6 +440,7 @@ fn push_segment(
     order: &mut u32,
     node_id: NodeId,
     range: Range<usize>,
+    lane: Lane,
     key: (usize, f32, f32),
     inline: f32,
 ) {
@@ -382,6 +451,9 @@ fn push_segment(
         node_id,
         range,
         page: key.0,
+        lane: lane.id,
+        lane_block: lane.block,
+        lane_priority: lane.priority,
         block: key.1,
         inline,
         order: *order,
@@ -394,7 +466,9 @@ fn push_inline_note_segments(
     order: &mut u32,
     doc: &BaseDocument,
     source: &InlineNoteSource,
+    lane: Lane,
     key: (usize, f32, f32),
+    inline: f32,
 ) {
     // An inline note's two rows are painted inside one body line. Keep every
     // item on that line's key and let their order settle the row/box order.
@@ -407,14 +481,15 @@ fn push_inline_note_segments(
                         order,
                         source.node_id,
                         run.run().text_range(),
+                        lane,
                         key,
-                        key.2,
+                        inline,
                     );
                 }
                 PositionedLayoutItem::InlineBox(inline_box)
                     if inline_box.kind == InlineBoxKind::InFlow =>
                 {
-                    push_atomic_lines(segments, order, doc, inline_box.id, key, key.2);
+                    push_atomic_lines(segments, order, doc, inline_box.id, lane, key, inline);
                 }
                 _ => {}
             }
@@ -428,6 +503,7 @@ fn push_interline_line_segments(
     doc: &BaseDocument,
     stream: &crate::node::InterlineNoteStream,
     line: parley::layout::Line<'_, crate::node::TextBrush>,
+    lane: Lane,
     key: (usize, f32, f32),
 ) {
     let scale = stream.layout.scale();
@@ -449,6 +525,7 @@ fn push_interline_line_segments(
                         order,
                         source.node_id,
                         start - source.text_range.start..end - source.text_range.start,
+                        lane,
                         key,
                         key.2 + run.offset() / scale,
                     );
@@ -462,6 +539,7 @@ fn push_interline_line_segments(
                     order,
                     doc,
                     inline_box.id,
+                    lane,
                     key,
                     key.2 + inline_box.x / scale,
                 );
@@ -476,6 +554,7 @@ fn push_atomic_lines(
     order: &mut u32,
     doc: &BaseDocument,
     id: u64,
+    lane: Lane,
     key: (usize, f32, f32),
     inline: f32,
 ) {
@@ -493,13 +572,14 @@ fn push_atomic_lines(
             order,
             node_id,
             line.text_range(),
+            lane,
             key,
             inline + line.metrics().inline_min_coord / scale,
         );
     }
 }
 
-pub(crate) fn atomic_note_roots(doc: &BaseDocument) -> HashSet<NodeId> {
+pub(crate) fn atomic_inline_roots(doc: &BaseDocument) -> HashSet<NodeId> {
     let mut roots = HashSet::new();
     for (_, node) in doc.tree().iter() {
         let Some(layout) = node
@@ -508,6 +588,7 @@ pub(crate) fn atomic_note_roots(doc: &BaseDocument) -> HashSet<NodeId> {
         else {
             continue;
         };
+        collect_atomic_roots(doc, &layout.layout, &mut roots);
         for source in &layout.inline_notes {
             collect_atomic_roots(doc, &source.layout, &mut roots);
         }
@@ -544,23 +625,6 @@ fn collect_atomic_roots(
             }
         }
     }
-}
-
-fn inline_anchor(layout: &TextLayout, node_id: NodeId) -> Option<usize> {
-    layout
-        .layout
-        .inline_boxes()
-        .filter(|inline_box| {
-            inline_box.id == node_id.as_u64()
-                && matches!(
-                    inline_box.kind,
-                    InlineBoxKind::CustomInFlow
-                        | InlineBoxKind::CustomInFlowCentered
-                        | InlineBoxKind::Anchor
-                )
-        })
-        .map(|inline_box| inline_box.index)
-        .min()
 }
 
 fn margin_physical(
