@@ -3444,7 +3444,11 @@ fn margin_note_offset(
         None => ((x - content_box.left) * scale, y - content_box.top),
     };
     let layout_y = first_line.metrics().block_min_coord + local_block * scale;
-    let (cluster, side) = Cluster::from_point_exact(layout, layout_x, layout_y)?;
+    // A hanging punctuation mark has no inline advance of its own, so an exact
+    // hit rejects the ink that hangs past the line's advance. Resolve it to
+    // the nearest character the way caret placement does, or the final
+    // full stop of a note could never be reached.
+    let (cluster, side) = Cluster::from_point(layout, layout_x, layout_y)?;
     let is_leading = side == ClusterSide::Left;
     let offset = if cluster.is_rtl() {
         if is_leading {
