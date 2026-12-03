@@ -21,7 +21,7 @@ use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{PaintScene, Scene};
 use blitz_dom::node::{
     ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
-    TextNodeData,
+    TextNodeData, TextOrientation,
 };
 use blitz_dom::{
     BaseDocument, ElementData, FlowAxis, Node, NodeId, PagePaintMembership, local_name,
@@ -1937,6 +1937,43 @@ impl ElementCx<'_, '_> {
                 // edge.
                 let marker_inline = f64::from(layout.full_width() / layout.scale());
                 let gap = f64::from(x_padding);
+                // The marker's column lines up with the item's first column only
+                // when both lines share their block-axis anchor: upright glyphs
+                // are centred on their line's block centre (CSS Writing Modes 3
+                // §5.1.1), sideways ones on the line's alphabetic baseline. The
+                // marker's line box can be narrower than the item's —
+                // `::marker { font-size: 0.5em }` halves its line-height — and
+                // anchoring both at the block-start edge leaves the marker that
+                // much closer to that edge.
+                let block_shift = self
+                    .element
+                    .inline_layout_data
+                    .as_ref()
+                    .and_then(|text_layout| {
+                        let marker_line = layout.lines().next()?;
+                        let body_line = text_layout.layout.lines().next()?;
+                        let marker_metrics = marker_line.metrics();
+                        let body_metrics = body_line.metrics();
+                        let sideways = vertical.text_orientation == TextOrientation::Sideways;
+                        let (marker_axis, body_axis) = if sideways {
+                            (marker_metrics.baseline, body_metrics.baseline)
+                        } else {
+                            (
+                                (marker_metrics.block_min_coord + marker_metrics.block_max_coord)
+                                    * 0.5,
+                                (body_metrics.block_min_coord + body_metrics.block_max_coord) * 0.5,
+                            )
+                        };
+                        let marker_centre = f64::from(marker_axis) / f64::from(layout.scale());
+                        let body_centre =
+                            f64::from(body_axis) / f64::from(text_layout.layout.scale());
+                        Some(if vertical.block_axis_starts_at_right {
+                            marker_centre - body_centre
+                        } else {
+                            body_centre - marker_centre
+                        })
+                    })
+                    .unwrap_or(0.0);
                 if vertical.inline_axis_needs_mirror {
                     let content_height = f64::from(item_layout.size.height)
                         - f64::from(
@@ -1947,7 +1984,7 @@ impl ElementCx<'_, '_> {
                         );
                     let inline_extent = f64::from(vertical.inline_extent) / self.scale;
                     (
-                        0.0,
+                        block_shift,
                         content_height
                             + f64::from(item_layout.padding.bottom + item_layout.border.bottom)
                             + gap
@@ -1956,7 +1993,7 @@ impl ElementCx<'_, '_> {
                     )
                 } else {
                     (
-                        0.0,
+                        block_shift,
                         -(marker_inline
                             + gap
                             + f64::from(item_layout.padding.top)
