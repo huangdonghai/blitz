@@ -1732,11 +1732,26 @@ impl BaseDocument {
                 } else {
                     for fragment in &group.page_fragments {
                         // Pointer coordinates are document-flow coordinates,
-                        // while a fragment's box is stated on its own page.
+                        // while a fragment's box is stated on its own page's
+                        // canvas. Shift the pointer to that page's canvas
+                        // before testing the fragment.
                         let (x, y) = self
                             .page_flow_origin(fragment.page_index)
                             .map_or((x, y), |(origin_x, origin_y)| {
-                                (x - origin_x, y - origin_y)
+                                let (canvas_x, canvas_y) = self
+                                    .root_element()
+                                    .break_plan
+                                    .as_deref()
+                                    .map(|plan| match plan.axis {
+                                        crate::layout::fragmentation::FlowAxis::Y => {
+                                            (0.0, fragment.page_index as f32 * plan.stride)
+                                        }
+                                        crate::layout::fragmentation::FlowAxis::X => {
+                                            (fragment.page_index as f32 * plan.stride, 0.0)
+                                        }
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                (x + canvas_x - origin_x, y + canvas_y - origin_y)
                             });
                         if let Some(hit) = margin_note_atomic_offset(
                             self,
