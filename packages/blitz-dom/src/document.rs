@@ -3423,14 +3423,18 @@ fn margin_note_atomic_offset(
                     } else {
                         line_y + inline_box.x / scale
                     };
+                    let block_delta = (inline_box.y - first_block) / scale;
                     let x = if vertical.block_axis_starts_at_right {
-                        line_x - inline_box.y / scale
+                        content_box.right - block_delta
                     } else {
-                        line_x + inline_box.y / scale
+                        content_box.left + block_delta
                     };
                     (x, y)
                 }
-                None => (line_x + inline_box.x / scale, line_y + inline_box.y / scale),
+                None => (
+                    line_x + inline_box.x / scale,
+                    content_box.top + (inline_box.y - first_block) / scale,
+                ),
             };
             let box_w = inline_box.width / scale;
             let box_h = inline_box.height / scale;
