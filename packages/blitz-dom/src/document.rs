@@ -1731,6 +1731,13 @@ impl BaseDocument {
                     }
                 } else {
                     for fragment in &group.page_fragments {
+                        // Pointer coordinates are document-flow coordinates,
+                        // while a fragment's box is stated on its own page.
+                        let (x, y) = self
+                            .page_flow_origin(fragment.page_index)
+                            .map_or((x, y), |(origin_x, origin_y)| {
+                                (x - origin_x, y - origin_y)
+                            });
                         if let Some(hit) = margin_note_atomic_offset(
                             self,
                             &group.layout,
