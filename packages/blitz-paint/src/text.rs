@@ -2103,7 +2103,7 @@ pub(crate) fn stroke_inline_notes(
             };
             let selection = selection_ranges
                 .get(&source.node_id)
-                .and_then(|ranges| ranges.first().copied());
+                .map(|ranges| ranges.as_slice());
 
             let mut note_vertical = vertical;
             if let (Some(vertical), Some(orientation)) =
@@ -2350,7 +2350,7 @@ pub(crate) fn stroke_margin_note_group(
     scale: f64,
     inline_root_id: NodeId,
     screen_cull_rect: Rect,
-    selection: Option<(usize, usize)>,
+    selection: Option<&[(usize, usize)]>,
     context: &mut DrawTextContext,
 ) {
     let Some(styles) = doc
@@ -2498,18 +2498,19 @@ pub(crate) fn stroke_margin_note_group(
             .inverse()
             .transform_rect_bbox(screen_cull_rect)
     };
-    if let Some((start, end)) = selection
-        && start < end
-        && end <= group.text.len()
-    {
-        draw_text_selection(
-            scene,
-            &group.layout,
-            text_transform,
-            start,
-            end,
-            vertical,
-        );
+    if let Some(ranges) = selection {
+        for &(start, end) in ranges {
+            if start < end && end <= group.text.len() {
+                draw_text_selection(
+                    scene,
+                    &group.layout,
+                    text_transform,
+                    start,
+                    end,
+                    vertical,
+                );
+            }
+        }
     }
     stroke_text_with_data(
         scene,
@@ -2989,7 +2990,7 @@ fn paint_inline_note_row(
     transform: Affine,
     scale: f64,
     vertical: Option<&VerticalTextPaint>,
-    selection: Option<(usize, usize)>,
+    selection: Option<&[(usize, usize)]>,
     context: &mut DrawTextContext,
 ) {
     context.glyph_batches.clear();
@@ -3153,9 +3154,10 @@ fn paint_inline_note_row(
                 run_hanging_extra += hanging_extra;
             }
             let cluster_origin = row_pen;
-            if let Some((selection_start, selection_end)) = selection
-                && cluster_range.start < selection_end
-                && selection_start < cluster_range.end
+            if let Some(ranges) = selection
+                && ranges.iter().any(|&(selection_start, selection_end)| {
+                    cluster_range.start < selection_end && selection_start < cluster_range.end
+                })
             {
                 let inline_start =
                     inline_origin + cluster_origin + new_before - old_before;

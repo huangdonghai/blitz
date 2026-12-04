@@ -1760,7 +1760,7 @@ impl ElementCx<'_, '_> {
                         self.context
                             .selection_ranges
                             .get(&group.node_id)
-                            .and_then(|ranges| ranges.first().copied()),
+                            .map(|ranges| ranges.as_slice()),
                         &mut draw_text_context,
                     );
                     if self.page_content_clip.is_some() {
@@ -1824,7 +1824,7 @@ impl ElementCx<'_, '_> {
                             self.context
                                 .selection_ranges
                                 .get(&group.node_id)
-                                .and_then(|ranges| ranges.first().copied()),
+                                .map(|ranges| ranges.as_slice()),
                             &mut draw_text_context,
                         );
                         if self.page_content_clip.is_some() {

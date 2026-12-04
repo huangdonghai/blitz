@@ -241,7 +241,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                             &mut segments,
                             &mut order,
                             node.id,
-                            run.run().text_range(),
+                            glyph_run_text_range(&run),
                             lane,
                             key,
                             key.2 + run.offset() / scale,
@@ -254,12 +254,16 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                             .iter()
                             .find(|source| source.node_id == id)
                         {
-                            if inline_notes_seen.insert(id) {
-                                push_inline_note_segments(
+                            if let Some(Some(fragment)) =
+                                layout.inline_note_fragments.get(inline_box.index)
+                            {
+                                inline_notes_seen.insert(id);
+                                push_inline_note_fragment_segments(
                                     &mut segments,
                                     &mut order,
                                     doc,
                                     source,
+                                    fragment,
                                     lane,
                                     key,
                                     key.2 + inline_box.x / scale,
@@ -396,7 +400,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                                 &mut segments,
                                 &mut order,
                                 group.node_id,
-                                run.run().text_range(),
+                                glyph_run_text_range(&run),
                                 lane,
                                 key,
                                 key.2 + run.offset() / scale,
@@ -435,6 +439,28 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
     segments
 }
 
+/// The logical text a positioned glyph run covers.
+///
+/// A run scoped to a line splits into several positioned items (one per style
+/// span, plus text-spacing and vertical-shaping slices), and `Run::text_range`
+/// reports the whole line for every one of them. Using it per item would emit
+/// the line once per span, overlapping in painted order.
+fn glyph_run_text_range(
+    run: &parley::layout::GlyphRun<'_, crate::node::TextBrush>,
+) -> Range<usize> {
+    let mut clusters = run.clusters();
+    let Some(first) = clusters.next() else {
+        return 0..0;
+    };
+    let mut range = first.text_range();
+    for cluster in clusters {
+        let cluster = cluster.text_range();
+        range.start = range.start.min(cluster.start);
+        range.end = range.end.max(cluster.end);
+    }
+    range
+}
+
 fn push_segment(
     segments: &mut Vec<Segment>,
     order: &mut u32,
@@ -470,8 +496,8 @@ fn push_inline_note_segments(
     key: (usize, f32, f32),
     inline: f32,
 ) {
-    // An inline note's two rows are painted inside one body line. Keep every
-    // item on that line's key and let their order settle the row/box order.
+    // Fallback for a note no body line carries (a note-only paragraph): emit
+    // the whole note at the root's content start.
     for line in source.layout.lines() {
         for item in line.items() {
             match item {
@@ -480,7 +506,7 @@ fn push_inline_note_segments(
                         segments,
                         order,
                         source.node_id,
-                        run.run().text_range(),
+                        glyph_run_text_range(&run),
                         lane,
                         key,
                         inline,
@@ -488,6 +514,79 @@ fn push_inline_note_segments(
                 }
                 PositionedLayoutItem::InlineBox(inline_box)
                     if inline_box.kind == InlineBoxKind::InFlow =>
+                {
+                    push_atomic_lines(segments, order, doc, inline_box.id, lane, key, inline);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Emit one painted fragment of an inline note at the body line that carries
+/// it.
+///
+/// A long note continues on the following body lines, and each fragment can
+/// land on a different page. The fragment's text ranges and its place on this
+/// line are what put it in painted order; emitting the whole note at its first
+/// fragment would pull later fragments onto the first fragment's page and line.
+#[allow(clippy::too_many_arguments)]
+fn push_inline_note_fragment_segments(
+    segments: &mut Vec<Segment>,
+    order: &mut u32,
+    doc: &BaseDocument,
+    source: &InlineNoteSource,
+    fragment: &crate::node::InlineNoteFragment,
+    lane: Lane,
+    key: (usize, f32, f32),
+    inline: f32,
+) {
+    let Some(segment) = source.segments.get(fragment.segment_index) else {
+        return;
+    };
+    let Some(line) = source.layout.get(segment.line_index) else {
+        return;
+    };
+    for (text_range, unit_range) in [
+        (&fragment.first_range, &fragment.first_unit_range),
+        (&fragment.second_range, &fragment.second_unit_range),
+    ] {
+        // A row can hold only an atomic child (an inline-block badge): its
+        // text range is empty, but the badge still paints on this line.
+        let row_boxes: Vec<usize> = segment
+            .units
+            .get(unit_range.clone())
+            .map(|units| {
+                units
+                    .iter()
+                    .filter_map(|unit| unit.inline_box_index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for item in line.items() {
+            match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    if text_range.is_empty() {
+                        continue;
+                    }
+                    let range = glyph_run_text_range(&run);
+                    let start = range.start.max(text_range.start);
+                    let end = range.end.min(text_range.end);
+                    if start < end {
+                        push_segment(
+                            segments,
+                            order,
+                            source.node_id,
+                            start..end,
+                            lane,
+                            key,
+                            inline,
+                        );
+                    }
+                }
+                PositionedLayoutItem::InlineBox(inline_box)
+                    if inline_box.kind == InlineBoxKind::InFlow
+                        && row_boxes.contains(&inline_box.index) =>
                 {
                     push_atomic_lines(segments, order, doc, inline_box.id, lane, key, inline);
                 }
@@ -510,7 +609,7 @@ fn push_interline_line_segments(
     for item in line.items() {
         match item {
             PositionedLayoutItem::GlyphRun(run) => {
-                let run_range = run.run().text_range();
+                let run_range = glyph_run_text_range(&run);
                 for source in &stream.sources {
                     if !source.active {
                         continue;
