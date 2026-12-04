@@ -3584,6 +3584,54 @@ fn inline_run_transform(
     }
 }
 
+/// The block-axis extent the selected text itself occupies on one line.
+///
+/// Parley's selection rect spans the line box unioned with the line's content
+/// box. Both grow when an inline note is taller than the body line, so the
+/// body text on a note line would highlight at the note's width. Take the
+/// selected clusters' own line-box extents around the line baseline instead:
+/// the band then follows the text, not everything painted on the line.
+fn selected_text_block_extent(
+    layout: &Layout<TextBrush>,
+    line_ix: usize,
+    text_range: &std::ops::Range<usize>,
+    vertical: bool,
+) -> Option<(f32, f32)> {
+    let line = layout.get(line_ix)?;
+    let metrics = line.metrics();
+    let mut over = 0.0f32;
+    let mut under = 0.0f32;
+    let mut found = false;
+    for item in line.items() {
+        let PositionedLayoutItem::GlyphRun(run) = item else {
+            continue;
+        };
+        for cluster in run.clusters() {
+            if !text_range.contains(&cluster.text_range().start) {
+                continue;
+            }
+            let (cluster_over, cluster_under) = cluster.line_box_over_under();
+            over = over.max(cluster_over);
+            under = under.max(cluster_under);
+            found = true;
+        }
+    }
+    if !found {
+        return None;
+    }
+    if vertical {
+        // Upright glyphs sit on the line's central baseline (CSS Writing Modes
+        // 3 §5.1.1), which the painter takes from the line box's block centre,
+        // not from the run's alphabetic baseline. Centre the band there or it
+        // drifts to one side of the glyphs whenever the two differ.
+        let centre = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
+        let size = over + under;
+        Some((centre - size * 0.5, centre + size * 0.5))
+    } else {
+        Some((metrics.baseline - over, metrics.baseline + under))
+    }
+}
+
 /// Draw selection highlight rectangles for the given byte range in a layout.
 /// Uses Parley's Selection type for accurate geometry calculation.
 ///
@@ -3602,8 +3650,17 @@ pub(crate) fn draw_text_selection(
     let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
     let selection = Selection::new(anchor, focus);
+    let text_range = selection_start.min(selection_end)..selection_start.max(selection_end);
 
-    selection.geometry_with(layout, |rect, _line_idx| {
+    selection.geometry_with(layout, |rect, line_ix| {
+        // Keep Parley's inline extent; replace the block extent with the one
+        // the selected text contributes so a note-stretched line highlights
+        // at the body text's own line height.
+        let (block0, block1) =
+            selected_text_block_extent(layout, line_ix, &text_range, vertical.is_some())
+                .map_or((rect.y0, rect.y1), |(block0, block1)| {
+                    (f64::from(block0), f64::from(block1))
+                });
         let rect = match vertical {
             // Parley's inline axis (x) becomes physical y, its block axis (y)
             // becomes physical x 閳?mirrored for `vertical-rl` and for an inline
@@ -3619,15 +3676,15 @@ pub(crate) fn draw_text_selection(
                 };
                 let (block0, block1) = if vertical.block_axis_starts_at_right {
                     (
-                        vertical.block_extent as f64 - rect.y1,
-                        vertical.block_extent as f64 - rect.y0,
+                        vertical.block_extent as f64 - block1,
+                        vertical.block_extent as f64 - block0,
                     )
                 } else {
-                    (rect.y0, rect.y1)
+                    (block0, block1)
                 };
                 kurbo::Rect::new(block0, inline0, block1, inline1)
             }
-            None => kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1),
+            None => kurbo::Rect::new(rect.x0, block0, rect.x1, block1),
         };
         scene.fill(Fill::NonZero, transform, SELECTION_COLOR, None, &rect);
     });
