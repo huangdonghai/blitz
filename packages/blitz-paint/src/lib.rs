@@ -10,12 +10,15 @@ mod gradient;
 mod kurbo_css;
 mod layers;
 mod render;
+mod selection;
 mod sizing;
 mod text;
 
+pub use selection::{SelectionEndpoint, SelectionGeometry};
+
 use std::collections::HashMap;
 
-use anyrender::{PaintScene, Scene};
+use anyrender::{NullScenePainter, PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
 use render::BlitzDomPainter;
 
@@ -57,7 +60,30 @@ pub fn paint_scene(
         height,
         (x_offset.into(), y_offset.into()),
         None,
+        false,
     );
+}
+
+/// Return the selection geometry the painter uses for a region, in surface
+/// pixels. The drawing commands themselves are discarded.
+pub fn selection_geometry(
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> SelectionGeometry {
+    paint_region(
+        &mut NullScenePainter,
+        doc,
+        scale,
+        width,
+        height,
+        (x_offset.into(), y_offset.into()),
+        None,
+        true,
+    )
 }
 
 /// Paint just one sheet, with its paper origin at the surface origin.
@@ -77,9 +103,10 @@ pub fn paint_page(
     } else {
         (0.0, f64::from(page as f32 * size.height) * scale)
     };
-    paint_region(scene, doc, scale, width, height, offset, Some(page));
+    paint_region(scene, doc, scale, width, height, offset, Some(page), false);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_region(
     scene: &mut impl PaintScene,
     doc: &mut BaseDocument,
@@ -88,7 +115,8 @@ fn paint_region(
     height: u32,
     offset: (f64, f64),
     page: Option<usize>,
-) {
+    capture_selection: bool,
+) -> SelectionGeometry {
     // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
     // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
     //
@@ -106,15 +134,10 @@ fn paint_region(
         -offset.0,
         -offset.1,
         &custom_widget_scenes,
+        capture_selection,
     );
     generator.paint_scene(scene, page);
-
-    // println!(
-    //     "Rendered using {} clips (depth: {}) (wanted: {})",
-    //     CLIPS_USED.load(atomic::Ordering::SeqCst),
-    //     CLIP_DEPTH_USED.load(atomic::Ordering::SeqCst),
-    //     CLIPS_WANTED.load(atomic::Ordering::SeqCst)
-    // );
+    generator.selection.into_geometry()
 }
 
 #[cfg(feature = "custom-widget")]

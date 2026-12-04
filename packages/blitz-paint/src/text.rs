@@ -10,7 +10,9 @@ use blitz_dom::{
 };
 use icu_properties::{CodePointMapData, props::VerticalOrientation};
 use kurbo::{Affine, BezPath, Cap, Circle, Point, Rect, Stroke, Vec2};
-use parley::{Affinity, Cursor, Layout, Line, LineMetrics, PositionedLayoutItem, Selection};
+use parley::{
+    Affinity, Cluster, Cursor, Layout, Line, LineMetrics, PositionedLayoutItem, Selection,
+};
 use peniko::{Fill, Mix};
 use std::collections::HashMap;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
@@ -22,7 +24,8 @@ use style::values::computed::{
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 
 use crate::color::{Color, ToColorColor as _};
-use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
+use crate::FONT_EMBOLDEN_ENABLED;
+use crate::selection::{SelectionEdge, SelectionPaint, SelectionRange};
 
 /// Draw the backgrounds of inline elements (e.g. `<span style="background: ...">`).
 ///
@@ -2067,7 +2070,7 @@ pub(crate) fn stroke_inline_notes(
     scale: f64,
     inline_root_id: NodeId,
     cull_rect: Rect,
-    selection_ranges: &HashMap<NodeId, Vec<(usize, usize)>>,
+    selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
     #[cfg(feature = "writing-mode")]
@@ -2101,10 +2104,6 @@ pub(crate) fn stroke_inline_notes(
             let Some(source_line) = source.layout.get(segment.line_index) else {
                 continue;
             };
-            let selection = selection_ranges
-                .get(&source.node_id)
-                .map(|ranges| ranges.as_slice());
-
             let mut note_vertical = vertical;
             if let (Some(vertical), Some(orientation)) =
                 (note_vertical.as_mut(), source.vertical_text_orientation)
@@ -2240,7 +2239,7 @@ pub(crate) fn stroke_interline_notes(
     scale: f64,
     inline_root_id: NodeId,
     cull_rect: Rect,
-    selection_ranges: &HashMap<NodeId, Vec<(usize, usize)>>,
+    selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
     let Some(stream) = text_layout.interline.as_ref() else {
@@ -2264,17 +2263,19 @@ pub(crate) fn stroke_interline_notes(
         if !source.active {
             continue;
         }
-        let Some(ranges) = selection_ranges.get(&source.node_id) else {
-            continue;
-        };
-        for &(start, end) in ranges {
-            let start = source.text_range.start + start;
-            let end = source.text_range.start + end;
-            if start < end
-                && end <= source.text_range.end
-                && end <= stream.text.len()
-            {
-                draw_text_selection(scene, &stream.layout, transform, start, end, vertical);
+        for &range in selection.ranges(source.node_id) {
+            let start = source.text_range.start + range.start;
+            let end = source.text_range.start + range.end;
+            if start < end && end <= source.text_range.end && end <= stream.text.len() {
+                draw_text_selection(
+                    scene,
+                    selection,
+                    &stream.layout,
+                    transform,
+                    SelectionRange { start, end, ..range },
+                    vertical.as_ref(),
+                    0..stream.layout.len(),
+                );
             }
         }
     }
@@ -2350,7 +2351,7 @@ pub(crate) fn stroke_margin_note_group(
     scale: f64,
     inline_root_id: NodeId,
     screen_cull_rect: Rect,
-    selection: Option<&[(usize, usize)]>,
+    selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
     let Some(styles) = doc
@@ -2498,18 +2499,17 @@ pub(crate) fn stroke_margin_note_group(
             .inverse()
             .transform_rect_bbox(screen_cull_rect)
     };
-    if let Some(ranges) = selection {
-        for &(start, end) in ranges {
-            if start < end && end <= group.text.len() {
-                draw_text_selection(
-                    scene,
-                    &group.layout,
-                    text_transform,
-                    start,
-                    end,
-                    vertical,
-                );
-            }
+    for &range in selection.ranges(group.node_id) {
+        if range.start < range.end && range.end <= group.text.len() {
+            draw_text_selection(
+                scene,
+                selection,
+                &group.layout,
+                text_transform,
+                range,
+                vertical.as_ref(),
+                line_start..line_end,
+            );
         }
     }
     stroke_text_with_data(
@@ -2925,43 +2925,6 @@ fn inline_note_box_extent(
     )
 }
 
-fn note_selection_rect(
-    vertical: Option<&VerticalTextPaint>,
-    inline_start: f32,
-    inline_end: f32,
-    block_start: f32,
-    block_end: f32,
-) -> Rect {
-    let Some(vertical) = vertical else {
-        return Rect::new(
-            f64::from(inline_start),
-            f64::from(block_start),
-            f64::from(inline_end),
-            f64::from(block_end),
-        );
-    };
-    let block_x = |block: f32| {
-        if vertical.block_axis_starts_at_right {
-            vertical.block_extent - block
-        } else {
-            block
-        }
-    };
-    let inline_y = |inline: f32| {
-        if vertical.inline_axis_needs_mirror {
-            vertical.inline_extent - inline
-        } else {
-            inline
-        }
-    };
-    Rect::new(
-        f64::from(block_x(block_start).min(block_x(block_end))),
-        f64::from(inline_y(inline_start).min(inline_y(inline_end))),
-        f64::from(block_x(block_start).max(block_x(block_end))),
-        f64::from(inline_y(inline_start).max(inline_y(inline_end))),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_inline_note_row(
     scene: &mut impl PaintScene,
@@ -2990,7 +2953,7 @@ fn paint_inline_note_row(
     transform: Affine,
     scale: f64,
     vertical: Option<&VerticalTextPaint>,
-    selection: Option<&[(usize, usize)]>,
+    selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
     context.glyph_batches.clear();
@@ -2999,6 +2962,7 @@ fn paint_inline_note_row(
     context.stack.clear();
     context.path_scratch.clear();
     let mut selection_rects = Vec::new();
+    let ranges = selection.ranges(source.node_id);
 
     let row_justification_amount = justification_amount + row_fill_amount;
     let row_advance =
@@ -3154,23 +3118,38 @@ fn paint_inline_note_row(
                 run_hanging_extra += hanging_extra;
             }
             let cluster_origin = row_pen;
-            if let Some(ranges) = selection
-                && ranges.iter().any(|&(selection_start, selection_end)| {
-                    cluster_range.start < selection_end && selection_start < cluster_range.end
+            let mut selected = ranges
+                .iter()
+                .filter(|range| {
+                    cluster_range.start < range.end && range.start < cluster_range.end
                 })
-            {
-                let inline_start =
-                    inline_origin + cluster_origin + new_before - old_before;
+                .peekable();
+            if selected.peek().is_some() {
+                let inline_start = inline_origin + cluster_origin + new_before - old_before;
                 let inline_end = inline_start + un_hung_advance;
                 let block_start = inline_box.y + row_block_offset + block_start_inset;
                 let block_end = block_start + row_height;
-                selection_rects.push(note_selection_rect(
-                    vertical,
-                    inline_start,
-                    inline_end,
-                    block_start,
-                    block_end,
-                ));
+                let band = Rect::new(
+                    f64::from(inline_start),
+                    f64::from(block_start),
+                    f64::from(inline_end),
+                    f64::from(block_end),
+                );
+                let edge = |toward_high| SelectionEdge {
+                    inline: if toward_high { band.x1 } else { band.x0 },
+                    toward_high,
+                };
+                let rtl = cluster.is_rtl();
+                let mut edges = [None, None];
+                for range in selected {
+                    if range.first && cluster_range.contains(&range.start) {
+                        edges[0] = Some(edge(rtl));
+                    }
+                    if range.last && cluster_range.contains(&(range.end - 1)) {
+                        edges[1] = Some(edge(!rtl));
+                    }
+                }
+                selection_rects.push((band, edges));
             }
             let is_annotation = source.ruby_ranges.iter().any(|annotation| {
                 annotation.start <= cluster_range.start && cluster_range.end <= annotation.end
@@ -3506,14 +3485,8 @@ fn paint_inline_note_row(
 
     if !selection_rects.is_empty() {
         let selection_transform = inline_run_transform(doc, source.node_id, transform, scale);
-        for rect in selection_rects {
-            scene.fill(
-                Fill::NonZero,
-                selection_transform,
-                SELECTION_COLOR,
-                None,
-                &rect,
-            );
+        for (band, edges) in selection_rects {
+            selection.fill(scene, selection_transform, band, vertical, edges);
         }
     }
 
@@ -3632,60 +3605,74 @@ fn selected_text_block_extent(
     }
 }
 
-/// Draw selection highlight rectangles for the given byte range in a layout.
-/// Uses Parley's Selection type for accurate geometry calculation.
-///
-/// `vertical` carries the inline root's vertical writing mode geometry (see
-/// [`vertical_text`]); Parley reports selection geometry in the writing mode's
-/// own axes, so the rectangles have to be transposed the same way the glyphs
-/// are, otherwise the highlight is drawn in the wrong place.
+/// Identify the endpoint by the selected cluster on its line. Using the
+/// preceding byte for the end keeps a selection ending at a wrap on the
+/// selected line, even when the caret at that offset has downstream affinity.
+fn text_selection_edge(
+    layout: &Layout<TextBrush>,
+    index: usize,
+    at_end: bool,
+) -> Option<(usize, f64, SelectionEdge)> {
+    let cluster = Cluster::from_byte_index(layout, index)?;
+    let metrics = *cluster.line().metrics();
+    let offset = f64::from(cluster.visual_offset()? + metrics.inline_min_coord);
+    let advance = f64::from(cluster.advance());
+    let toward_high = at_end != cluster.is_rtl();
+    let centre = offset + advance / 2.0;
+    let inline = if toward_high { offset + advance } else { offset };
+    Some((
+        cluster.path().line_index(),
+        centre,
+        SelectionEdge { inline, toward_high },
+    ))
+}
+
+/// Paint a range using Parley's geometry and its actual text line's block
+/// extent. The endpoint tags identify the logical first and last ranges even
+/// when body text and notes are painted in separate passes.
 pub(crate) fn draw_text_selection(
     scene: &mut impl PaintScene,
+    paint: &SelectionPaint,
     layout: &Layout<TextBrush>,
     transform: Affine,
-    selection_start: usize,
-    selection_end: usize,
-    vertical: Option<VerticalTextPaint>,
+    range: SelectionRange,
+    vertical: Option<&VerticalTextPaint>,
+    lines: std::ops::Range<usize>,
 ) {
-    let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
-    let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
+    let anchor = Cursor::from_byte_index(layout, range.start, Affinity::Downstream);
+    let focus = Cursor::from_byte_index(layout, range.end, Affinity::Downstream);
     let selection = Selection::new(anchor, focus);
-    let text_range = selection_start.min(selection_end)..selection_start.max(selection_end);
+    let text_range = range.start..range.end;
+    let start = range.first
+        .then(|| text_selection_edge(layout, range.start, false))
+        .flatten();
+    let end = range.last
+        .then(|| text_selection_edge(layout, range.end - 1, true))
+        .flatten();
 
     selection.geometry_with(layout, |rect, line_ix| {
-        // Keep Parley's inline extent; replace the block extent with the one
-        // the selected text contributes so a note-stretched line highlights
-        // at the body text's own line height.
+        if !lines.contains(&line_ix) {
+            return;
+        }
         let (block0, block1) =
             selected_text_block_extent(layout, line_ix, &text_range, vertical.is_some())
                 .map_or((rect.y0, rect.y1), |(block0, block1)| {
                     (f64::from(block0), f64::from(block1))
                 });
-        let rect = match vertical {
-            // Parley's inline axis (x) becomes physical y, its block axis (y)
-            // becomes physical x 閳?mirrored for `vertical-rl` and for an inline
-            // axis that does not start at the measured edge.
-            Some(vertical) => {
-                let (inline0, inline1) = if vertical.inline_axis_needs_mirror {
-                    (
-                        vertical.inline_extent as f64 - rect.x1,
-                        vertical.inline_extent as f64 - rect.x0,
-                    )
-                } else {
-                    (rect.x0, rect.x1)
-                };
-                let (block0, block1) = if vertical.block_axis_starts_at_right {
-                    (
-                        vertical.block_extent as f64 - block1,
-                        vertical.block_extent as f64 - block0,
-                    )
-                } else {
-                    (block0, block1)
-                };
-                kurbo::Rect::new(block0, inline0, block1, inline1)
+        let band = Rect::new(rect.x0, block0, rect.x1, block1);
+        let edges = [start, end].map(|endpoint| {
+            let (line, centre, mut edge) = endpoint?;
+            if line != line_ix || centre < band.x0 - 0.01 || centre > band.x1 + 0.01 {
+                return None;
             }
-            None => kurbo::Rect::new(rect.x0, block0, rect.x1, block1),
-        };
-        scene.fill(Fill::NonZero, transform, SELECTION_COLOR, None, &rect);
+            // Use the band's edge when it reaches the endpoint. A contiguous
+            // highlight can also wrap around a bidi boundary inside the band.
+            let boundary = if edge.toward_high { band.x1 } else { band.x0 };
+            if (boundary - edge.inline).abs() < 0.01 {
+                edge.inline = boundary;
+            }
+            Some(edge)
+        });
+        paint.fill(scene, transform, band, vertical, edges);
     });
 }

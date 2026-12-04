@@ -15,6 +15,7 @@ use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
+use crate::selection::SelectionPaint;
 use crate::sizing::compute_object_fit;
 use crate::text::DrawTextContext;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
@@ -124,12 +125,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) layer_manager: LayerManager,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
-    /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset).
-    ///
-    /// A node can appear more than once when notes are anchored inside its
-    /// text: the text is cut at each anchor and the note's range takes its
-    /// place, so the same root covers the text on both sides of a note.
-    pub(crate) selection_ranges: HashMap<NodeId, Vec<(usize, usize)>>,
+    pub(crate) selection: SelectionPaint,
 
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
@@ -145,15 +141,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         initial_x: f64,
         initial_y: f64,
         custom_widget_scenes: &'a CustomWidgetSceneMap,
+        capture_selection: bool,
     ) -> Self {
-        let mut selection_ranges: HashMap<NodeId, Vec<(usize, usize)>> = HashMap::new();
-        for (node_id, start, end) in dom.get_text_selection_ranges() {
-            selection_ranges
-                .entry(node_id)
-                .or_default()
-                .push((start, end));
-        }
-
+        let selection = SelectionPaint::new(
+            dom,
+            Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            capture_selection,
+        );
         let layer_manager = LayerManager::default();
         let root_element_id = dom.try_root_element().map(|el| el.id);
         // A development escape hatch for comparing the indexed and full
@@ -206,7 +200,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scrollbar_drag_target: dom.scrollbar_drag_target(),
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
-            selection_ranges,
+            selection,
             custom_widget_scenes,
         }
     }
@@ -1669,29 +1663,16 @@ impl ElementCx<'_, '_> {
                 vertical.as_ref(),
             );
 
-            // Render text selection highlight (if any) using cached selection
-            // ranges. A node whose text has notes anchored inside it carries
-            // one range per stretch of text between the notes.
-            if let Some(ranges) = self.context.selection_ranges.get(&self.node.id) {
-                // Selection geometry comes from Parley in the writing mode's own
-                // axes, so vertical inline roots need the same transpose the
-                // glyphs get below.
-                #[cfg(feature = "writing-mode")]
-                let selection_vertical =
-                    crate::text::vertical_text(self.context.dom, self.node.id, self.scale);
-                #[cfg(not(feature = "writing-mode"))]
-                let selection_vertical = None;
-
-                for &(sel_start, sel_end) in ranges {
-                    crate::text::draw_text_selection(
-                        scene,
-                        &text_layout.layout,
-                        transform,
-                        sel_start,
-                        sel_end,
-                        selection_vertical,
-                    );
-                }
+            for &range in self.context.selection.ranges(self.node.id) {
+                crate::text::draw_text_selection(
+                    scene,
+                    &self.context.selection,
+                    &text_layout.layout,
+                    transform,
+                    range,
+                    vertical.as_ref(),
+                    0..text_layout.layout.len(),
+                );
             }
 
             // Render text
@@ -1715,7 +1696,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 cull_rect,
-                &self.context.selection_ranges,
+                &self.context.selection,
                 &mut draw_text_context,
             );
             crate::text::stroke_interline_notes(
@@ -1726,7 +1707,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 cull_rect,
-                &self.context.selection_ranges,
+                &self.context.selection,
                 &mut draw_text_context,
             );
             if content_clip.is_some() {
@@ -1757,10 +1738,7 @@ impl ElementCx<'_, '_> {
                         self.scale,
                         self.node.id,
                         self.clip_rect,
-                        self.context
-                            .selection_ranges
-                            .get(&group.node_id)
-                            .map(|ranges| ranges.as_slice()),
+                        &self.context.selection,
                         &mut draw_text_context,
                     );
                     if self.page_content_clip.is_some() {
@@ -1821,10 +1799,7 @@ impl ElementCx<'_, '_> {
                             self.scale,
                             self.node.id,
                             self.clip_rect,
-                            self.context
-                                .selection_ranges
-                                .get(&group.node_id)
-                                .map(|ranges| ranges.as_slice()),
+                            &self.context.selection,
                             &mut draw_text_context,
                         );
                         if self.page_content_clip.is_some() {
@@ -2620,6 +2595,7 @@ impl ElementCx<'_, '_> {
                 initial_x,
                 initial_y,
                 self.custom_widget_scenes,
+                false,
             );
             painter.paint_scene(scene, None);
         }
