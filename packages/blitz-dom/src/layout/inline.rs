@@ -1927,6 +1927,17 @@ const INLINE_BOX_MAX_CONTENT_CUSHION: f32 = 0.01;
 /// fit is not lost to accumulated floating-point error.
 const FLOAT_LINE_FIT_CUSHION: f32 = 0.01;
 
+/// The longest block `text-wrap: balance` will balance. Browsers cap this (Chromium 6 lines,
+/// Firefox 10); CSS Text 4 §5.4 lets a UA treat the value as `auto` past its own limit and
+/// only requires keeping the line count for blocks of five lines or fewer.
+const BALANCE_MAX_LINES: usize = 6;
+
+/// How close the balanced-width search has to get before it stops, in layout units.
+const BALANCE_SEARCH_EPSILON: f32 = 0.5;
+
+/// Cap on the balanced-width search's line passes, keeping it bounded for wide blocks.
+const BALANCE_SEARCH_STEPS: usize = 12;
+
 /// Layout inputs for an atomic inline box, with any sizing keyword on its `width` style
 /// (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, `stretch`) resolved
 /// into the available space or known width the box is measured with.
@@ -3343,204 +3354,293 @@ impl LayoutPassState<'_> {
                 }
             }
             let parent_strut = inline_note_parent_strut(&inline_layout.layout);
-            let notes = &inline_layout.inline_notes;
-            let source_indices: std::collections::HashMap<_, _> = notes
+            let source_indices: std::collections::HashMap<_, _> = inline_layout
+                .inline_notes
                 .iter()
                 .enumerate()
                 .map(|(index, note)| (note.node_id.as_u64(), index))
                 .collect();
-            let mut note_cursors = vec![InlineNoteCursor::default(); notes.len()];
-            let note_fragments = &mut inline_layout.inline_note_fragments;
-            note_fragments.fill(None);
-            let mut breaker = inline_layout.layout.break_lines();
-            let initial_slot = block_ctx.find_content_slot(0.0, Clear::None, None);
-            let mut has_active_floats = initial_slot.segment_id.is_some();
-            let state = breaker.state_mut();
-            state.set_layout_max_advance(width);
-            state.set_line_max_advance(initial_slot.width * scale);
-            state.set_line_x(initial_slot.x * scale);
-            state.set_line_y((initial_slot.y * scale) as f64);
 
-            // TODO: revert state and retry layout if a line doesn't fit
-            //
-            // Save initial state. Saved state is used to revert the layout to a previous state if needed
-            // (e.g. to revert a line that doesn't fit in the space it was laid out into)
-            //
-            // let mut saved_state = breaker.state().clone();
+            // `text-wrap: balance` re-breaks the paragraph at the narrowest width that keeps
+            // the same number of lines (CSS Text 4 §5.4). Browsers cap the work by limiting
+            // balancing to a short block (Chromium: 6 lines); each candidate is one more line
+            // pass, so the search is bounded by O(log(width)) passes.
+            let text_wrap_style = self.nodes[node_id]
+                .primary_styles()
+                .or_else(|| {
+                    self.nodes[node_id]
+                        .parent
+                        .and_then(|parent| self.nodes[parent].primary_styles())
+                })
+                .map(|styles| styles.clone_text_wrap_style());
+            let balance = inline_wraps
+                && width > 0.0
+                && matches!(
+                    text_wrap_style,
+                    Some(style::computed_values::text_wrap_style::T::Balance)
+                );
+            // Without floats every committed line box spans the block, which is the width
+            // alignment and justification must use once the lines break at a narrower balanced
+            // width. With floats a line's box is its band, so it keeps the width it broke in.
+            let float_free = !block_ctx.has_floats()
+                && !inline_layout
+                    .layout
+                    .inline_boxes()
+                    .any(|inline_box| inline_box.kind == parley::InlineBoxKind::CustomOutOfFlow);
 
-            while let Some(yield_data) = breaker.break_next() {
-                match yield_data {
-                    YieldData::LineBreak(_line_break_data) => {
-                        let state = breaker.state_mut();
+            let float_state = block_ctx.save_float_state();
+            let mut run_lines =
+                |balance_width: Option<f32>, line_box_width: Option<f32>| -> (usize, f32, usize) {
+                    // A retry starts from the floats the block began with; only the pass that
+                    // ends up being the layout leaves its floats in the context.
+                    block_ctx.restore_float_state(float_state.clone());
+                    inline_layout.inline_note_fragments.fill(None);
+                    let notes = &inline_layout.inline_notes;
+                    let mut note_cursors = vec![InlineNoteCursor::default(); notes.len()];
+                    let note_fragments = &mut inline_layout.inline_note_fragments;
+                    let mut breaker = inline_layout.layout.break_lines();
+                    breaker.set_line_box_advance(line_box_width);
+                    // Every line fills the same proportion of its band, so a line narrowed by
+                    // a float keeps as much of it free as a line broken at the block's width.
+                    let target = |band: f32| {
+                        balance_width.map_or(band, |width_target| {
+                            (band * (width_target / width)).min(band)
+                        })
+                    };
+                    let initial_slot = block_ctx.find_content_slot(0.0, Clear::None, None);
+                    let mut has_active_floats = initial_slot.segment_id.is_some();
+                    let initial_band = initial_slot.width * scale;
+                    let state = breaker.state_mut();
+                    state.set_layout_max_advance(width);
+                    state.set_line_max_advance(target(initial_band));
+                    state.set_line_x(initial_slot.x * scale);
+                    state.set_line_y((initial_slot.y * scale) as f64);
 
-                        if has_active_floats {
-                            // TODO: revert state and retry layout if a line doesn't fit
-                            // saved_state = state.clone();
+                    // TODO: revert state and retry layout if a line doesn't fit
+                    //
+                    // Save initial state. Saved state is used to revert the layout to a previous state if needed
+                    // (e.g. to revert a line that doesn't fit in the space it was laid out into)
+                    //
+                    // let mut saved_state = breaker.state().clone();
 
-                            let min_y = state.line_y() / scale as f64;
-                            let next_slot =
-                                block_ctx.find_content_slot(min_y as f32, Clear::None, None);
-                            has_active_floats = next_slot.segment_id.is_some();
-
-                            state.set_line_max_advance(next_slot.width * scale);
-                            state.set_line_x(next_slot.x * scale);
-                            state.set_line_y((next_slot.y * scale) as f64);
-                        } else {
-                            state.set_line_x(0.0);
-                            state.set_line_max_advance(width);
-                        }
-
-                        continue;
-                    }
-                    YieldData::MaxHeightExceeded(_data) => {
-                        // TODO
-                        continue;
-                    }
-                    YieldData::InlineBoxBreak(box_break_data) => {
-                        if let Some(line_broken) = resolve_inline_note_break(
-                            &mut breaker,
-                            &box_break_data,
-                            notes,
-                            &source_indices,
-                            &mut note_cursors,
-                            note_fragments,
-                            parent_strut,
-                            inline_wraps,
-                        ) {
-                            if line_broken {
+                    while let Some(yield_data) = breaker.break_next() {
+                        match yield_data {
+                            YieldData::LineBreak(_line_break_data) => {
                                 let state = breaker.state_mut();
-                                let min_y = (state.line_y() / scale as f64) as f32;
+
+                                if has_active_floats {
+                                    // TODO: revert state and retry layout if a line doesn't fit
+                                    // saved_state = state.clone();
+
+                                    let min_y = state.line_y() / scale as f64;
+                                    let next_slot =
+                                        block_ctx.find_content_slot(min_y as f32, Clear::None, None);
+                                    has_active_floats = next_slot.segment_id.is_some();
+
+                                    let band = next_slot.width * scale;
+                                    state.set_line_max_advance(target(band));
+                                    state.set_line_x(next_slot.x * scale);
+                                    state.set_line_y((next_slot.y * scale) as f64);
+                                } else {
+                                    state.set_line_x(0.0);
+                                    state.set_line_max_advance(target(width));
+                                }
+
+                                continue;
+                            }
+                            YieldData::MaxHeightExceeded(_data) => {
+                                // TODO
+                                continue;
+                            }
+                            YieldData::InlineBoxBreak(box_break_data) => {
+                                if let Some(line_broken) = resolve_inline_note_break(
+                                    &mut breaker,
+                                    &box_break_data,
+                                    notes,
+                                    &source_indices,
+                                    &mut note_cursors,
+                                    note_fragments,
+                                    parent_strut,
+                                    inline_wraps,
+                                ) {
+                                    if line_broken {
+                                        let state = breaker.state_mut();
+                                        let min_y = (state.line_y() / scale as f64) as f32;
+                                        let next_slot =
+                                            block_ctx.find_content_slot(min_y, Clear::None, None);
+                                        has_active_floats = next_slot.segment_id.is_some();
+                                        let band = next_slot.width * scale;
+                                        state.set_line_max_advance(target(band));
+                                        state.set_line_x(next_slot.x * scale);
+                                        state.set_line_y((next_slot.y * scale) as f64);
+                                    }
+                                    continue;
+                                }
+
+                                let node_id = NodeId::from_u64(box_break_data.inline_box_id);
+
+                                let (direction, clear, margin) = {
+                                    let style = self.child_layout_style(&self.nodes[node_id]);
+                                    // We can assume that the box is a float because we only set `break_on_box: true` for floats
+                                    let direction = match style.float() {
+                                        Float::Left => taffy::FloatDirection::Left,
+                                        Float::Right => taffy::FloatDirection::Right,
+                                        Float::None => unreachable!(),
+                                    };
+                                    (
+                                        direction,
+                                        style.clear(),
+                                        style
+                                            .margin()
+                                            .resolve_or_zero(inputs.parent_size, resolve_calc_value),
+                                    )
+                                };
+
+                                let margin_sum = margin.sum_axes();
+
+                                let mut output = self.compute_child_layout(
+                                    crate::taffy_node_id(node_id),
+                                    float_child_inputs,
+                                );
+
+                                // A float that has no room left beside the line it appears on starts a
+                                // new line instead of overlapping that line's text: line boxes are
+                                // shortened by floats, and content already broken into a line is never
+                                // re-broken to make room for one. Breaking only helps when the float
+                                // would otherwise land at the top of the current line: a float that
+                                // overflows the line's band, or that is pushed below an earlier float,
+                                // is placed outside the line anyway. A float that starts a line is
+                                // never moved down for want of room (CSS 2.1 §9.5 places it as high
+                                // as possible).
+                                let float_width = (output.size.width + margin.left + margin.right) * scale;
+                                let (line_band, line_advance, line_indent) = {
+                                    let state = breaker.state();
+                                    (
+                                        state.line_max_advance(),
+                                        state.current_line_advance(),
+                                        breaker.current_line_indent(),
+                                    )
+                                };
+                                let breaks_line = line_advance > 0.0
+                                    && line_indent + line_advance + float_width
+                                        > line_band + FLOAT_LINE_FIT_CUSHION
+                                    && (!has_active_floats
+                                        || float_width <= line_band + FLOAT_LINE_FIT_CUSHION);
+                                if breaks_line {
+                                    let _ = breaker.break_current_line();
+                                    let state = breaker.state_mut();
+                                    let min_y = (state.line_y() / scale as f64) as f32;
+                                    let next_slot = block_ctx.find_content_slot(min_y, Clear::None, None);
+                                    has_active_floats = next_slot.segment_id.is_some();
+                                    let band = next_slot.width * scale;
+                                    state.set_line_max_advance(target(band));
+                                    state.set_line_x(next_slot.x * scale);
+                                    state.set_line_y((next_slot.y * scale) as f64);
+                                }
+
+                                let state = breaker.state_mut();
+                                let min_y = state.line_y() as f32 / scale;
+
+                                // Note: `pos` is content-box relative
+                                let pos = block_ctx.place_floated_box(
+                                    crate::taffy_node_id(node_id).into(),
+                                    output.size + margin_sum,
+                                    min_y,
+                                    direction,
+                                    clear,
+                                    false,
+                                );
+
+                                let min_y = state.line_y() / scale as f64; //.max(pos.y as f64);
                                 let next_slot =
-                                    block_ctx.find_content_slot(min_y, Clear::None, None);
+                                    block_ctx.find_content_slot(min_y as f32, Clear::None, None);
                                 has_active_floats = next_slot.segment_id.is_some();
-                                state.set_line_max_advance(next_slot.width * scale);
+
+                                let band = next_slot.width * scale;
+                                state.set_line_max_advance(target(band));
                                 state.set_line_x(next_slot.x * scale);
                                 state.set_line_y((next_slot.y * scale) as f64);
+
+                                let location = taffy::Point {
+                                    x: pos.x + margin.left + container_pb.left,
+                                    y: pos.y + margin.top + container_pb.top,
+                                };
+                                let layout = self.nodes[node_id].unrounded_layout_mut();
+                                layout.size = output.size;
+                                layout.location = location;
+                                layout.margin = margin;
+
+                                // Translate anchors from item-relative to container-relative
+                                // coordinates and collect candidates bubbled from the float's subtree
+                                if !output.oof_candidates.is_empty() {
+                                    output.oof_candidates.translate(location);
+                                    oof_candidates.append(&mut output.oof_candidates);
+                                }
+
+                                // dbg!(&layout.size);
+                                // dbg!(&layout.location);
+
+                                // Floats are out-of-flow and must not contribute to the line's height.
+                                // After starting a new line the float sits on that empty line, so the
+                                // line's advance restarts at zero rather than keeping the old line's.
+                                state.append_inline_box_to_line(
+                                    if breaks_line { 0.0 } else { box_break_data.advance },
+                                    f32::NEG_INFINITY,
+                                    f32::NEG_INFINITY,
+                                );
+
+                                // if float.is_floated() {
+                                //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
+                                //     println!(
+                                //         "w:{} h:{} x:{}, y:{}",
+                                //         layout.size.width, layout.size.height, 0, 0
+                                //     );
+                                // }
                             }
-                            continue;
                         }
-
-                        let node_id = NodeId::from_u64(box_break_data.inline_box_id);
-
-                        let (direction, clear, margin) = {
-                            let style = self.child_layout_style(&self.nodes[node_id]);
-                            // We can assume that the box is a float because we only set `break_on_box: true` for floats
-                            let direction = match style.float() {
-                                Float::Left => taffy::FloatDirection::Left,
-                                Float::Right => taffy::FloatDirection::Right,
-                                Float::None => unreachable!(),
-                            };
-                            (
-                                direction,
-                                style.clear(),
-                                style
-                                    .margin()
-                                    .resolve_or_zero(inputs.parent_size, resolve_calc_value),
-                            )
-                        };
-
-                        let margin_sum = margin.sum_axes();
-
-                        let mut output = self.compute_child_layout(
-                            crate::taffy_node_id(node_id),
-                            float_child_inputs,
-                        );
-
-                        // A float that has no room left beside the line it appears on starts a
-                        // new line instead of overlapping that line's text: line boxes are
-                        // shortened by floats, and content already broken into a line is never
-                        // re-broken to make room for one. Breaking only helps when the float
-                        // would otherwise land at the top of the current line: a float that
-                        // overflows the line's band, or that is pushed below an earlier float,
-                        // is placed outside the line anyway. A float that starts a line is
-                        // never moved down for want of room (CSS 2.1 §9.5 places it as high
-                        // as possible).
-                        let float_width = (output.size.width + margin.left + margin.right) * scale;
-                        let (line_band, line_advance, line_indent) = {
-                            let state = breaker.state();
-                            (
-                                state.line_max_advance(),
-                                state.current_line_advance(),
-                                breaker.current_line_indent(),
-                            )
-                        };
-                        let breaks_line = line_advance > 0.0
-                            && line_indent + line_advance + float_width
-                                > line_band + FLOAT_LINE_FIT_CUSHION
-                            && (!has_active_floats
-                                || float_width <= line_band + FLOAT_LINE_FIT_CUSHION);
-                        if breaks_line {
-                            let _ = breaker.break_current_line();
-                            let state = breaker.state_mut();
-                            let min_y = (state.line_y() / scale as f64) as f32;
-                            let next_slot = block_ctx.find_content_slot(min_y, Clear::None, None);
-                            has_active_floats = next_slot.segment_id.is_some();
-                            state.set_line_max_advance(next_slot.width * scale);
-                            state.set_line_x(next_slot.x * scale);
-                            state.set_line_y((next_slot.y * scale) as f64);
+                    }
+                    breaker.finish();
+                    let mut content_advance = 0.0f32;
+                    let mut emergency_breaks = 0usize;
+                    for line in inline_layout.layout.lines() {
+                        content_advance += line.metrics().advance;
+                        if line.break_reason() == BreakReason::Emergency {
+                            emergency_breaks += 1;
                         }
+                    }
+                    (inline_layout.layout.len(), content_advance, emergency_breaks)
+            };
 
-                        let state = breaker.state_mut();
-                        let min_y = state.line_y() as f32 / scale;
-
-                        // Note: `pos` is content-box relative
-                        let pos = block_ctx.place_floated_box(
-                            crate::taffy_node_id(node_id).into(),
-                            output.size + margin_sum,
-                            min_y,
-                            direction,
-                            clear,
-                            false,
-                        );
-
-                        let min_y = state.line_y() / scale as f64; //.max(pos.y as f64);
-                        let next_slot =
-                            block_ctx.find_content_slot(min_y as f32, Clear::None, None);
-                        has_active_floats = next_slot.segment_id.is_some();
-
-                        state.set_line_max_advance(next_slot.width * scale);
-                        state.set_line_x(next_slot.x * scale);
-                        state.set_line_y((next_slot.y * scale) as f64);
-
-                        let location = taffy::Point {
-                            x: pos.x + margin.left + container_pb.left,
-                            y: pos.y + margin.top + container_pb.top,
-                        };
-                        let layout = self.nodes[node_id].unrounded_layout_mut();
-                        layout.size = output.size;
-                        layout.location = location;
-                        layout.margin = margin;
-
-                        // Translate anchors from item-relative to container-relative
-                        // coordinates and collect candidates bubbled from the float's subtree
-                        if !output.oof_candidates.is_empty() {
-                            output.oof_candidates.translate(location);
-                            oof_candidates.append(&mut output.oof_candidates);
-                        }
-
-                        // dbg!(&layout.size);
-                        // dbg!(&layout.location);
-
-                        // Floats are out-of-flow and must not contribute to the line's height.
-                        // After starting a new line the float sits on that empty line, so the
-                        // line's advance restarts at zero rather than keeping the old line's.
-                        state.append_inline_box_to_line(
-                            if breaks_line { 0.0 } else { box_break_data.advance },
-                            f32::NEG_INFINITY,
-                            f32::NEG_INFINITY,
-                        );
-
-                        // if float.is_floated() {
-                        //     println!("INLINE FLOATED BOX ({}) {:?}", ibox.id, float);
-                        //     println!(
-                        //         "w:{} h:{} x:{}, y:{}",
-                        //         layout.size.width, layout.size.height, 0, 0
-                        //     );
-                        // }
+            let (line_count, content_advance, natural_emergency_breaks) = run_lines(None, None);
+            if balance && (2..=BALANCE_MAX_LINES).contains(&line_count) {
+                // No line can be wider than the space the lines broke in, so the content's
+                // total advance divided by the line count is the narrowest width that could
+                // possibly still hold it in that many lines. Starting there keeps the search
+                // away from widths that can only produce more lines.
+                let mut narrow = (content_advance / line_count as f32).min(width).max(0.0);
+                // The line count falls monotonically as the available width grows: find the
+                // narrowest width that still breaks into `line_count` lines. That width is the
+                // most even split the breaker can produce, and the final pass keeps the count.
+                let mut wide = width;
+                for _ in 0..BALANCE_SEARCH_STEPS {
+                    if wide - narrow <= BALANCE_SEARCH_EPSILON {
+                        break;
+                    }
+                    let mid = (wide + narrow) * 0.5;
+                    let (count, _, emergency_breaks) = run_lines(Some(mid), None);
+                    // A narrower width that breaks a word the greedy layout keeps whole is not
+                    // a better balance, and it must not change how many lines the block has.
+                    if count == line_count && emergency_breaks <= natural_emergency_breaks {
+                        wide = mid;
+                    } else {
+                        narrow = mid;
                     }
                 }
+                // Leave the layout of the last (widest accepted) pass in place. Its line
+                // boxes report the block's width so alignment and justification fill the
+                // block; a block with floats keeps the band widths instead.
+                run_lines(Some(wide), float_free.then_some(width));
             }
-            breaker.finish();
         }
 
         // Propagate the height consumed by floats placed within this container to the
