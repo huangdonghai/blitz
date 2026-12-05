@@ -1923,6 +1923,10 @@ fn subtract_margins(mut child_inputs: LayoutInput, margin: taffy::Rect<f32>) -> 
 /// a small cushion keeps exact float equality from producing a spurious soft wrap.
 const INLINE_BOX_MAX_CONTENT_CUSHION: f32 = 0.01;
 
+/// Slack for comparing a float's outer width with the room left on a line, so an exact
+/// fit is not lost to accumulated floating-point error.
+const FLOAT_LINE_FIT_CUSHION: f32 = 0.01;
+
 /// Layout inputs for an atomic inline box, with any sizing keyword on its `width` style
 /// (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, `stretch`) resolved
 /// into the available space or known width the box is measured with.
@@ -3416,7 +3420,6 @@ impl LayoutPassState<'_> {
                             continue;
                         }
 
-                        let state = breaker.state_mut();
                         let node_id = NodeId::from_u64(box_break_data.inline_box_id);
 
                         let (direction, clear, margin) = {
@@ -3442,6 +3445,42 @@ impl LayoutPassState<'_> {
                             crate::taffy_node_id(node_id),
                             float_child_inputs,
                         );
+
+                        // A float that has no room left beside the line it appears on starts a
+                        // new line instead of overlapping that line's text: line boxes are
+                        // shortened by floats, and content already broken into a line is never
+                        // re-broken to make room for one. Breaking only helps when the float
+                        // would otherwise land at the top of the current line: a float that
+                        // overflows the line's band, or that is pushed below an earlier float,
+                        // is placed outside the line anyway. A float that starts a line is
+                        // never moved down for want of room (CSS 2.1 §9.5 places it as high
+                        // as possible).
+                        let float_width = (output.size.width + margin.left + margin.right) * scale;
+                        let (line_band, line_advance, line_indent) = {
+                            let state = breaker.state();
+                            (
+                                state.line_max_advance(),
+                                state.current_line_advance(),
+                                breaker.current_line_indent(),
+                            )
+                        };
+                        let breaks_line = line_advance > 0.0
+                            && line_indent + line_advance + float_width
+                                > line_band + FLOAT_LINE_FIT_CUSHION
+                            && (!has_active_floats
+                                || float_width <= line_band + FLOAT_LINE_FIT_CUSHION);
+                        if breaks_line {
+                            let _ = breaker.break_current_line();
+                            let state = breaker.state_mut();
+                            let min_y = (state.line_y() / scale as f64) as f32;
+                            let next_slot = block_ctx.find_content_slot(min_y, Clear::None, None);
+                            has_active_floats = next_slot.segment_id.is_some();
+                            state.set_line_max_advance(next_slot.width * scale);
+                            state.set_line_x(next_slot.x * scale);
+                            state.set_line_y((next_slot.y * scale) as f64);
+                        }
+
+                        let state = breaker.state_mut();
                         let min_y = state.line_y() as f32 / scale;
 
                         // Note: `pos` is content-box relative
@@ -3483,8 +3522,10 @@ impl LayoutPassState<'_> {
                         // dbg!(&layout.location);
 
                         // Floats are out-of-flow and must not contribute to the line's height.
+                        // After starting a new line the float sits on that empty line, so the
+                        // line's advance restarts at zero rather than keeping the old line's.
                         state.append_inline_box_to_line(
-                            box_break_data.advance,
+                            if breaks_line { 0.0 } else { box_break_data.advance },
                             f32::NEG_INFINITY,
                             f32::NEG_INFINITY,
                         );
