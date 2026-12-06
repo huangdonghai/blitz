@@ -408,6 +408,9 @@ struct DecorationRunGeometry {
     baseline: f32,
     ascent: f32,
     descent: f32,
+    /// Distance from the baseline to the bottom of the em box, where
+    /// `text-underline-position: under` places a horizontal underline.
+    em_descent: f32,
     underline_offset: f32,
     underline_size: f32,
     strikethrough_size: f32,
@@ -602,7 +605,7 @@ fn draw_decoration_line(
                 dx += dash + gap;
             }
         }
-        // A squiggle built from alternating quadratic B鑼厇iers.
+        // A squiggle built from alternating quadratic Béziers.
         TextDecorationStyle::Wavy => {
             let amplitude = size;
             let half_wave = (2.0 * size).max(1.0);
@@ -612,7 +615,7 @@ fn draw_decoration_line(
             let mut up = true;
             while px < x + w {
                 let nx = (px + half_wave).min(x + w);
-                // A quad B鑼厇ier reaches half the control-point offset at its
+                // A quad Bézier reaches half the control-point offset at its
                 // midpoint, so use `2 * amplitude` to hit the target peak.
                 let ctrl_y = if up {
                     y - 2.0 * amplitude
@@ -1167,7 +1170,13 @@ fn flush_line_decorations(
             let base_offset = if upright_cell {
                 -half_cell
             } else if deco.underline_under {
-                -geom.descent
+                // Chromium puts `under` at the em-height descent in horizontal
+                // text; vertical text keeps the font's descent beside the cell.
+                if vertical.is_some() {
+                    -geom.descent
+                } else {
+                    -geom.em_descent
+                }
             } else if deco.underline_offset.is_some() && !deco.underline_from_font {
                 0.0
             } else {
@@ -1970,6 +1979,7 @@ pub(crate) fn stroke_text_with_data<'a>(
                     baseline: glyph_run.baseline(),
                     ascent: metrics.ascent,
                     descent: metrics.descent,
+                    em_descent: metrics.em_descent,
                     underline_offset: metrics.underline_offset,
                     underline_size: metrics.underline_size,
                     strikethrough_size: metrics.strikethrough_size,
@@ -3316,6 +3326,7 @@ fn paint_inline_note_row(
             baseline: block_origin + relative_baseline,
             ascent: run_metrics.ascent,
             descent: run_metrics.descent,
+            em_descent: run_metrics.em_descent,
             underline_offset: run_metrics.underline_offset,
             underline_size: run_metrics.underline_size,
             strikethrough_size: run_metrics.strikethrough_size,
