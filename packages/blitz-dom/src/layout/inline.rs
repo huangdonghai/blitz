@@ -481,15 +481,19 @@ impl EndNoteTrial {
                 let extent = line.extent;
                 let last = index == last_index;
                 let free = (end - start - extent.width).max(0.0);
-                let justify = extent.can_justify
+                // Only a fragment that fills its line is stretched. A partial last
+                // line keeps its natural spacing and starts at the line's start edge
+                // (`justify`/`left`); the rest of the line stays empty, so its text
+                // may end short of `P`.
+                let last_cut_at_start = last
+                    && anchor.is_some()
+                    && index != 0
+                    && matches!(alignment, Alignment::Justify | Alignment::Left);
+                let justify = !last
+                    && extent.can_justify
                     && free <= extent.width
-                    && if last {
-                        anchor.is_some()
-                            && index != 0
-                            && matches!(alignment, Alignment::Justify | Alignment::Left)
-                    } else {
-                        justify_body && line.reason == BreakReason::Regular
-                    };
+                    && justify_body
+                    && line.reason == BreakReason::Regular;
                 let offset = if anchor.is_none() {
                     if single {
                         start
@@ -498,6 +502,8 @@ impl EndNoteTrial {
                     } else {
                         start
                     }
+                } else if last_cut_at_start {
+                    start
                 } else if justify {
                     start
                 } else if last {
