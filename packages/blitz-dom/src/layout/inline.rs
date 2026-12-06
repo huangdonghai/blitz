@@ -2738,12 +2738,18 @@ impl LayoutPassState<'_> {
                             (output.size.width - inline_insets).max(0.0);
                         let max_content_border_box = output.size.width
                             + (max_content_inline_size - current_content_size).max(0.0);
-                        if max_content_border_box > output.size.width {
-                            // The first measurement may have used advances from the
-                            // previous scale. Give the refreshed max-content width a
-                            // subpixel cushion: the line breaker compares accumulated
-                            // advances with this limit, and exact equality can otherwise
-                            // split the atom into two lines at some DPI/zoom products.
+                        // The atom's inner line breaker compares accumulated advances
+                        // with the content width. At some DPI/zoom products a width
+                        // exactly equal to the max-content advance still breaks the
+                        // atom, so only re-measure when the atom actually split. This
+                        // keeps single-line atoms (the common case) on one layout pass.
+                        let split = self.nodes[child_node_id]
+                            .element_data()
+                            .and_then(|element| element.inline_layout_data.as_ref())
+                            .is_some_and(|layout| layout.layout.lines().count() > 1);
+                        if split && max_content_border_box >= output.size.width {
+                            // Give the refreshed max-content width a subpixel cushion
+                            // so the line breaker no longer sees an exact fit.
                             child_inputs.known_dimensions.width = Some(
                                 max_content_border_box + INLINE_BOX_MAX_CONTENT_CUSHION,
                             );
