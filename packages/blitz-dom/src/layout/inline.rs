@@ -394,6 +394,11 @@ fn trial_end_anchored_note(
     let mut lines = Vec::new();
     for &(slot, range) in ranges {
         slots.set_breaker_range(breaker, range);
+        // A line that stops before the slot's inline end is not a line end for
+        // the note: a mid-row anchor must not leave its punctuation hanging in
+        // space that belongs to whatever follows the anchor.
+        let row_end = slots.bounds(slot).1;
+        breaker.set_line_end_hanging(range.1 >= row_end - INTERLINE_FIT_EPSILON);
         let (reason, finished) = loop {
             match breaker.break_next()? {
                 YieldData::LineBreak(line) => {
@@ -4118,12 +4123,16 @@ impl LayoutPassState<'_> {
                                     }
                                     (range, constrained) = slots.forward_range(&mut current_slot);
                                     slots.set_breaker_range(&mut breaker, range);
+                                    // The forward stream resumes on lines that run
+                                    // to the row end, where hanging is allowed.
+                                    breaker.set_line_end_hanging(true);
                                     forward_checkpoint =
                                         constrained.then(|| breaker.state().clone());
                                     continue;
                                 }
                                 (range, constrained) = slots.forward_range(&mut current_slot);
                                 slots.set_breaker_range(&mut breaker, range);
+                                breaker.set_line_end_hanging(true);
                                 forward_checkpoint = constrained.then(|| breaker.state().clone());
                             }
 
