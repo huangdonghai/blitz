@@ -1413,14 +1413,34 @@ pub(crate) fn fragment_table(
             })
         });
     let first_group = table.rows.first().and_then(|row| row.group);
-    let first_group_avoids = first_group.is_some_and(avoids);
+    let mut first_group_last = 0usize;
+    while first_group.is_some()
+        && first_group_last + 1 < row_count
+        && table.rows[first_group_last + 1].group == first_group
+    {
+        first_group_last += 1;
+    }
+    // A forced break between the group's rows overrides its avoid: the group is allowed to
+    // split there (rowgroup-page-break-inside-avoid-8's `.bb` row).
+    let first_group_has_forced = (1..=first_group_last).any(|row| {
+        doc.nodes[table.rows[row].node_id]
+            .primary_styles()
+            .is_some_and(|styles| {
+                matches!(
+                    styles.clone_break_before(),
+                    style::values::computed::BreakBetween::Always
+                        | style::values::computed::BreakBetween::Page
+                        | style::values::computed::BreakBetween::Left
+                        | style::values::computed::BreakBetween::Right
+                        | style::values::computed::BreakBetween::Column
+                        | style::values::computed::BreakBetween::Region
+                )
+            })
+    });
+    let first_group_avoids = first_group.is_some_and(avoids) && !first_group_has_forced;
     let first_group_height = if first_group.is_some() {
-        let mut last = 0usize;
-        while last + 1 < row_count && table.rows[last + 1].group == first_group {
-            last += 1;
-        }
-        let bottom = if last + 1 < row_count {
-            row_top[last + 1]
+        let bottom = if first_group_last + 1 < row_count {
+            row_top[first_group_last + 1]
         } else {
             full_height
         };
