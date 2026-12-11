@@ -1331,3 +1331,86 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
     }
 }
+
+/// Cut a laid-out table into the rows that fit one fragmentainer.
+///
+/// Returns the fragment's border-box height and, when rows remain, the token the next
+/// fragmentainer resumes at. `None` means the table fits this fragmentainer whole, or that the
+/// table uses a shape this slice cannot cut (captions, rowspans, empty rows).
+pub(crate) fn fragment_table(
+    doc: &BaseDocument,
+    table: &TableContext,
+    table_node: NodeId,
+    full_height: f32,
+    fragmentainer: taffy::Fragmentainer,
+    break_token: Option<taffy::BreakToken>,
+) -> Option<(f32, Option<taffy::BreakToken>)> {
+    let table_taffy = crate::taffy_node_id(table_node);
+    if full_height <= fragmentainer.block_size + 0.5 {
+        return None;
+    }
+    let start_row = match break_token {
+        Some(token) if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy => {
+            token.child_index as usize
+        }
+        _ => 0,
+    };
+    let row_count = table.rows.len();
+    if start_row >= row_count {
+        return None;
+    }
+
+    // The cell locations are relative to the table's border box and already carry the table's
+    // insets. A row starts where its first cell starts.
+    let mut row_top = vec![f32::INFINITY; row_count];
+    for cell in &table.cells {
+        if cell.caption {
+            return None;
+        }
+        if doc.nodes[cell.node_id]
+            .attr(local_name!("rowspan"))
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .is_some_and(|span| span != 1)
+        {
+            return None;
+        }
+        let layout = doc.nodes[cell.node_id].unrounded_layout();
+        let row = cell.row as usize;
+        if row >= row_count {
+            return None;
+        }
+        row_top[row] = row_top[row].min(layout.location.y);
+    }
+    if row_top.iter().any(|top| !top.is_finite()) {
+        return None;
+    }
+
+    let depth = fragmentainer.block_size;
+    let mut end_row = start_row;
+    while end_row < row_count {
+        let height = if start_row == 0 {
+            row_top[end_row]
+        } else {
+            row_top[end_row] - row_top[start_row]
+        };
+        if height > depth + 0.5 && end_row > start_row {
+            break;
+        }
+        end_row += 1;
+    }
+    if end_row >= row_count {
+        return Some((full_height - row_top[start_row], None));
+    }
+    let height = row_top[end_row] - row_top[start_row];
+    let token = taffy::BreakToken {
+        kind: taffy::BreakTokenKind::Table,
+        node: table_taffy,
+        child_index: end_row as u32,
+        line_index: 0,
+        text_offset: 0,
+        consumed_block_size: row_top[end_row],
+        forced_break: taffy::BreakBetween::Auto,
+        page_name: None,
+    };
+    Some((height, Some(token)))
+}

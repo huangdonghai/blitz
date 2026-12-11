@@ -560,6 +560,32 @@ impl LayoutPassState<'_> {
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.
                     let context = table_wrapper.ctx;
+
+                    // A table taller than the fragmentainer is cut between its rows. The rows
+                    // the fragment holds keep their grid geometry; the fragment tree shifts the
+                    // continuation by the token's consumed block size.
+                    if inputs.run_mode == RunMode::PerformLayout {
+                        if let Some(fragmentainer) = inputs.fragmentainer {
+                            if let Some((height, token)) =
+                                crate::layout::table::fragment_table(
+                                    self,
+                                    &context,
+                                    dom_node_id(node_id),
+                                    output.size.height,
+                                    fragmentainer,
+                                    inputs.break_token,
+                                )
+                            {
+                                output.size.height = height;
+                                output.consumed_block_size = height;
+                                output.break_token = token;
+                                self.nodes[dom_node_id(node_id)]
+                                    .unrounded_layout_mut()
+                                    .size
+                                    .height = height;
+                            }
+                        }
+                    }
                     if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
                     {
                         let style = &context.style;

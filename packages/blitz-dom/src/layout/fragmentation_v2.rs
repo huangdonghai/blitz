@@ -321,6 +321,66 @@ fn build_fragment(
         return fragment;
     }
 
+    // A table's grid lays its cells out directly, not through the row wrappers' layouts, so the
+    // fragment is built from the cell list. The rows this fragment holds are those between the
+    // incoming and outgoing table tokens; the next fragment starts at `consumed_block_size`.
+    if node.flags.is_table_root() {
+        if let Some(crate::node::SpecialElementData::TableRoot(table)) =
+            node.element_data().map(|element| &element.special_data)
+        {
+            let table_taffy = taffy_node_id(node_id);
+            let (start_row, shift) = match incoming_token {
+                Some(token)
+                    if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
+                {
+                    (token.child_index as usize, token.consumed_block_size)
+                }
+                _ => (0, 0.0),
+            };
+            let end_row = match token {
+                Some(token)
+                    if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
+                {
+                    token.child_index as usize
+                }
+                _ => table.rows.len(),
+            };
+            fragment.flags.is_first = !continued;
+            fragment.flags.is_last = !token
+                .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+
+            for cell in &table.cells {
+                if cell.caption
+                    || (cell.row as usize) < start_row
+                    || (cell.row as usize) >= end_row
+                {
+                    continue;
+                }
+                let child = &doc.nodes[cell.node_id];
+                let child_layout = child.unrounded_layout();
+                if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                    continue;
+                }
+                let child_offset = Point {
+                    x: offset.x + child_layout.location.x,
+                    y: offset.y + child_layout.location.y - shift,
+                };
+                let child_fragment = build_fragment(
+                    doc,
+                    cell.node_id,
+                    fragmentainer,
+                    child_offset,
+                    &child_layout,
+                    None,
+                    None,
+                    line_starts,
+                );
+                fragment.children.push(child_fragment);
+            }
+            return fragment;
+        }
+    }
+
     let children = node.layout_children.borrow();
     let Some(children) = children.as_ref() else {
         fragment.flags.is_first = true;
