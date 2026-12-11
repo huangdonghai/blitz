@@ -471,16 +471,42 @@ impl BaseDocument {
         false
     }
 
-    /// Whether a vertical flow uses a container the v2 fragment builder cannot carry yet.
+    /// Whether the v2 fragment builder cannot carry this flow yet.
     ///
-    /// The flex, grid, table and multicol fragment branches place their children along the
-    /// physical y axis; a vertical flow's block axis is x, so those documents keep the v1 page
-    /// plan until the branches take the flow's axis. Plain block and text flows use v2.
-    fn has_vertical_containers(&self) -> bool {
+    /// An orthogonal descendant's page names are not part of the outer page's name sequence,
+    /// so any document that mixes writing-mode families keeps the v1 page plan. A vertical
+    /// flow additionally falls back for the flex, grid, table and multicol branches, which
+    /// place their children along physical y. Plain block and text flows use v2.
+    #[cfg(feature = "writing-mode")]
+    fn has_v2_fallbacks(&self, flow_vertical: bool) -> bool {
         use style::values::computed::length::NonNegativeLengthOrAuto;
         use style::values::computed::ColumnCount;
         use style::values::specified::box_::DisplayInside;
-        for (_, node) in self.tree().iter() {
+        let root_id = self.root_element().id;
+        for (id, node) in self.tree().iter() {
+            let non_rendered = node.element_data().is_some_and(|element| {
+                matches!(
+                    &*element.name.local,
+                    "style" | "head" | "script" | "meta" | "link" | "title" | "base"
+                        | "template" | "noscript"
+                )
+            });
+            if id == root_id
+                || non_rendered
+                || node.taffy_display() == taffy::Display::None
+            {
+                continue;
+            }
+            // Text nodes carry no writing mode of their own; only rendered elements can open
+            // an orthogonal flow.
+            if node.element_data().is_some()
+                && node.writing_mode().is_vertical() != flow_vertical
+            {
+                return true;
+            }
+            if !flow_vertical {
+                continue;
+            }
             let Some(styles) = node.primary_styles() else {
                 continue;
             };
@@ -538,7 +564,18 @@ impl BaseDocument {
             let vertical = false;
             let force_vertical =
                 std::env::var_os("CUOTUO_FRAGMENTATION_V2_VERTICAL").is_some();
-            if !vertical || force_vertical || !self.has_vertical_containers() {
+            #[cfg(feature = "writing-mode")]
+            let allow_v2 = {
+                let fallbacks = self.has_v2_fallbacks(vertical);
+                if vertical {
+                    force_vertical || !fallbacks
+                } else {
+                    !fallbacks
+                }
+            };
+            #[cfg(not(feature = "writing-mode"))]
+            let allow_v2 = true;
+            if allow_v2 {
                 self.resolve_paged_fragmentation_v2();
                 return;
             }
