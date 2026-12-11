@@ -1385,7 +1385,27 @@ pub(crate) fn fragment_table(
         return None;
     }
 
-    let depth = fragmentainer.block_size;
+    // A continuation repeats the table's header rows at the top. Their height comes off the
+    // fragmentainer before the body rows are fitted.
+    let header_height = if start_row > 0 && !table.repeat_header_rows.is_empty() {
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        for cell in &table.cells {
+            if table.repeat_header_rows.contains(&cell.row) {
+                let layout = doc.nodes[cell.node_id].unrounded_layout();
+                top = top.min(layout.location.y);
+                bottom = bottom.max(layout.location.y + layout.size.height);
+            }
+        }
+        if top.is_finite() {
+            (bottom - top).max(0.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let content_depth = (fragmentainer.block_size - header_height).max(0.0);
     let mut end_row = start_row;
     while end_row < row_count {
         let height = if start_row == 0 {
@@ -1393,15 +1413,15 @@ pub(crate) fn fragment_table(
         } else {
             row_top[end_row] - row_top[start_row]
         };
-        if height > depth + 0.5 && end_row > start_row {
+        if height > content_depth + 0.5 && end_row > start_row {
             break;
         }
         end_row += 1;
     }
     if end_row >= row_count {
-        return Some((full_height - row_top[start_row], None));
+        return Some((header_height + full_height - row_top[start_row], None));
     }
-    let height = row_top[end_row] - row_top[start_row];
+    let height = header_height + row_top[end_row] - row_top[start_row];
     let token = taffy::BreakToken {
         kind: taffy::BreakTokenKind::Table,
         node: table_taffy,

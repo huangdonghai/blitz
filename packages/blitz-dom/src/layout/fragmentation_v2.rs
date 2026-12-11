@@ -351,6 +351,50 @@ fn build_fragment(
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
 
+            // A continuation repeats the header rows at the top; the body rows start below them.
+            let header = if start_row > 0 && !table.repeat_header_rows.is_empty() {
+                let mut top = f32::INFINITY;
+                let mut bottom = f32::NEG_INFINITY;
+                for cell in &table.cells {
+                    if table.repeat_header_rows.contains(&cell.row) {
+                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        top = top.min(layout.location.y);
+                        bottom = bottom.max(layout.location.y + layout.size.height);
+                    }
+                }
+                top.is_finite().then_some((top, (bottom - top).max(0.0)))
+            } else {
+                None
+            };
+            let header_height = header.map_or(0.0, |(_, height)| height);
+            if let Some((header_top, _)) = header {
+                for cell in &table.cells {
+                    if !table.repeat_header_rows.contains(&cell.row) {
+                        continue;
+                    }
+                    let child = &doc.nodes[cell.node_id];
+                    let child_layout = child.unrounded_layout();
+                    if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                        continue;
+                    }
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y - header_top,
+                    };
+                    let child_fragment = build_fragment(
+                        doc,
+                        cell.node_id,
+                        fragmentainer,
+                        child_offset,
+                        &child_layout,
+                        None,
+                        None,
+                        line_starts,
+                    );
+                    fragment.children.push(child_fragment);
+                }
+            }
+
             for cell in &table.cells {
                 if cell.caption
                     || (cell.row as usize) < start_row
@@ -365,7 +409,7 @@ fn build_fragment(
                 }
                 let child_offset = Point {
                     x: offset.x + child_layout.location.x,
-                    y: offset.y + child_layout.location.y - shift,
+                    y: offset.y + child_layout.location.y - shift + header_height,
                 };
                 let child_fragment = build_fragment(
                     doc,
