@@ -2202,6 +2202,7 @@ impl LayoutPassState<'_> {
             fragmentainer: None,
             break_token: None,
             page_name: None,
+            running_page_name: None,
         };
         self.measure_inline_boxes_in_layout(layout, inputs, inputs, scale, vertical);
     }
@@ -5082,11 +5083,8 @@ impl LayoutPassState<'_> {
                 .map(|vertical| vertical.block_axis_starts_at_right),
         );
 
-        let output_page_name = if inline_layout.layout.len() > 0 {
-            page_name
-        } else {
-            None
-        };
+        let has_page_content = inline_layout.layout.len() > 0;
+        let output_page_name = if has_page_content { page_name } else { None };
 
         // Put layout back
         self.nodes[node_id]
@@ -5136,6 +5134,7 @@ impl LayoutPassState<'_> {
             break_token,
             consumed_block_size: if inputs.fragmentainer.is_some() { final_size.height } else { 0.0 },
             page_name: output_page_name,
+            has_page_content,
         }
     }
 }
