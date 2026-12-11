@@ -41,6 +41,8 @@ pub struct FragmentFlags {
     /// The box paints outside its border box (shadows, outlines, glyph overhang), so paint must
     /// not clip it at the fragment's content edge.
     pub has_ink_overflow: bool,
+    /// A page fragment inserted to satisfy `break-before/after: left|right`; it has no content.
+    pub is_blank: bool,
 }
 
 /// The lines of an inline formatting context that one fragment holds.
@@ -452,6 +454,36 @@ fn build_fragment(
         fragment.children.push(child_fragment);
     }
 
+    // Out-of-flow boxes whose containing block is this fragment. The root's are attached by the
+    // driver against the page's initial containing block, so skip it here. A contained box's
+    // layout is relative to this box's padding box.
+    let is_root = node
+        .parent
+        .and_then(|parent| doc.get_node(parent))
+        .is_some_and(|parent| parent.element_data().is_none());
+    if !is_root {
+        let hoisted = node.hoisted_children.borrow();
+        for &child_id in hoisted.iter() {
+            let child = &doc.nodes[child_id];
+            let child_layout = child.unrounded_layout();
+            let child_offset = Point {
+                x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
+                y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
+            };
+            let child_fragment = build_fragment(
+                doc,
+                child_id,
+                fragmentainer,
+                child_offset,
+                &child_layout,
+                None,
+                None,
+                line_starts,
+            );
+            fragment.children.push(child_fragment);
+        }
+    }
+
     fragment
 }
 
@@ -503,6 +535,66 @@ fn attach_root_out_of_flow(
     }
 }
 
+/// The page rows of a top-level multi-column container, and the depth of one row.
+///
+/// A paged multicol lays its columns out in rows as deep as the page area; the page sequence
+/// anchors its pages on those rows rather than on the container's position on the paper.
+fn paged_multicol_rows(doc: &BaseDocument, root: crate::NodeId) -> Option<(usize, f32)> {
+    let children = doc.nodes[root].layout_children.borrow();
+    let child = children.as_ref()?.iter().find(|&&id| {
+        let node = &doc.nodes[id];
+        node.element_data().is_some()
+            && node.taffy_display() != Display::None
+            && !node.is_out_of_flow()
+    })?;
+    let node = &doc.nodes[*child];
+    let depth = node.break_plan.as_deref()?.page_depth?;
+    if depth <= 1.0 {
+        return None;
+    }
+    let layout = node.unrounded_layout();
+    let insets = layout.border.top
+        + layout.padding.top
+        + layout.border.bottom
+        + layout.padding.bottom;
+    let content = (layout.size.height - insets).max(0.0);
+    let rows = (content / depth).round() as usize;
+    // A malformed row depth must not expand into an unbounded page sequence.
+    const MAX_PAGE_ROWS: usize = 512;
+    (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, depth))
+}
+
+/// Move a fragment and its subtree up by `dy`, placing it in `page`.
+fn shift_fragment(fragment: &mut Fragment, dy: f32, page: u32) {
+    fragment.offset.y += dy;
+    fragment.fragmentainer = page;
+    for child in &mut fragment.children {
+        shift_fragment(child, dy, page);
+    }
+}
+
+/// Turn one laid-out page row of a top-level multicol into the page sequence.
+///
+/// The multicol layout has already placed every column; each page row is the same page fragment
+/// shifted up by its row depth, clipped by that page's area. Only a single-page document whose
+/// first in-flow child is the multicol container takes this path for now.
+fn expand_paged_multicol(doc: &BaseDocument, root: crate::NodeId, tree: &mut FragmentTree) {
+    if tree.page_count() != 1 {
+        return;
+    }
+    let Some((rows, depth)) = paged_multicol_rows(doc, root) else {
+        return;
+    };
+    let Some(base) = tree.page(0).cloned() else {
+        return;
+    };
+    for k in 1..rows {
+        let mut page = base.clone();
+        shift_fragment(&mut page, -(k as f32 * depth), k as u32);
+        tree.push_page(page);
+    }
+}
+
 /// Whether the content that resumes at page `index` needs a blank page in front of it to land
 /// on the side of the spread its forced break asks for. Page 0 is a right page.
 fn blank_page_needed(side: BreakBetween, index: usize) -> bool {
@@ -550,6 +642,7 @@ impl BaseDocument {
             if let Some(token) = token {
                 if blank_page_needed(token.forced_break, page_index) {
                     let mut blank = Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO);
+                    blank.flags.is_blank = true;
                     attach_root_out_of_flow(self, root, &mut blank, page_index, &line_starts);
                     tree.push_page(blank);
                     continue;
@@ -611,6 +704,7 @@ impl BaseDocument {
             token = Some(next_token);
         }
 
+        expand_paged_multicol(self, root, &mut tree);
         self.fragment_tree = Some(tree);
         self.nodes[root].break_plan = None;
     }

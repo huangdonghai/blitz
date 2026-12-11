@@ -665,8 +665,8 @@ pub struct PageBox {
     pub size: Size<f32>,
     /// The margins, as insets from the page box's edge.
     pub margin: Rect<f32>,
-    /// Background contexts: first page, later right pages, later left pages.
-    pub backgrounds: [PageBackground; 3],
+    /// Background contexts: first page, later right pages, later left pages, blank pages.
+    pub backgrounds: [PageBackground; 4],
 }
 
 impl PageBox {
@@ -680,6 +680,11 @@ impl PageBox {
             2
         };
         &self.backgrounds[context]
+    }
+
+    /// The background context a blank page uses (`@page :blank`).
+    pub fn blank_background(&self) -> &PageBackground {
+        &self.backgrounds[3]
     }
 
     /// The page area: what the root box is laid out inside (CSS Page 3 §5.2).
@@ -1258,6 +1263,13 @@ fn page_box(doc: &BaseDocument) -> PageBox {
         style::stylesheets::PagePseudoClassFlags::LEFT,
         &page_name,
     );
+    let blank_background = cascade_page_styles(
+        doc,
+        parent_style,
+        &guards,
+        style::stylesheets::PagePseudoClassFlags::BLANK,
+        &page_name,
+    );
     let mut page = PageBox {
         size: window(doc),
         margin: Rect {
@@ -1270,6 +1282,7 @@ fn page_box(doc: &BaseDocument) -> PageBox {
             PageBackground::new(first_background),
             PageBackground::new(right_background),
             PageBackground::new(left_background),
+            PageBackground::new(blank_background),
         ],
     };
     // A page inherits from the root element (CSS Page 3 §5.1.1), which is where a page rule's

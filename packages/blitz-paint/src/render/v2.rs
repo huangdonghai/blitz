@@ -56,7 +56,11 @@ pub(crate) fn paint_page(
         return;
     }
 
-    let page_background = page_box.background_for_page(page);
+    let page_background = if fragment.flags.is_blank {
+        page_box.blank_background()
+    } else {
+        page_box.background_for_page(page)
+    };
     background::draw_page_background(
         scene,
         &page_background.styles,
@@ -141,6 +145,7 @@ fn draw_fragment(
             fragment.offset.y + page_area_y,
             paper_origin,
             scale,
+            clip,
             selection,
             context,
         );
@@ -246,6 +251,7 @@ fn draw_lines(
     fragment_y: f32,
     paper_origin: Vec2,
     scale: f64,
+    clip: Rect,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
@@ -329,7 +335,16 @@ fn draw_lines(
             .layout
             .lines()
             .skip(lines.start as usize)
-            .take((lines.end - lines.start) as usize),
+            .take((lines.end - lines.start) as usize)
+            .filter(|line| {
+                // A cloned page row of a multi-column container carries the full line range,
+                // shifted so only its row is on this page. Cull the lines that land elsewhere
+                // instead of drawing them into the clip.
+                let top = transform * kurbo::Point::new(0.0, f64::from(line.metrics().block_min_coord));
+                let bottom =
+                    transform * kurbo::Point::new(0.0, f64::from(line.metrics().block_max_coord));
+                bottom.y >= clip.y0 && top.y <= clip.y1
+            }),
         doc,
         transform,
         scale,
