@@ -717,28 +717,48 @@ fn attach_root_out_of_flow(
 /// A paged multicol lays its columns out in rows as deep as the page area; the page sequence
 /// anchors its pages on those rows rather than on the container's position on the paper.
 fn paged_multicol_rows(doc: &BaseDocument, root: crate::NodeId) -> Option<(usize, f32)> {
-    let children = doc.nodes[root].layout_children.borrow();
-    let child = children.as_ref()?.iter().find(|&&id| {
-        let node = &doc.nodes[id];
-        node.element_data().is_some()
-            && node.taffy_display() != Display::None
-            && !node.is_out_of_flow()
-    })?;
-    let node = &doc.nodes[*child];
-    let depth = node.break_plan.as_deref()?.page_depth?;
-    if depth <= 1.0 {
-        return None;
+    // Descend through wrappers that hold a single flow child (html -> body -> the container),
+    // ignoring whitespace-only text. A container with other content before it is not anchored:
+    // its rows would not line up with the paper.
+    let mut current = root;
+    loop {
+        let children = doc.nodes[current].layout_children.borrow();
+        let children = children.as_ref()?;
+        let mut next = None;
+        for &child_id in children.iter() {
+            let child = &doc.nodes[child_id];
+            if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                continue;
+            }
+            if child.text_content().trim().is_empty()
+                && (child.element_data().is_none() || child.is_anonymous())
+            {
+                continue;
+            }
+            if next.is_some() {
+                return None;
+            }
+            next = Some(child_id);
+        }
+        let child_id = next?;
+        let node = &doc.nodes[child_id];
+        if let Some(depth) = node.break_plan.as_deref().and_then(|plan| plan.page_depth) {
+            if depth <= 1.0 {
+                return None;
+            }
+            let layout = node.unrounded_layout();
+            let insets = layout.border.top
+                + layout.padding.top
+                + layout.border.bottom
+                + layout.padding.bottom;
+            let content = (layout.size.height - insets).max(0.0);
+            let rows = (content / depth).round() as usize;
+            // A malformed row depth must not expand into an unbounded page sequence.
+            const MAX_PAGE_ROWS: usize = 512;
+            return (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, depth));
+        }
+        current = child_id;
     }
-    let layout = node.unrounded_layout();
-    let insets = layout.border.top
-        + layout.padding.top
-        + layout.border.bottom
-        + layout.padding.bottom;
-    let content = (layout.size.height - insets).max(0.0);
-    let rows = (content / depth).round() as usize;
-    // A malformed row depth must not expand into an unbounded page sequence.
-    const MAX_PAGE_ROWS: usize = 512;
-    (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, depth))
 }
 
 /// Move a fragment and its subtree up by `dy`, placing it in `page`.
