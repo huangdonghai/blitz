@@ -440,16 +440,14 @@ fn build_fragment(
         let flex_token = |token: BreakToken| {
             token.kind == BreakTokenKind::Flex && token.node == flex_taffy
         };
-        if (incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token))
-            && let Some(bands) = crate::layout::flex::flex_bands(doc, node_id)
-        {
-            let (start_band, shift) = match incoming_token.filter(|token| flex_token(*token)) {
-                Some(token) => (token.child_index as usize, token.consumed_block_size),
-                None => (0, 0.0),
+        if incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token) {
+            let start_y = match incoming_token.filter(|token| flex_token(*token)) {
+                Some(token) => token.consumed_block_size,
+                None => 0.0,
             };
-            let end_band = match token.filter(|token| flex_token(*token)) {
-                Some(token) => token.child_index as usize,
-                None => usize::MAX,
+            let end_y = match token.filter(|token| flex_token(*token)) {
+                Some(token) => token.consumed_block_size,
+                None => f32::INFINITY,
             };
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
@@ -464,29 +462,22 @@ fn build_fragment(
                     }
                     let child_layout = child.unrounded_layout();
                     let top = child_layout.location.y;
-                    let Some(band) = bands
-                        .iter()
-                        .position(|(band_top, band_bottom)| {
-                            top >= *band_top - 0.5 && top <= *band_bottom + 0.5
-                        })
-                    else {
-                        continue;
-                    };
-                    if band < start_band || band >= end_band {
+                    let bottom = top + child_layout.size.height;
+                    if bottom <= start_y + 0.5 || top >= end_y - 0.5 {
                         continue;
                     }
                     let child_offset = Point {
                         x: offset.x + child_layout.location.x,
-                        y: offset.y + child_layout.location.y - shift,
+                        y: offset.y + child_layout.location.y - start_y,
                     };
-                    let child_fragment = build_fragment(
+                    let window = (start_y - top, end_y - top);
+                    let child_fragment = build_fragment_windowed(
                         doc,
                         child_id,
                         fragmentainer,
                         child_offset,
                         &child_layout,
-                        None,
-                        None,
+                        window,
                         line_starts,
                     );
                     fragment.children.push(child_fragment);
@@ -790,6 +781,85 @@ fn expand_paged_multicol(doc: &BaseDocument, root: crate::NodeId, tree: &mut Fra
         shift_fragment(&mut page, -(k as f32 * depth), k as u32);
         tree.push_page(page);
     }
+}
+
+/// Build one flex item's fragment for the page's flow window.
+///
+/// The flex container is cut by the v1 planner, which may place the cut inside an item at a
+/// child or line edge. The item's own layout is whole; its block children outside the window are
+/// left out, so the part before a forced break and the part after it never paint on the same
+/// page. A window crossing a child is clipped by the page in paint.
+fn build_fragment_windowed(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    layout: &taffy::Layout,
+    window: (f32, f32),
+    line_starts: &HashMap<crate::NodeId, u32>,
+) -> Fragment {
+    let node = &doc.nodes[node_id];
+    if node.flags.is_inline_root() {
+        // Line-level windows inside an inline root need the inline fragment machinery; build
+        // the whole layout for now, as the monolithic path does.
+        return build_fragment(
+            doc,
+            node_id,
+            fragmentainer,
+            offset,
+            layout,
+            None,
+            None,
+            line_starts,
+        );
+    }
+
+    let mut fragment = Fragment {
+        node: node_id,
+        fragmentainer,
+        offset,
+        size: layout.size,
+        flags: FragmentFlags::default(),
+        lines: None,
+        page_name: None,
+        break_token: None,
+        children: Vec::new(),
+    };
+    fragment.flags.is_first = window.0 <= 0.5;
+    fragment.flags.is_last = window.1 >= layout.size.height - 0.5;
+
+    let children = node.layout_children.borrow();
+    let Some(children) = children.as_ref() else {
+        return fragment;
+    };
+    for &child_id in children.iter() {
+        let child = &doc.nodes[child_id];
+        if child.taffy_display() == Display::None || child.is_out_of_flow() {
+            continue;
+        }
+        let child_layout = child.unrounded_layout();
+        let top = child_layout.location.y;
+        let bottom = top + child_layout.size.height;
+        if bottom <= window.0 + 0.5 || top >= window.1 - 0.5 {
+            continue;
+        }
+        let child_offset = Point {
+            x: offset.x + child_layout.location.x,
+            y: offset.y + child_layout.location.y,
+        };
+        let child_fragment = build_fragment(
+            doc,
+            child_id,
+            fragmentainer,
+            child_offset,
+            &child_layout,
+            None,
+            None,
+            line_starts,
+        );
+        fragment.children.push(child_fragment);
+    }
+    fragment
 }
 
 /// Whether the content that resumes at page `index` needs a blank page in front of it to land
