@@ -451,11 +451,31 @@ impl BaseDocument {
     ///
     /// TODO: update taffy to use an associated type instead of slab key
     /// TODO: update taffy to support traited styles so we don't even need to rely on taffy for storage
+    /// Whether any styled box places a margin or inline note.
+    ///
+    /// Notes are positioned by the v1 page plan and painted outside the fragment tree; the v2
+    /// painter does not carry them yet, so a document that uses them keeps the whole v1 page
+    /// path rather than silently dropping the notes.
+    fn has_notes(&self) -> bool {
+        for (_, node) in self.tree().iter() {
+            let Some(styles) = node.primary_styles() else {
+                continue;
+            };
+            if !matches!(
+                styles.clone__hutu_note_placement(),
+                crate::stylo_to_parley::stylo::HutuNotePlacement::None
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn resolve_layout(&mut self) {
         // The v2 path fills one fragmentainer at a time and builds a fragment tree, rather than
         // laying the flow out once and cutting it afterwards. Vertical writing modes still take
         // the v1 path until the fragmentainer driver carries their axis.
-        if self.fragmentation_v2 && self.page_box.is_some() {
+        if self.fragmentation_v2 && self.page_box.is_some() && !self.has_notes() {
             #[cfg(feature = "writing-mode")]
             let horizontal = {
                 // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root
