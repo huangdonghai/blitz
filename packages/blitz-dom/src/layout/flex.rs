@@ -54,6 +54,9 @@ pub(crate) fn fragment_flex(
         false,
         0.0,
         Some(fragmentainer.full_block_size),
+        // The items of the flex container take no part in the page-name sequence; Chrome
+        // lets the container ask for the page, not the items inside it.
+        true,
     );
     let bands = cut_bands(
         &edges,

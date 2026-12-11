@@ -2764,6 +2764,7 @@ pub(crate) fn edges_of(
     reversed: bool,
     measure: f32,
     fragmentainer_depth: Option<f32>,
+    flex_items: bool,
 ) -> (Vec<Edge>, Vec<Unit>, Vec<CloneSpan>, f32) {
     let mut planner = Planner {
         doc,
@@ -2783,7 +2784,7 @@ pub(crate) fn edges_of(
         seen_content: false,
     };
     planner.line_edges(&doc.nodes[container_id], 0.0, true);
-    planner.walk(container_id, Point::ZERO, basis, true, false, &PageName::Auto);
+    planner.walk(container_id, Point::ZERO, basis, true, flex_items, &PageName::Auto);
     planner.edges.sort_by(|a, b| a.at.total_cmp(&b.at));
     planner.units.sort_by(|a, b| a.start.total_cmp(&b.start));
     planner.spans.sort_by(|a, b| a.start.total_cmp(&b.start));
