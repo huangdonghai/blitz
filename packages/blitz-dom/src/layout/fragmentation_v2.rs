@@ -896,6 +896,7 @@ impl BaseDocument {
 
         let root = self.root_element().id;
         let root_taffy = taffy_node_id(root);
+        let round_layout = self.round_layout;
         let mut tree = FragmentTree::new();
         // A flow that cannot advance must not spin forever; the cap is also the page-count guard
         // a malformed document with an empty forced break would need.
@@ -907,6 +908,8 @@ impl BaseDocument {
         let mut line_starts: HashMap<crate::NodeId, u32> = HashMap::new();
 
         let mut content_page = 0usize;
+        let mut last_logical_layout: Option<taffy::Layout> = None;
+        let mut vertical_flow = false;
         for _ in 0..MAX_PAGES {
             let page_index = tree.page_count();
             // `break-before/after: left|right` asks for a side of the spread. Pages alternate
@@ -921,23 +924,48 @@ impl BaseDocument {
                 }
             }
 
+            let mut state = LayoutPassState::new(self);
+            #[cfg(feature = "writing-mode")]
+            let vertical = {
+                state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_taffy));
+                state.layout_wm.is_vertical()
+            };
+            #[cfg(not(feature = "writing-mode"))]
+            let vertical = false;
+            vertical_flow = vertical;
+            // The fragmentainer runs along the logical block axis: the page area's width is
+            // the block depth of a vertical flow.
+            let block_size = if vertical { area.width } else { area.height };
             let fragmentainer = Fragmentainer {
                 index: page_index as u32,
                 kind: FragmentainerKind::Page,
                 block_offset: 0.0,
-                block_size: area.height,
-                full_block_size: area.height,
+                block_size,
+                full_block_size: block_size,
                 // The root starts at the top of every page, not only the first one. A block
                 // uses this to tell whether anything precedes it on the page.
                 is_first: true,
                 is_last: false,
             };
-            let mut state = LayoutPassState::new(self);
+            #[cfg(feature = "writing-mode")]
+            let available_space = if vertical {
+                Size {
+                    width: AvailableSpace::Definite(area.width),
+                    height: AvailableSpace::Definite(area.height),
+                }
+                .transpose()
+            } else {
+                Size {
+                    width: AvailableSpace::Definite(area.width),
+                    height: AvailableSpace::Definite(area.height),
+                }
+            };
+            #[cfg(not(feature = "writing-mode"))]
             let available_space = Size {
                 width: AvailableSpace::Definite(area.width),
                 height: AvailableSpace::Definite(area.height),
             };
-            let (layout, next_token, _consumed, page_name) =
+            let (logical_layout, next_token, _consumed, page_name) =
                 taffy::compute_root_layout_fragmented(
                     &mut state,
                     root_taffy,
@@ -945,6 +973,13 @@ impl BaseDocument {
                     fragmentainer,
                     token,
                 );
+            last_logical_layout = Some(logical_layout);
+            // The layouts the page produced are in the flow's logical axes; the fragment tree
+            // and painter read physical page coordinates, exactly like the v1 path's
+            // physicalise step.
+            #[cfg(feature = "writing-mode")]
+            state.physicalise_and_round_layout(root_taffy, round_layout);
+            let layout = state.nodes[root].unrounded_layout().clone();
             let mut fragment = build_fragment(
                 &state,
                 root,
@@ -981,12 +1016,20 @@ impl BaseDocument {
         // A box that asked for more space than a page and could not be fragmented (an empty
         // body with a height, a monolithic block) still prints its overflow across the pages
         // the v1 page plan counted: add the paper the root's own block size reaches, so page
-        // backgrounds and `:first`/`:left`/`:right` rules cover it.
-        let root_height = self.nodes[root].unrounded_layout().size.height;
-        let pages_for_root = (root_height / area.height).ceil() as usize;
-        while tree.page_count() < pages_for_root {
-            let page_index = tree.page_count();
-            tree.push_page(Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO));
+        // backgrounds and `:first`/`:left`/`:right` rules cover it. The last page's logical
+        // layout height is the block size of its fragment in the flow's axes.
+        let block_depth = if vertical_flow { area.width } else { area.height };
+        if let Some(logical) = last_logical_layout {
+            let pages_for_root = (logical.size.height / block_depth).ceil() as usize;
+            while tree.page_count() < pages_for_root {
+                let page_index = tree.page_count();
+                tree.push_page(Fragment::new(
+                    root,
+                    page_index as u32,
+                    Point::ZERO,
+                    Size::ZERO,
+                ));
+            }
         }
 
         let mut page_names = HashSet::new();

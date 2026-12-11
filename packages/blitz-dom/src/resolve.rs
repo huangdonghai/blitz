@@ -471,16 +471,50 @@ impl BaseDocument {
         false
     }
 
+    /// Whether a vertical flow uses a container the v2 fragment builder cannot carry yet.
+    ///
+    /// The flex, grid, table and multicol fragment branches place their children along the
+    /// physical y axis; a vertical flow's block axis is x, so those documents keep the v1 page
+    /// plan until the branches take the flow's axis. Plain block and text flows use v2.
+    fn has_vertical_containers(&self) -> bool {
+        use style::values::computed::length::NonNegativeLengthOrAuto;
+        use style::values::computed::ColumnCount;
+        use style::values::specified::box_::DisplayInside;
+        for (_, node) in self.tree().iter() {
+            let Some(styles) = node.primary_styles() else {
+                continue;
+            };
+            let display = styles.clone_display();
+            if matches!(
+                display.inside(),
+                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::Table
+            ) {
+                return true;
+            }
+            let columns = matches!(
+                styles.clone_column_count(),
+                ColumnCount::Integer(number) if number.0 > 1
+            ) || matches!(
+                styles.clone_column_width(),
+                NonNegativeLengthOrAuto::LengthPercentage(_)
+            );
+            if columns {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn resolve_layout(&mut self) {
         // The v2 path fills one fragmentainer at a time and builds a fragment tree, rather than
-        // laying the flow out once and cutting it afterwards. Vertical writing modes still take
-        // the v1 path until the fragmentainer driver carries their axis.
+        // laying the flow out once and cutting it afterwards. Vertical flows now carry the
+        // logical block axis; containers whose v2 branches still assume a horizontal axis take
+        // the v1 path for the whole document.
         if self.fragmentation_v2 && self.page_box.is_some() && !self.has_notes() {
             #[cfg(feature = "writing-mode")]
-            let horizontal = {
+            let vertical = {
                 // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root
-                // stays horizontal; the page flow is the body's, so the fallback has to read
-                // it or v2 lays a vertical flow out along the wrong axis.
+                // stays horizontal; the page flow is the body's, so the gate has to read it.
                 let root_id = self.root_element().id;
                 let root_mode = self.nodes[root_id].writing_mode();
                 let mode = if root_mode.is_vertical() {
@@ -498,11 +532,13 @@ impl BaseDocument {
                         .filter(|mode| mode.is_vertical())
                         .unwrap_or(root_mode)
                 };
-                !mode.is_vertical()
+                mode.is_vertical()
             };
             #[cfg(not(feature = "writing-mode"))]
-            let horizontal = true;
-            if horizontal {
+            let vertical = false;
+            let force_vertical =
+                std::env::var_os("CUOTUO_FRAGMENTATION_V2_VERTICAL").is_some();
+            if !vertical || force_vertical || !self.has_vertical_containers() {
                 self.resolve_paged_fragmentation_v2();
                 return;
             }
