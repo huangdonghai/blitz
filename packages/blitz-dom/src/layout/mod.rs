@@ -25,6 +25,8 @@ use taffy::{
 pub(crate) mod construct;
 pub(crate) mod counter_style;
 pub(crate) mod damage;
+pub(crate) mod flex;
+pub(crate) mod grid;
 pub mod fragmentation;
 pub mod fragmentation_v2;
 pub(crate) mod inline;
@@ -644,9 +646,56 @@ impl LayoutPassState<'_> {
                         {
                             self.current_align_axis_is_inline = node.is_column_flex_container();
                         }
-                        compute_flexbox_layout(self, node_id, inputs)
+                        let mut output = compute_flexbox_layout(self, node_id, inputs);
+                        // A column flex container fragments between its items. Row and
+                        // wrapping containers need the flex line as the atomic unit and keep
+                        // the monolithic path for now.
+                        if inputs.run_mode == RunMode::PerformLayout {
+                            if let Some(fragmentainer) = inputs.fragmentainer {
+                                if let Some((height, token)) = crate::layout::flex::fragment_flex(
+                                    self,
+                                    dom_node_id(node_id),
+                                    output.size.height,
+                                    fragmentainer,
+                                    inputs.break_token,
+                                ) {
+                                    output.size.height = height;
+                                    output.consumed_block_size = height;
+                                    output.break_token = token;
+                                    self.nodes[dom_node_id(node_id)]
+                                        .unrounded_layout_mut()
+                                        .size
+                                        .height = height;
+                                }
+                            }
+                        }
+                        output
                     }
-                    Display::Grid => compute_grid_layout(self, node_id, inputs),
+                    Display::Grid => {
+                        let mut output = compute_grid_layout(self, node_id, inputs);
+                        // A grid fragments between its rows; an item spanning rows keeps its
+                        // whole span in the same band, which may overflow a page for now.
+                        if inputs.run_mode == RunMode::PerformLayout {
+                            if let Some(fragmentainer) = inputs.fragmentainer {
+                                if let Some((height, token)) = crate::layout::grid::fragment_grid(
+                                    self,
+                                    dom_node_id(node_id),
+                                    output.size.height,
+                                    fragmentainer,
+                                    inputs.break_token,
+                                ) {
+                                    output.size.height = height;
+                                    output.consumed_block_size = height;
+                                    output.break_token = token;
+                                    self.nodes[dom_node_id(node_id)]
+                                        .unrounded_layout_mut()
+                                        .size
+                                        .height = height;
+                                }
+                            }
+                        }
+                        output
+                    }
                     Display::None => taffy::LayoutOutput::HIDDEN,
                 }
             }

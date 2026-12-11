@@ -383,6 +383,124 @@ fn build_fragment(
         }
     }
 
+    // A sliced column flex container holds the items between its incoming and outgoing flex
+    // tokens, shifted so the continuation's first item sits at the top of the page.
+    if node.taffy_display() == Display::Flex {
+        let flex_taffy = taffy_node_id(node_id);
+        let flex_token = |token: BreakToken| {
+            token.kind == BreakTokenKind::Flex && token.node == flex_taffy
+        };
+        if incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token) {
+            let (start_item, shift) = match incoming_token.filter(|token| flex_token(*token)) {
+                Some(token) => (token.child_index as usize, token.consumed_block_size),
+                None => (0, 0.0),
+            };
+            let end_item = match token.filter(|token| flex_token(*token)) {
+                Some(token) => token.child_index as usize,
+                None => usize::MAX,
+            };
+            fragment.flags.is_first = !continued;
+            fragment.flags.is_last = !token
+                .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+
+            let children = node.layout_children.borrow();
+            if let Some(children) = children.as_ref() {
+                let mut item = 0usize;
+                for &child_id in children.iter() {
+                    let child = &doc.nodes[child_id];
+                    if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                        continue;
+                    }
+                    let index = item;
+                    item += 1;
+                    if index < start_item || index >= end_item {
+                        continue;
+                    }
+                    let child_layout = child.unrounded_layout();
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y - shift,
+                    };
+                    let child_fragment = build_fragment(
+                        doc,
+                        child_id,
+                        fragmentainer,
+                        child_offset,
+                        &child_layout,
+                        None,
+                        None,
+                        line_starts,
+                    );
+                    fragment.children.push(child_fragment);
+                }
+            }
+            return fragment;
+        }
+    }
+
+    // A sliced grid container holds the item rows between its incoming and outgoing grid
+    // tokens, shifted so the continuation's first row sits at the top of the page.
+    if node.taffy_display() == Display::Grid {
+        let grid_taffy = taffy_node_id(node_id);
+        let grid_token = |token: BreakToken| {
+            token.kind == BreakTokenKind::Grid && token.node == grid_taffy
+        };
+        if (incoming_token.is_some_and(grid_token) || token.is_some_and(grid_token))
+            && let Some(rows) = crate::layout::grid::grid_row_bands(doc, node_id)
+        {
+            let (start_row, shift) = match incoming_token.filter(|token| grid_token(*token)) {
+                Some(token) => (token.child_index as usize, token.consumed_block_size),
+                None => (0, 0.0),
+            };
+            let end_row = match token.filter(|token| grid_token(*token)) {
+                Some(token) => token.child_index as usize,
+                None => usize::MAX,
+            };
+            fragment.flags.is_first = !continued;
+            fragment.flags.is_last = !token
+                .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+
+            let children = node.layout_children.borrow();
+            if let Some(children) = children.as_ref() {
+                for &child_id in children.iter() {
+                    let child = &doc.nodes[child_id];
+                    if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                        continue;
+                    }
+                    let child_layout = child.unrounded_layout();
+                    let top = child_layout.location.y;
+                    let Some(row) = rows
+                        .iter()
+                        .position(|(row_top, row_bottom)| {
+                            top >= *row_top - 0.5 && top <= *row_bottom + 0.5
+                        })
+                    else {
+                        continue;
+                    };
+                    if row < start_row || row >= end_row {
+                        continue;
+                    }
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y - shift,
+                    };
+                    let child_fragment = build_fragment(
+                        doc,
+                        child_id,
+                        fragmentainer,
+                        child_offset,
+                        &child_layout,
+                        None,
+                        None,
+                        line_starts,
+                    );
+                    fragment.children.push(child_fragment);
+                }
+            }
+            return fragment;
+        }
+    }
+
     let children = node.layout_children.borrow();
     let Some(children) = children.as_ref() else {
         fragment.flags.is_first = true;
