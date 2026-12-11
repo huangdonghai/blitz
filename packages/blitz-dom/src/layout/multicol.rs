@@ -949,6 +949,7 @@ impl LayoutPassState<'_> {
                 vertical_margins_are_collapsible: taffy::Line::TRUE,
                 fragmentainer: None,
                 break_token: None,
+                page_name: None,
             };
             let out = self.compute_child_layout_in_current_wm(taffy_node_id(id), inputs, None);
             // The measure is the spanner's own, but the box keeps the place the flow gave it:

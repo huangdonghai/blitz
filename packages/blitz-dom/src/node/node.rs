@@ -1126,6 +1126,9 @@ impl Node {
             .expect("layout_style() called on a node without computed styles");
 
         let mut flags = stylo_taffy::StyleFlags::empty();
+        if self.flags.is_inline_root() {
+            flags |= stylo_taffy::StyleFlags::IS_INLINE_ROOT;
+        }
         if let Some(el) = self.data.downcast_element() {
             if crate::layout::replaced::is_replaced_element(&el.name.local) {
                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;

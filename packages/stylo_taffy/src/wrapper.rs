@@ -33,6 +33,8 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
+        /// Whether the node is an inline root: a block-level box that holds a line layout.
+        const IS_INLINE_ROOT = 1 << 5;
     }
 }
 
@@ -59,7 +61,28 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub percent_basis: Option<f32>,
 }
 
+/// FNV-1a over a page name. The layout only compares names for equality, so a stable hash is
+/// enough and keeps Taffy independent of the atom type.
+fn page_name_hash(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
+    /// The box's own `page` name, as a hash. `None` is `page: auto`.
+    #[inline]
+    fn style_page_name(&self) -> Option<u64> {
+        use style::values::computed::PageName;
+        match self.style.clone_page() {
+            PageName::Auto => None,
+            PageName::PageName(name) => Some(page_name_hash(name.0.as_ref())),
+        }
+    }
+
     /// The display used for contents layout, including button-input fixups.
     #[inline]
     pub fn effective_display(&self) -> stylo::Display {
@@ -377,6 +400,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
     }
+
+    #[inline]
+    fn page_name(&self) -> Option<u64> {
+        self.style_page_name()
+    }
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -538,6 +566,17 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
             self.style.clone_break_inside(),
             BreakWithin::Avoid | BreakWithin::AvoidPage
         )
+    }
+
+    #[inline]
+    fn page_name(&self) -> Option<u64> {
+        self.style_page_name()
+    }
+
+    #[inline]
+    fn names_page(&self) -> bool {
+        self.flags
+            .intersects(StyleFlags::IS_INLINE_ROOT | StyleFlags::IS_REPLACED)
     }
 
     #[cfg(feature = "floats")]

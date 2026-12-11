@@ -2201,6 +2201,7 @@ impl LayoutPassState<'_> {
             vertical_margins_are_collapsible: taffy::Line::FALSE,
             fragmentainer: None,
             break_token: None,
+            page_name: None,
         };
         self.measure_inline_boxes_in_layout(layout, inputs, inputs, scale, vertical);
     }
@@ -2447,6 +2448,11 @@ impl LayoutPassState<'_> {
             sizing_mode,
             ..
         } = inputs;
+
+        // The page name the content of this inline root is printed under: its own `page` value
+        // or the name inherited from the flow.
+        let page_name = BlockContainerStyle::page_name(&self.nodes[node_id].layout_style())
+            .or(inputs.page_name);
 
         // Take inline layout to satisfy borrow checker
         let mut inline_layout = self.nodes[node_id]
@@ -4571,6 +4577,7 @@ impl LayoutPassState<'_> {
                                 text_offset: 0,
                                 consumed_block_size: content_height,
                                 forced_break: taffy::BreakBetween::Auto,
+                                page_name,
                             });
                         } else if start_line > 0 {
                             final_size.height = top_inset + content_height + content_box_inset.bottom;
@@ -5032,6 +5039,12 @@ impl LayoutPassState<'_> {
                 .map(|vertical| vertical.block_axis_starts_at_right),
         );
 
+        let output_page_name = if inline_layout.layout.len() > 0 {
+            page_name
+        } else {
+            None
+        };
+
         // Put layout back
         self.nodes[node_id]
             .data
@@ -5079,6 +5092,7 @@ impl LayoutPassState<'_> {
             }),
             break_token,
             consumed_block_size: if inputs.fragmentainer.is_some() { final_size.height } else { 0.0 },
+            page_name: output_page_name,
         }
     }
 }
