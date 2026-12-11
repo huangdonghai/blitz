@@ -978,6 +978,17 @@ impl BaseDocument {
             token = Some(next_token);
         }
 
+        // A box that asked for more space than a page and could not be fragmented (an empty
+        // body with a height, a monolithic block) still prints its overflow across the pages
+        // the v1 page plan counted: add the paper the root's own block size reaches, so page
+        // backgrounds and `:first`/`:left`/`:right` rules cover it.
+        let root_height = self.nodes[root].unrounded_layout().size.height;
+        let pages_for_root = (root_height / area.height).ceil() as usize;
+        while tree.page_count() < pages_for_root {
+            let page_index = tree.page_count();
+            tree.push_page(Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO));
+        }
+
         let mut page_names = HashSet::new();
         for page in tree.pages() {
             if let Some(name) = page.page_name {
