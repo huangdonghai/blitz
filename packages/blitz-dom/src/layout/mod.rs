@@ -107,6 +107,11 @@ pub(crate) struct LayoutPassState<'doc> {
     /// size, against which its percentage padding resolves (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
+    /// The fragmentainer and resume token for each out-of-flow box laid out on this page.
+    pub(crate) oof_fragment_tokens:
+        std::collections::HashMap<taffy::NodeId, (taffy::Fragmentainer, Option<taffy::BreakToken>)>,
+    /// Tokens the page's out-of-flow boxes resume at on the next page.
+    pub(crate) oof_resume_tokens: Vec<(taffy::NodeId, taffy::BreakToken)>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -159,6 +164,8 @@ impl<'doc> LayoutPassState<'doc> {
             current_align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             orthogonal_percent_basis: None,
+            oof_fragment_tokens: std::collections::HashMap::new(),
+            oof_resume_tokens: Vec::new(),
         }
     }
 }
@@ -804,6 +811,17 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
         self.child_layout_style(self.node_from_id(node_id))
+    }
+
+    fn oof_fragment_context(
+        &self,
+        node_id: NodeId,
+    ) -> Option<(taffy::Fragmentainer, Option<taffy::BreakToken>)> {
+        self.oof_fragment_tokens.get(&node_id).copied()
+    }
+
+    fn record_oof_fragment_token(&mut self, node_id: NodeId, token: taffy::BreakToken) {
+        self.oof_resume_tokens.push((node_id, token));
     }
 
     fn clear_hoisted_children(&mut self, node_id: NodeId) {
