@@ -475,6 +475,23 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     }
 }
 
+/// Map a computed `break-before`/`break-after` value onto Taffy's fragmentation vocabulary.
+fn convert_break_between(value: style::values::computed::BreakBetween) -> taffy::BreakBetween {
+    use style::values::computed::BreakBetween as S;
+    match value {
+        S::Auto => taffy::BreakBetween::Auto,
+        S::Always => taffy::BreakBetween::Always,
+        S::Page => taffy::BreakBetween::Page,
+        S::Left => taffy::BreakBetween::Left,
+        S::Right => taffy::BreakBetween::Right,
+        S::Column => taffy::BreakBetween::Column,
+        S::Region => taffy::BreakBetween::Region,
+        S::Avoid => taffy::BreakBetween::Avoid,
+        S::AvoidColumn => taffy::BreakBetween::AvoidColumn,
+        S::AvoidRegion => taffy::BreakBetween::AvoidRegion,
+    }
+}
+
 // BlockItemStyle impl
 #[cfg(feature = "block")]
 impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyle<T> {
@@ -502,6 +519,25 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
         taffy::BlockContainerStyle::align_content(self)
+    }
+
+    #[inline]
+    fn break_before(&self) -> taffy::BreakBetween {
+        convert_break_between(self.style.clone_break_before())
+    }
+
+    #[inline]
+    fn break_after(&self) -> taffy::BreakBetween {
+        convert_break_between(self.style.clone_break_after())
+    }
+
+    #[inline]
+    fn avoid_break_inside(&self) -> bool {
+        use style::values::computed::BreakWithin;
+        matches!(
+            self.style.clone_break_inside(),
+            BreakWithin::Avoid | BreakWithin::AvoidPage
+        )
     }
 
     #[cfg(feature = "floats")]

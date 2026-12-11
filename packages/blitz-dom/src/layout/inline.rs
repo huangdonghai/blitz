@@ -4538,6 +4538,28 @@ impl LayoutPassState<'_> {
                             end_line = index + 1;
                             last_bottom = bottom;
                         }
+                        // `widows`/`orphans` move the cut earlier: the fragment left behind
+                        // keeps at least `orphans` lines and the next one receives at least
+                        // `widows`. If no cut satisfies both, the fitting cut is used rather
+                        // than leaving the paragraph with no lines on this page.
+                        if end_line < line_count {
+                            let styles = self.nodes[node_id].primary_styles();
+                            let widows = styles
+                                .as_ref()
+                                .map_or(1, |styles| styles.clone_widows().max(1) as usize);
+                            let orphans = styles
+                                .as_ref()
+                                .map_or(1, |styles| styles.clone_orphans().max(1) as usize);
+                            let adjusted = (start_line + 1..=end_line).rev().find(|&end| {
+                                end - start_line >= orphans && line_count - end >= widows
+                            });
+                            if let Some(end) = adjusted {
+                                end_line = end;
+                                if let Some(line) = inline_layout.layout.get(end - 1) {
+                                    last_bottom = line.metrics().block_max_coord / scale;
+                                }
+                            }
+                        }
                         let content_height = (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
                         if end_line < line_count {
                             final_size.height = top_inset + content_height;
@@ -4548,6 +4570,7 @@ impl LayoutPassState<'_> {
                                 line_index: end_line as u32,
                                 text_offset: 0,
                                 consumed_block_size: content_height,
+                                forced_break: taffy::BreakBetween::Auto,
                             });
                         } else if start_line > 0 {
                             final_size.height = top_inset + content_height + content_box_inset.bottom;

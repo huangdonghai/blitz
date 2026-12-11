@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 
 use taffy::{
-    AvailableSpace, BreakToken, BreakTokenKind, Display, Fragmentainer, FragmentainerKind, Point, Size,
+    AvailableSpace, BreakBetween, BreakToken, BreakTokenKind, Display, Fragmentainer, FragmentainerKind, Point,
+    Size,
 };
 
 use crate::layout::LayoutPassState;
@@ -218,6 +219,7 @@ impl FragmentationContext {
                 kind,
                 block_offset: index as f32 * block_size,
                 block_size,
+                full_block_size: block_size,
                 is_first: index == 0,
                 is_last: index + 1 == count,
             })
@@ -325,6 +327,16 @@ fn build_fragment(
         fragment.flags.is_last = true;
         return fragment;
     };
+    // Children before the incoming token's resume point were placed in an earlier
+    // fragmentainer. Their layouts are still in the tree, but they do not belong to this page.
+    let start_index = match incoming_token {
+        Some(token) if token.node == taffy_node_id(node_id) => token.child_index as usize,
+        Some(token) => children
+            .iter()
+            .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
+            .unwrap_or(0),
+        None => 0,
+    };
     let mut child_token_index = None;
     let cut = match token {
         None => children.len(),
@@ -347,7 +359,12 @@ fn build_fragment(
     fragment.flags.is_last = !token
         .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
 
-    for (index, &child_id) in children.iter().enumerate().take(cut) {
+    for (index, &child_id) in children
+        .iter()
+        .enumerate()
+        .skip(start_index)
+        .take(cut.saturating_sub(start_index))
+    {
         let child = &doc.nodes[child_id];
         if child.taffy_display() == Display::None || child.is_out_of_flow() {
             continue;
@@ -390,6 +407,16 @@ fn is_dom_ancestor(doc: &BaseDocument, ancestor: crate::NodeId, descendant: crat
     false
 }
 
+/// Whether the content that resumes at page `index` needs a blank page in front of it to land
+/// on the side of the spread its forced break asks for. Page 0 is a right page.
+fn blank_page_needed(side: BreakBetween, index: usize) -> bool {
+    match side {
+        BreakBetween::Left => index % 2 == 0,
+        BreakBetween::Right => index % 2 == 1,
+        _ => false,
+    }
+}
+
 impl BaseDocument {
     /// Lay the root flow out into page fragmentainers (v2) and store the fragment tree.
     ///
@@ -419,13 +446,32 @@ impl BaseDocument {
         // first child that reports a continuation.
         let mut line_starts: HashMap<crate::NodeId, u32> = HashMap::new();
 
-        for index in 0..MAX_PAGES {
+        let mut content_page = 0usize;
+        for _ in 0..MAX_PAGES {
+            let page_index = tree.page_count();
+            // `break-before/after: left|right` asks for a side of the spread. Pages alternate
+            // right (even index), left (odd index); an empty page fills the wrong side.
+            if let Some(token) = token {
+                if blank_page_needed(token.forced_break, page_index) {
+                    tree.push_page(Fragment::new(
+                        root,
+                        page_index as u32,
+                        Point::ZERO,
+                        Size::ZERO,
+                    ));
+                    continue;
+                }
+            }
+
             let fragmentainer = Fragmentainer {
-                index: index as u32,
+                index: page_index as u32,
                 kind: FragmentainerKind::Page,
                 block_offset: 0.0,
                 block_size: area.height,
-                is_first: index == 0,
+                full_block_size: area.height,
+                // The root starts at the top of every page, not only the first one. A block
+                // uses this to tell whether anything precedes it on the page.
+                is_first: true,
                 is_last: false,
             };
             let mut state = LayoutPassState::new(self);
@@ -443,15 +489,16 @@ impl BaseDocument {
             let mut fragment = build_fragment(
                 &state,
                 root,
-                index as u32,
+                page_index as u32,
                 layout.location,
                 &layout,
                 token,
                 next_token,
                 &line_starts,
             );
-            fragment.flags.is_first = index == 0;
+            fragment.flags.is_first = content_page == 0;
             tree.push_page(fragment);
+            content_page += 1;
 
             line_starts.clear();
             if let Some(token) = next_token {
