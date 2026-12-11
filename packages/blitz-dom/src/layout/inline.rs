@@ -4548,6 +4548,7 @@ impl LayoutPassState<'_> {
                         // keeps at least `orphans` lines and the next one receives at least
                         // `widows`. If no cut satisfies both, the fitting cut is used rather
                         // than leaving the paragraph with no lines on this page.
+                        let mut adjusted = None;
                         if end_line < line_count {
                             let styles = self.nodes[node_id].primary_styles();
                             let widows = styles
@@ -4556,7 +4557,7 @@ impl LayoutPassState<'_> {
                             let orphans = styles
                                 .as_ref()
                                 .map_or(1, |styles| styles.clone_orphans().max(1) as usize);
-                            let adjusted = (start_line + 1..=end_line).rev().find(|&end| {
+                            adjusted = (start_line + 1..=end_line).rev().find(|&end| {
                                 end - start_line >= orphans && line_count - end >= widows
                             });
                             if let Some(end) = adjusted {
@@ -4566,21 +4567,63 @@ impl LayoutPassState<'_> {
                                 }
                             }
                         }
-                        let content_height = (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
-                        if end_line < line_count {
-                            final_size.height = top_inset + content_height;
+
+                        // When even the first line would violate `orphans` and the whole
+                        // paragraph fits one page, leave the paragraph for the next page
+                        // rather than printing one or two lines and carrying the rest. The
+                        // empty fragment is a carry request: the block parent moves the box
+                        // whole (an empty page cannot make progress).
+                        let mut move_whole = false;
+                        if adjusted.is_none()
+                            && end_line < line_count
+                            && start_line == 0
+                            && !fragmentainer.is_first
+                        {
+                            let first = inline_layout
+                                .layout
+                                .get(0)
+                                .map_or(0.0, |line| line.metrics().block_min_coord / scale);
+                            let last = inline_layout
+                                .layout
+                                .get(line_count - 1)
+                                .map_or(0.0, |line| line.metrics().block_max_coord / scale);
+                            let full = top_inset
+                                + (last - first).max(0.0)
+                                + content_box_inset.bottom;
+                            move_whole = full <= fragmentainer.full_block_size + 0.5;
+                        }
+
+                        if move_whole {
+                            final_size.height = 0.0;
                             break_token = Some(BreakToken {
                                 kind: BreakTokenKind::Inline,
                                 node: crate::taffy_node_id(node_id),
                                 child_index: 0,
-                                line_index: end_line as u32,
+                                line_index: 0,
                                 text_offset: 0,
-                                consumed_block_size: content_height,
+                                consumed_block_size: 0.0,
                                 forced_break: taffy::BreakBetween::Auto,
                                 page_name,
                             });
-                        } else if start_line > 0 {
-                            final_size.height = top_inset + content_height + content_box_inset.bottom;
+                        } else {
+                            let content_height =
+                                (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
+                            if end_line < line_count {
+                                final_size.height = top_inset + content_height;
+                                break_token = Some(BreakToken {
+                                    kind: BreakTokenKind::Inline,
+                                    node: crate::taffy_node_id(node_id),
+                                    child_index: 0,
+                                    line_index: end_line as u32,
+                                    text_offset: 0,
+                                    consumed_block_size: content_height,
+                                    forced_break: taffy::BreakBetween::Auto,
+                                    page_name,
+                                });
+                            } else if start_line > 0 {
+                                final_size.height =
+                                    top_inset + content_height + content_box_inset.bottom;
+                            }
                         }
                     }
                 }
