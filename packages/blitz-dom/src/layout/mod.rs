@@ -892,6 +892,10 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         self.child_layout_style(self.node_from_id(child_node_id))
     }
 
+    fn is_anonymous_node(&self, node_id: NodeId) -> bool {
+        self.node_from_id(node_id).is_anonymous()
+    }
+
     #[inline(always)]
     fn compute_block_child_layout(
         &mut self,

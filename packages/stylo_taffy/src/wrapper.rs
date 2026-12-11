@@ -580,6 +580,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn avoid_break_inside(&self) -> bool {
         use style::values::computed::BreakWithin;
+        use style::values::specified::box_::DisplayOutside;
+        // `break-inside` applies to block-level boxes; an inline-level box's value is ignored,
+        // and its block children (block-in-inline) must not inherit the request.
+        if self.style.clone_display().outside() == DisplayOutside::Inline {
+            return false;
+        }
         matches!(
             self.style.clone_break_inside(),
             BreakWithin::Avoid | BreakWithin::AvoidPage
