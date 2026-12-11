@@ -65,8 +65,21 @@ pub(crate) fn fragment_flex(
         full_height,
     );
     let cut = bands.first()?.end.min(full_height);
-    if cut >= full_height - 0.5 {
-        return Some((full_height - start_y, None));
+    // The block layout keeps a box's own insets on every fragment and lets paint slice the edge
+    // at the break; the flex fragment follows the same shape so the flex box and its block
+    // reference agree on where the border and content sit.
+    let top_inset = layout.border.top + layout.padding.top;
+    let bottom_inset = layout.border.bottom + layout.padding.bottom;
+    let content_start = start_y.max(top_inset);
+    let last = cut >= full_height - 0.5;
+    let content_end = if last {
+        (full_height - bottom_inset).max(content_start)
+    } else {
+        cut
+    };
+    let height = top_inset + (content_end - content_start).max(0.0) + bottom_inset;
+    if last {
+        return Some((height, None));
     }
     let token = BreakToken {
         kind: BreakTokenKind::Flex,
@@ -78,5 +91,5 @@ pub(crate) fn fragment_flex(
         forced_break: BreakBetween::Auto,
         page_name: None,
     };
-    Some((cut - start_y, Some(token)))
+    Some((height, Some(token)))
 }

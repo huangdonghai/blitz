@@ -449,6 +449,11 @@ fn build_fragment(
                 Some(token) => token.consumed_block_size,
                 None => f32::INFINITY,
             };
+            // The block layout repeats the box's top inset on a continuation; the page's content
+            // starts after it, while the item's window is measured from the cut itself.
+            let top_inset = node.unrounded_layout().border.top + node.unrounded_layout().padding.top;
+            let content_start = start_y.max(top_inset);
+            let paint_shift = content_start - top_inset;
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
@@ -463,14 +468,14 @@ fn build_fragment(
                     let child_layout = child.unrounded_layout();
                     let top = child_layout.location.y;
                     let bottom = top + child_layout.size.height;
-                    if bottom <= start_y + 0.5 || top >= end_y - 0.5 {
+                    if bottom <= content_start + 0.5 || top >= end_y - 0.5 {
                         continue;
                     }
                     let child_offset = Point {
                         x: offset.x + child_layout.location.x,
-                        y: offset.y + child_layout.location.y - start_y,
+                        y: offset.y + child_layout.location.y - paint_shift,
                     };
-                    let window = (start_y - top, end_y - top);
+                    let window = (content_start - top, end_y - top);
                     let child_fragment = build_fragment_windowed(
                         doc,
                         child_id,
