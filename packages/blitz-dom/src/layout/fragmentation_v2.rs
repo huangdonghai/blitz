@@ -15,7 +15,11 @@
 // the probe use it. Remove this allowance when the page path starts producing a fragment tree.
 #![allow(dead_code)]
 
-use taffy::{AvailableSpace, BreakToken, Display, Fragmentainer, FragmentainerKind, Point, Size};
+use std::collections::HashMap;
+
+use taffy::{
+    AvailableSpace, BreakToken, BreakTokenKind, Display, Fragmentainer, FragmentainerKind, Point, Size,
+};
 
 use crate::layout::LayoutPassState;
 use crate::{BaseDocument, NodeId, dom_node_id, taffy_node_id};
@@ -38,6 +42,15 @@ pub struct FragmentFlags {
     pub has_ink_overflow: bool,
 }
 
+/// The lines of an inline formatting context that one fragment holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineRange {
+    /// First line in the full text layout.
+    pub start: u32,
+    /// One past the last line in the full text layout.
+    pub end: u32,
+}
+
 /// One fragment of one box, in its fragmentainer's coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fragment {
@@ -51,6 +64,9 @@ pub struct Fragment {
     pub size: Size<f32>,
     /// What the fragment is.
     pub flags: FragmentFlags,
+    /// For an inline root, the lines of its text layout this fragment holds. `None` for a box
+    /// whose content is boxes rather than lines.
+    pub lines: Option<LineRange>,
     /// Where the next fragmentainer resumes this box, when its content did not end here.
     pub break_token: Option<BreakToken>,
     /// Fragments of this box's children, in paint order.
@@ -66,6 +82,7 @@ impl Fragment {
             offset,
             size,
             flags: FragmentFlags::default(),
+            lines: None,
             break_token: None,
             children: Vec::new(),
         }
@@ -143,6 +160,39 @@ impl FragmentTree {
                 .filter(move |fragment| fragment.node == node)
         })
     }
+
+    /// The line ranges of every inline-root fragment on `page`, in paint order.
+    pub fn text_fragments(&self, page: usize) -> Vec<(NodeId, u32, u32)> {
+        fn collect(fragment: &Fragment, out: &mut Vec<(NodeId, u32, u32)>) {
+            if let Some(lines) = fragment.lines {
+                out.push((fragment.node, lines.start, lines.end));
+            }
+            for child in &fragment.children {
+                collect(child, out);
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Some(page) = self.pages.get(page) {
+            collect(page, &mut out);
+        }
+        out
+    }
+}
+
+impl BaseDocument {
+    /// The line ranges of every inline-root fragment on every page.
+    ///
+    /// Used by the probes and by callers that need to know which text each page holds before the
+    /// fragment-tree painter lands.
+    pub fn page_text_fragments(&self) -> Vec<Vec<(crate::NodeId, u32, u32)>> {
+        let Some(tree) = &self.fragment_tree else {
+            return Vec::new();
+        };
+        (0..tree.page_count())
+            .map(|page| tree.text_fragments(page))
+            .collect()
+    }
 }
 
 /// The sequence of fragmentainers a fragmented layout is filling.
@@ -212,59 +262,113 @@ impl FragmentationContext {
     }
 }
 
-/// Build the page's top-level fragment from the layouts this pass just committed.
+/// Build one box's fragment from the layouts this pass just committed.
 ///
 /// The layout tree holds one layout per node, so this runs immediately after each
-/// fragmentainer's layout pass, before the next one overwrites it. Children at or after the
-/// break token's resume point belong to a later page and are not included.
-fn page_fragment(
+/// fragmentainer's layout pass, before the next one overwrites it. A break token owned by this
+/// box says which child starts the next page; a token owned by a descendant says which child
+/// continues and is passed down. Children after the resume point belong to a later page.
+fn build_fragment(
     doc: &BaseDocument,
-    root: crate::NodeId,
+    node_id: crate::NodeId,
     fragmentainer: u32,
-    break_token: Option<BreakToken>,
+    offset: Point<f32>,
     layout: &taffy::Layout,
+    token: Option<BreakToken>,
+    line_starts: &HashMap<crate::NodeId, u32>,
 ) -> Fragment {
+    let node = &doc.nodes[node_id];
     let mut fragment = Fragment {
-        node: root,
+        node: node_id,
         fragmentainer,
-        offset: layout.location,
+        offset,
         size: layout.size,
-        flags: FragmentFlags {
-            is_first: fragmentainer == 0,
-            is_last: break_token.is_none(),
-            ..FragmentFlags::default()
-        },
-        break_token,
+        flags: FragmentFlags::default(),
+        lines: None,
+        break_token: token.filter(|token| token.node == taffy_node_id(node_id)),
         children: Vec::new(),
     };
 
-    let children = doc.nodes[root].layout_children.borrow();
+    // An inline root holds lines, not boxes. Its full text layout is on the node; the fragment
+    // records which lines of that layout belong to this page.
+    if node.flags.is_inline_root() {
+        if let Some(text) = node
+            .element_data()
+            .and_then(|element| element.inline_layout_data.as_ref())
+        {
+            let line_count = text.layout.len() as u32;
+            let start = line_starts.get(&node_id).copied().unwrap_or(0);
+            let end = match token {
+                Some(token)
+                    if token.kind == BreakTokenKind::Inline
+                        && token.node == taffy_node_id(node_id) =>
+                {
+                    token.line_index
+                }
+                _ => line_count,
+            };
+            fragment.lines = Some(LineRange { start, end });
+            fragment.flags.is_first = start == 0;
+            fragment.flags.is_last = end >= line_count;
+        }
+        return fragment;
+    }
+
+    let children = node.layout_children.borrow();
     let Some(children) = children.as_ref() else {
+        fragment.flags.is_first = true;
+        fragment.flags.is_last = true;
         return fragment;
     };
-    let cut = match break_token {
+    let mut child_token_index = None;
+    let cut = match token {
         None => children.len(),
-        Some(token) if token.node == taffy_node_id(root) => token.child_index as usize,
-        Some(token) => children
-            .iter()
-            .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
-            .map_or(children.len(), |index| index + 1),
+        Some(token) if token.node == taffy_node_id(node_id) => token.child_index as usize,
+        Some(token) => {
+            match children
+                .iter()
+                .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
+            {
+                Some(index) => {
+                    child_token_index = Some(index);
+                    index + 1
+                }
+                None => children.len(),
+            }
+        }
     };
 
-    for &child_id in children.iter().take(cut) {
+    fragment.flags.is_first = true;
+    fragment.flags.is_last = !token
+        .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+
+    for (index, &child_id) in children.iter().enumerate().take(cut) {
         let child = &doc.nodes[child_id];
         if child.taffy_display() == Display::None || child.is_out_of_flow() {
             continue;
         }
         let child_layout = child.unrounded_layout();
-        let offset = Point {
-            x: layout.location.x + child_layout.location.x,
-            y: layout.location.y + child_layout.location.y,
+        let child_offset = Point {
+            x: offset.x + child_layout.location.x,
+            y: offset.y + child_layout.location.y,
         };
-        let mut child_fragment = Fragment::new(child_id, fragmentainer, offset, child_layout.size);
-        child_fragment.flags.is_first = true;
-        child_fragment.flags.is_last = true;
-        child_fragment.flags.monolithic = child_layout.size.height > layout.size.height + 0.5;
+        let child_token = if child_token_index == Some(index) {
+            token
+        } else {
+            None
+        };
+        let mut child_fragment = build_fragment(
+            doc,
+            child_id,
+            fragmentainer,
+            child_offset,
+            &child_layout,
+            child_token,
+            line_starts,
+        );
+        if child_token.is_some() {
+            child_fragment.flags.is_first = false;
+        }
         fragment.children.push(child_fragment);
     }
 
@@ -307,6 +411,10 @@ impl BaseDocument {
         // a malformed document with an empty forced break would need.
         const MAX_PAGES: usize = 4096;
         let mut token: Option<BreakToken> = None;
+        // The first line each in-progress inline root will lay out on the next page. At most one
+        // inline root can be in progress at a page boundary, because the block flow stops at the
+        // first child that reports a continuation.
+        let mut line_starts: HashMap<crate::NodeId, u32> = HashMap::new();
 
         for index in 0..MAX_PAGES {
             let fragmentainer = Fragmentainer {
@@ -329,8 +437,17 @@ impl BaseDocument {
                 fragmentainer,
                 token,
             );
-            let fragment = page_fragment(&state, root, index as u32, next_token, &layout);
+            let mut fragment =
+                build_fragment(&state, root, index as u32, layout.location, &layout, next_token, &line_starts);
+            fragment.flags.is_first = index == 0;
             tree.push_page(fragment);
+
+            line_starts.clear();
+            if let Some(token) = next_token {
+                if token.kind == BreakTokenKind::Inline {
+                    line_starts.insert(dom_node_id(token.node), token.line_index);
+                }
+            }
 
             let Some(next_token) = next_token else {
                 break;

@@ -246,6 +246,9 @@ pub struct BaseDocument {
     /// The fragment tree produced by the v2 layout path. `None` when the document is not paged
     /// or when the v1 cut path is in use.
     pub(crate) fragment_tree: Option<crate::layout::fragmentation_v2::FragmentTree>,
+    /// The page whose fragments pointer hit testing should read. Set by a paged frontend before
+    /// dispatching pointer events; `None` uses the continuous layout.
+    pub(crate) active_page: Option<usize>,
     /// Conservative per-page node membership, rebuilt when geometry changes.
     page_paint_membership: RefCell<Option<Arc<crate::layout::fragmentation::PagePaintMembership>>>,
     /// Painted-order selection segments, rebuilt when layout changes.
@@ -509,6 +512,7 @@ impl BaseDocument {
             media_type,
             page_box: None,
             fragment_tree: None,
+            active_page: None,
             page_paint_membership: RefCell::new(None),
             selection_segments: RefCell::new(None),
             page_paint_epoch: 1,
@@ -2025,6 +2029,13 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
+        // A fragmented page has its own geometry. The continuous layout tree holds only the
+        // last page, so hit testing an active page reads that page's fragments; points in the
+        // paper margins hit nothing and cannot start a selection. `set_hover_to` goes through
+        // this function too, so the hover target and the pointer-down target agree.
+        if let Some(hit) = self.hit_page_fragments(x, y) {
+            return (hit, None);
+        }
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()
@@ -2038,6 +2049,68 @@ impl BaseDocument {
             .root_element()
             .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
         (hit, scrollbar)
+    }
+
+    /// Hit test inside the active page's fragment tree.
+    ///
+    /// `None` means no page is active and the continuous layout should be used. `Some(None)`
+    /// means the page applies but the point is in a margin or on no fragment: nothing on this
+    /// page is under the pointer, and hit testing must not fall through to another page's boxes.
+    fn hit_page_fragments(&self, x: f32, y: f32) -> Option<Option<HitResult>> {
+        let page = self.active_page?;
+        let page_box = self.page_box.as_ref()?;
+        let tree = self.fragment_tree.as_ref()?;
+
+        fn fragment_at<'a>(
+            fragment: &'a crate::Fragment,
+            x: f32,
+            y: f32,
+        ) -> Option<&'a crate::Fragment> {
+            if x < fragment.offset.x
+                || y < fragment.offset.y
+                || x > fragment.offset.x + fragment.size.width
+                || y > fragment.offset.y + fragment.size.height
+            {
+                return None;
+            }
+            for child in &fragment.children {
+                if let Some(hit) = fragment_at(child, x, y) {
+                    return Some(hit);
+                }
+            }
+            Some(fragment)
+        }
+
+        let area = page_box.area();
+        let page_x = x - page_box.margin.left;
+        let page_y = y - page_box.margin.top;
+        #[cfg(debug_assertions)]
+        if std::env::var_os("CUOTUO_DEBUG_V2_HIT").is_some() {
+            eprintln!("v2 hit page {page} at ({x}, {y}) -> page ({page_x}, {page_y})");
+        }
+        if page_x < 0.0 || page_y < 0.0 || page_x > area.width || page_y > area.height {
+            return Some(None);
+        }
+        let Some(fragment) = tree.page(page).and_then(|page| fragment_at(page, page_x, page_y))
+        else {
+            return Some(None);
+        };
+        if let Some((node_id, text_offset)) = self.find_text_position_on_page(page, x, y) {
+            return Some(Some(HitResult {
+                node_id,
+                is_text: true,
+                text_offset: Some(text_offset),
+                x,
+                y,
+            }));
+        }
+        Some(Some(HitResult {
+            node_id: fragment.node,
+            is_text: false,
+            text_offset: None,
+            x,
+            y,
+        }))
     }
 
     pub fn set_hover_to(&mut self, x: f32, y: f32) -> bool {
@@ -2258,6 +2331,11 @@ impl BaseDocument {
     /// Whether layout uses the fragment-tree (v2) path.
     pub fn fragmentation_v2(&self) -> bool {
         self.fragmentation_v2
+    }
+
+    /// The fragment tree the v2 path produced, if the document was laid out with it.
+    pub fn fragment_tree(&self) -> Option<&crate::layout::fragmentation_v2::FragmentTree> {
+        self.fragment_tree.as_ref()
     }
 
     /// Enable or disable the fragment-tree (v2) layout path.
@@ -2749,6 +2827,14 @@ impl BaseDocument {
     /// Uses hit() for proper coordinate transformation, then finds the inline root
     /// and byte offset.
     pub fn find_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        // A fragmented document's layout tree holds only the last page's geometry. Hit testing
+        // reads the active page's fragments instead, so a point in the margin or on a line that
+        // belongs to another page cannot select text that is not drawn here.
+        if let Some(page) = self.active_page {
+            if self.fragment_tree.is_some() {
+                return self.find_text_position_on_page(page, x, y);
+            }
+        }
         let hit = self.hit(x, y)?;
         if let Some(offset) = hit.text_offset {
             return Some((hit.node_id, offset));
@@ -2757,6 +2843,74 @@ impl BaseDocument {
         let inline_root = hit_node.inline_root_ancestor()?;
         let byte_offset = inline_root.text_offset_at_point(hit.x, hit.y)?;
         Some((inline_root.id, byte_offset))
+    }
+
+    /// Set the page pointer hit testing should read. `None` restores the continuous layout.
+    pub fn set_active_page(&mut self, page: Option<usize>) {
+        self.active_page = page;
+    }
+
+    /// Find a text position on `page`, with `x` and `y` relative to the paper's top-left corner
+    /// in CSS pixels.
+    ///
+    /// Only the page area is selectable, and only the lines this page's fragments hold; the
+    /// margins and the lines drawn on other pages produce no position.
+    pub fn find_text_position_on_page(&self, page: usize, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        let page_box = self.page_box.as_ref()?;
+        let tree = self.fragment_tree.as_ref()?;
+        let area = page_box.area();
+        let x = x - page_box.margin.left;
+        let y = y - page_box.margin.top;
+        if x < 0.0 || y < 0.0 || x > area.width || y > area.height {
+            return None;
+        }
+
+        fn find_in_fragment(
+            doc: &BaseDocument,
+            fragment: &crate::Fragment,
+            x: f32,
+            y: f32,
+        ) -> Option<(NodeId, usize)> {
+            if let Some(lines) = fragment.lines {
+                let inside = x >= fragment.offset.x - 1.0
+                    && x <= fragment.offset.x + fragment.size.width + 1.0
+                    && y >= fragment.offset.y - 1.0
+                    && y <= fragment.offset.y + fragment.size.height + 1.0;
+                if inside {
+                    if let Some(node) = doc.get_node(fragment.node) {
+                        if let Some(text) = node
+                            .element_data()
+                            .and_then(|element| element.inline_layout_data.as_ref())
+                        {
+                            let layout = node.unrounded_layout();
+                            let content_x = fragment.offset.x + layout.border.left + layout.padding.left;
+                            let content_y = fragment.offset.y + layout.border.top + layout.padding.top;
+                            let scale = text.layout.scale();
+                            let first_top = text
+                                .layout
+                                .get(lines.start as usize)
+                                .map_or(0.0, |line| line.metrics().block_min_coord / scale);
+                            if let Some(offset) = node.text_offset_at_point_in_lines(
+                                x - content_x,
+                                y - content_y + first_top,
+                                lines.start as usize,
+                                lines.end as usize,
+                            ) {
+                                return Some((fragment.node, offset));
+                            }
+                        }
+                    }
+                }
+            }
+            for child in &fragment.children {
+                if let Some(hit) = find_in_fragment(doc, child, x, y) {
+                    return Some(hit);
+                }
+            }
+            None
+        }
+
+        find_in_fragment(self, tree.page(page)?, x, y)
     }
 
     /// Set the text selection range (creates a new selection from anchor to focus)

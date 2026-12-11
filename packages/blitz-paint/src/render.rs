@@ -16,6 +16,8 @@ use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::selection::SelectionPaint;
+
+pub(crate) mod v2;
 use crate::sizing::compute_object_fit;
 use crate::text::DrawTextContext;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};

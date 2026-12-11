@@ -117,6 +117,28 @@ fn paint_region(
     page: Option<usize>,
     capture_selection: bool,
 ) -> SelectionGeometry {
+    // A fragment-tree document is painted from its fragments, one page at a time. The v1 painter
+    // below reads the continuous layout tree and cannot tell which lines belong to which page.
+    if doc.fragment_tree().is_some() {
+        if let Some(size) = doc.page_box_size() {
+            let surface = peniko::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+            let pages = match page {
+                Some(index) => index..index.saturating_add(1),
+                None => 0..doc.page_count(),
+            };
+            for index in pages {
+                // The v2 slice covers horizontal writing modes, whose pages stack down the
+                // paper. A vertical flow will pick its axis here once the driver carries it.
+                let origin = peniko::kurbo::Vec2::new(
+                    -offset.0,
+                    index as f64 * f64::from(size.height) * scale - offset.1,
+                );
+                crate::render::v2::paint_page(scene, doc, index, origin, scale, surface);
+            }
+            return SelectionGeometry::default();
+        }
+    }
+
     // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
     // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
     //

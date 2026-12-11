@@ -26,7 +26,7 @@ pub(crate) mod construct;
 pub(crate) mod counter_style;
 pub(crate) mod damage;
 pub mod fragmentation;
-pub(crate) mod fragmentation_v2;
+pub mod fragmentation_v2;
 pub(crate) mod inline;
 pub(crate) mod list;
 pub(crate) mod margin;

@@ -1628,6 +1628,20 @@ impl Node {
     /// to be relative to this inline root's content box.
     /// Returns Some(byte_offset) if the point hits text, None otherwise.
     pub fn text_offset_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.text_offset_at_point_in_lines(x, y, 0, usize::MAX)
+    }
+
+    /// As [`Self::text_offset_at_point`], restricted to lines `line_start..line_end`.
+    ///
+    /// A fragmented page holds only some lines of the layout; a point that lands on a line
+    /// belonging to another page must not produce a selection there.
+    pub fn text_offset_at_point_in_lines(
+        &self,
+        x: f32,
+        y: f32,
+        line_start: usize,
+        line_end: usize,
+    ) -> Option<usize> {
         if !self.flags.is_inline_root() {
             return None;
         }
@@ -1642,6 +1656,10 @@ impl Node {
 
         // Use Parley's cluster hit testing (from_point is more forgiving than from_point_exact)
         let (cluster, side) = Cluster::from_point(layout, layout_x * scale, layout_y * scale)?;
+        let line = cluster.path().line_index();
+        if line < line_start || line >= line_end {
+            return None;
+        }
 
         // Determine byte offset based on which side of the cluster was clicked
         // For LTR text: left side = start of cluster, right side = end of cluster
