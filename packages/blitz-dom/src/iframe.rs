@@ -73,6 +73,7 @@ impl BaseDocument {
             round_layout: self.round_layout,
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
+            fragmentation_v2: self.fragmentation_v2,
         }
     }
 

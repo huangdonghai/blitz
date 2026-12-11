@@ -8,9 +8,9 @@ use style::values::{
 };
 use taffy::{
     AvailableSpace, AxisStaticPosition, BlockContainerStyle, BlockContext, BlockFormattingContext,
-    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle as _, Direction, LayoutInput,
-    LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _, OofCandidate,
-    OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
+    BoxSizing, BreakToken, BreakTokenKind, CollapsibleMarginSet, CompactLength, CoreStyle as _,
+    Direction, LayoutInput, LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _,
+    OofCandidate, OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
     ResolveOrZero as _, RunMode, Size, SizingMode,
 };
 
@@ -2199,6 +2199,8 @@ impl LayoutPassState<'_> {
             },
             available_space,
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            fragmentainer: None,
+            break_token: None,
         };
         self.measure_inline_boxes_in_layout(layout, inputs, inputs, scale, vertical);
     }
@@ -4465,7 +4467,7 @@ impl LayoutPassState<'_> {
             .or(node_size)
             .unwrap_or(measured_size + content_box_inset.sum_axes())
             .maybe_clamp(node_min_size, node_max_size);
-        let final_size = Size {
+        let mut final_size = Size {
             width: clamped_size.width,
             height: f32_max(
                 clamped_size.height,
@@ -4491,6 +4493,69 @@ impl LayoutPassState<'_> {
         };
         inline_layout.block_offset = block_offset;
         let line_box_top = container_pb.top + block_offset;
+
+        // Fragmentation: this inline root holds the lines that fit its fragmentainer, and the
+        // token names the first line the next fragmentainer continues at. A line box is atomic;
+        // the cut never falls inside one, so a line belongs to exactly one fragment.
+        let mut break_token = None;
+        if inputs.run_mode == RunMode::PerformLayout {
+            if let Some(fragmentainer) = inputs.fragmentainer {
+                if inputs.known_dimensions.height.is_none() {
+                    let start_line = match inputs.break_token {
+                        Some(token)
+                            if token.kind == BreakTokenKind::Inline
+                                && token.node == crate::taffy_node_id(node_id) =>
+                        {
+                            token.line_index as usize
+                        }
+                        _ => 0,
+                    };
+                    if start_line < inline_layout.layout.len() {
+                        let line_count = inline_layout.layout.len();
+                        let scale = scale as f32;
+                        // The first fragment pays the box's top decoration; every later one
+                        // begins where the previous one cut and pays none. The bottom edge is
+                        // paid only by the fragment that holds the last line.
+                        let top_inset = if start_line == 0 { content_box_inset.top } else { 0.0 };
+                        let available = (fragmentainer.block_size
+                            - top_inset
+                            - content_box_inset.bottom)
+                            .max(0.0);
+                        let mut first_top = None;
+                        let mut last_bottom = 0.0;
+                        let mut end_line = start_line;
+                        for (index, line) in inline_layout.layout.lines().enumerate().skip(start_line) {
+                            let metrics = line.metrics();
+                            let top = metrics.block_min_coord / scale;
+                            let bottom = metrics.block_max_coord / scale;
+                            let first = *first_top.get_or_insert(top);
+                            let height = bottom - first;
+                            // A single line taller than the fragmentainer is placed and
+                            // overflows it rather than being cut in half.
+                            if index > start_line && height > available + 0.5 {
+                                break;
+                            }
+                            end_line = index + 1;
+                            last_bottom = bottom;
+                        }
+                        let content_height = (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
+                        if end_line < line_count {
+                            final_size.height = top_inset + content_height;
+                            break_token = Some(BreakToken {
+                                kind: BreakTokenKind::Inline,
+                                node: crate::taffy_node_id(node_id),
+                                child_index: 0,
+                                line_index: end_line as u32,
+                                text_offset: 0,
+                                consumed_block_size: content_height,
+                            });
+                        } else if start_line > 0 {
+                            final_size.height = top_inset + content_height + content_box_inset.bottom;
+                        }
+                    }
+                }
+            }
+        }
 
         if let Some(stream) = inline_layout.interline.as_ref() {
             let container_size = final_size - content_box_inset.sum_axes();
@@ -4989,6 +5054,8 @@ impl LayoutPassState<'_> {
                     y: oof_position_inset.top,
                 },
             }),
+            break_token,
+            consumed_block_size: if inputs.fragmentainer.is_some() { final_size.height } else { 0.0 },
         }
     }
 }

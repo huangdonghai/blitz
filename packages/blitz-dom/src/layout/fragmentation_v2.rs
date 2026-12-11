@@ -1,0 +1,404 @@
+//! Fragment-tree fragmentation (v2).
+//!
+//! The v1 model in [`super::fragmentation`] lays the document out once as a continuous flow and
+//! cuts it afterwards. This module is the receiving half of the LayoutNG-style model: layout
+//! algorithms receive a [`taffy::Fragmentainer`] and a [`taffy::BreakToken`], stop when the
+//! fragmentainer is full, and report a fragment for each piece of each box. The pieces form a
+//! [`FragmentTree`], which paint, selection and hit testing walk instead of translating one
+//! continuous tree per page.
+//!
+//! Only the data model lives here for now. The layout driver and the algorithm changes that
+//! produce fragments are introduced behind the `fragmentation_v2` document flag, so the existing
+//! path stays byte-for-byte identical while the new one is built.
+
+// The scaffolding is compiled but not called until the v2 driver is wired up; its unit tests and
+// the probe use it. Remove this allowance when the page path starts producing a fragment tree.
+#![allow(dead_code)]
+
+use taffy::{AvailableSpace, BreakToken, Display, Fragmentainer, FragmentainerKind, Point, Size};
+
+use crate::layout::LayoutPassState;
+use crate::{BaseDocument, NodeId, dom_node_id, taffy_node_id};
+
+/// What a fragment is, when the plain geometry does not say enough.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentFlags {
+    /// The box's first fragment in the sequence.
+    pub is_first: bool,
+    /// The box's last fragment: its content ended in this fragmentainer.
+    pub is_last: bool,
+    /// A forced break placed this fragment at the start of its fragmentainer.
+    pub forced_break_before: bool,
+    /// The box cannot be split; it was carried into this fragmentainer whole.
+    pub monolithic: bool,
+    /// `box-decoration-break: clone`: the fragment pays its own border and padding.
+    pub clones_decoration: bool,
+    /// The box paints outside its border box (shadows, outlines, glyph overhang), so paint must
+    /// not clip it at the fragment's content edge.
+    pub has_ink_overflow: bool,
+}
+
+/// One fragment of one box, in its fragmentainer's coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fragment {
+    /// The box that produced this fragment.
+    pub node: NodeId,
+    /// Index of the fragmentainer this fragment was placed in.
+    pub fragmentainer: u32,
+    /// The fragment's border-box origin, relative to its fragmentainer.
+    pub offset: Point<f32>,
+    /// The fragment's border-box size.
+    pub size: Size<f32>,
+    /// What the fragment is.
+    pub flags: FragmentFlags,
+    /// Where the next fragmentainer resumes this box, when its content did not end here.
+    pub break_token: Option<BreakToken>,
+    /// Fragments of this box's children, in paint order.
+    pub children: Vec<Fragment>,
+}
+
+impl Fragment {
+    /// A fragment of `node` with no children.
+    pub fn new(node: NodeId, fragmentainer: u32, offset: Point<f32>, size: Size<f32>) -> Self {
+        Self {
+            node,
+            fragmentainer,
+            offset,
+            size,
+            flags: FragmentFlags::default(),
+            break_token: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// Whether this fragment is the box's first one.
+    pub fn is_first(&self) -> bool {
+        self.flags.is_first
+    }
+
+    /// Whether the box's content ends in this fragment.
+    pub fn is_last(&self) -> bool {
+        self.flags.is_last
+    }
+}
+
+/// Every fragment a paginated layout produced, indexed by fragmentainer.
+///
+/// A fragmentainer is a page (or a column, for a nested multi-column context). The tree keeps the
+/// page-level fragments in order; a box that spans pages appears once per page it reaches.
+#[derive(Clone, Debug, Default)]
+pub struct FragmentTree {
+    /// The top-level fragments of each fragmentainer, in fragmentainer order.
+    pages: Vec<Fragment>,
+}
+
+impl FragmentTree {
+    /// An empty tree.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of fragmentainers the flow was cut into.
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// The top-level fragment of fragmentainer `index`, if it exists.
+    pub fn page(&self, index: usize) -> Option<&Fragment> {
+        self.pages.get(index)
+    }
+
+    /// The top-level fragment of fragmentainer `index`, if it exists.
+    pub fn page_mut(&mut self, index: usize) -> Option<&mut Fragment> {
+        self.pages.get_mut(index)
+    }
+
+    /// Append one fragmentainer's top-level fragment.
+    ///
+    /// The driver appends in fragmentainer order. The fragment's `fragmentainer` field must equal
+    /// the position it is appended at; this is checked in debug builds.
+    pub fn push_page(&mut self, fragment: Fragment) {
+        debug_assert_eq!(
+            fragment.fragmentainer,
+            self.pages.len() as u32,
+            "a fragment tree receives its pages in order"
+        );
+        self.pages.push(fragment);
+    }
+
+    /// Iterate over the pages in order.
+    pub fn pages(&self) -> impl Iterator<Item = &Fragment> {
+        self.pages.iter()
+    }
+
+    /// The fragments that belong to `node` on `page`, in paint order.
+    pub fn fragments_of<'a>(
+        &'a self,
+        page: usize,
+        node: NodeId,
+    ) -> impl Iterator<Item = &'a Fragment> + 'a {
+        self.pages.get(page).into_iter().flat_map(move |page| {
+            page.children
+                .iter()
+                .filter(move |fragment| fragment.node == node)
+        })
+    }
+}
+
+/// The sequence of fragmentainers a fragmented layout is filling.
+///
+/// A page driver creates one with the page kind and depth. A multi-column container creates a
+/// nested one with the column kind; the outer sequence pauses until the nested one is exhausted.
+#[derive(Clone, Debug)]
+pub struct FragmentationContext {
+    /// The fragmentainers this context will hand out, in order.
+    fragmentainers: Vec<Fragmentainer>,
+    /// The next fragmentainer to hand out.
+    next: usize,
+    /// The fragments produced so far.
+    tree: FragmentTree,
+}
+
+impl FragmentationContext {
+    /// A context that will fill `count` fragmentainers of `block_size` each.
+    pub fn new(kind: FragmentainerKind, block_size: f32, count: usize) -> Self {
+        let fragmentainers = (0..count)
+            .map(|index| Fragmentainer {
+                index: index as u32,
+                kind,
+                block_offset: index as f32 * block_size,
+                block_size,
+                is_first: index == 0,
+                is_last: index + 1 == count,
+            })
+            .collect();
+        Self {
+            fragmentainers,
+            next: 0,
+            tree: FragmentTree::new(),
+        }
+    }
+
+    /// The fragmentainer the driver should lay out into next.
+    pub fn current(&self) -> Option<Fragmentainer> {
+        self.fragmentainers.get(self.next).copied()
+    }
+
+    /// Mark the current fragmentainer as filled and move to the next.
+    pub fn advance(&mut self) {
+        if self.next < self.fragmentainers.len() {
+            self.next += 1;
+        }
+    }
+
+    /// How many fragmentainers have been handed out.
+    pub fn used(&self) -> usize {
+        self.next
+    }
+
+    /// The fragments produced so far.
+    pub fn tree(&self) -> &FragmentTree {
+        &self.tree
+    }
+
+    /// Take the fragments produced so far.
+    pub fn into_tree(self) -> FragmentTree {
+        self.tree
+    }
+
+    /// Record a fragmentainer's top-level fragment.
+    pub fn push_page(&mut self, fragment: Fragment) {
+        self.tree.push_page(fragment);
+    }
+}
+
+/// Build the page's top-level fragment from the layouts this pass just committed.
+///
+/// The layout tree holds one layout per node, so this runs immediately after each
+/// fragmentainer's layout pass, before the next one overwrites it. Children at or after the
+/// break token's resume point belong to a later page and are not included.
+fn page_fragment(
+    doc: &BaseDocument,
+    root: crate::NodeId,
+    fragmentainer: u32,
+    break_token: Option<BreakToken>,
+    layout: &taffy::Layout,
+) -> Fragment {
+    let mut fragment = Fragment {
+        node: root,
+        fragmentainer,
+        offset: layout.location,
+        size: layout.size,
+        flags: FragmentFlags {
+            is_first: fragmentainer == 0,
+            is_last: break_token.is_none(),
+            ..FragmentFlags::default()
+        },
+        break_token,
+        children: Vec::new(),
+    };
+
+    let children = doc.nodes[root].layout_children.borrow();
+    let Some(children) = children.as_ref() else {
+        return fragment;
+    };
+    let cut = match break_token {
+        None => children.len(),
+        Some(token) if token.node == taffy_node_id(root) => token.child_index as usize,
+        Some(token) => children
+            .iter()
+            .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
+            .map_or(children.len(), |index| index + 1),
+    };
+
+    for &child_id in children.iter().take(cut) {
+        let child = &doc.nodes[child_id];
+        if child.taffy_display() == Display::None || child.is_out_of_flow() {
+            continue;
+        }
+        let child_layout = child.unrounded_layout();
+        let offset = Point {
+            x: layout.location.x + child_layout.location.x,
+            y: layout.location.y + child_layout.location.y,
+        };
+        let mut child_fragment = Fragment::new(child_id, fragmentainer, offset, child_layout.size);
+        child_fragment.flags.is_first = true;
+        child_fragment.flags.is_last = true;
+        child_fragment.flags.monolithic = child_layout.size.height > layout.size.height + 0.5;
+        fragment.children.push(child_fragment);
+    }
+
+    fragment
+}
+
+/// Whether `ancestor` is `descendant` or one of its DOM ancestors.
+fn is_dom_ancestor(doc: &BaseDocument, ancestor: crate::NodeId, descendant: crate::NodeId) -> bool {
+    let mut current = Some(descendant);
+    while let Some(id) = current {
+        if id == ancestor {
+            return true;
+        }
+        current = doc.get_node(id).and_then(|node| node.parent);
+    }
+    false
+}
+
+impl BaseDocument {
+    /// Lay the root flow out into page fragmentainers (v2) and store the fragment tree.
+    ///
+    /// This is the first vertical slice: the root's block flow is cut between its in-flow
+    /// children, and an inline root is still monolithic. Inline roots, floats, out-of-flow boxes
+    /// and nested fragmentainers follow in the same driver once their layout algorithms can
+    /// return break tokens.
+    pub(crate) fn resolve_paged_fragmentation_v2(&mut self) {
+        self.fragment_tree = None;
+        let Some(page) = self.page_box.as_ref() else {
+            return;
+        };
+        let area = page.area();
+        if area.width <= 1.0 || area.height <= 1.0 {
+            return;
+        }
+
+        let root = self.root_element().id;
+        let root_taffy = taffy_node_id(root);
+        let mut tree = FragmentTree::new();
+        // A flow that cannot advance must not spin forever; the cap is also the page-count guard
+        // a malformed document with an empty forced break would need.
+        const MAX_PAGES: usize = 4096;
+        let mut token: Option<BreakToken> = None;
+
+        for index in 0..MAX_PAGES {
+            let fragmentainer = Fragmentainer {
+                index: index as u32,
+                kind: FragmentainerKind::Page,
+                block_offset: 0.0,
+                block_size: area.height,
+                is_first: index == 0,
+                is_last: false,
+            };
+            let mut state = LayoutPassState::new(self);
+            let available_space = Size {
+                width: AvailableSpace::Definite(area.width),
+                height: AvailableSpace::Definite(area.height),
+            };
+            let (layout, next_token, _consumed) = taffy::compute_root_layout_fragmented(
+                &mut state,
+                root_taffy,
+                available_space,
+                fragmentainer,
+                token,
+            );
+            let fragment = page_fragment(&state, root, index as u32, next_token, &layout);
+            tree.push_page(fragment);
+
+            let Some(next_token) = next_token else {
+                break;
+            };
+            if token == Some(next_token) {
+                // The layout did not advance: stop rather than repeat the same fragment.
+                break;
+            }
+            token = Some(next_token);
+        }
+
+        self.fragment_tree = Some(tree);
+        self.nodes[root].break_plan = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fragmentation_context_hands_out_fragmentainers_in_order() {
+        let mut context = FragmentationContext::new(FragmentainerKind::Page, 100.0, 3);
+        let first = context.current().expect("first page");
+        assert_eq!(
+            (first.index, first.block_offset, first.is_first, first.is_last),
+            (0, 0.0, true, false)
+        );
+
+        context.advance();
+        let second = context.current().expect("second page");
+        assert_eq!(
+            (second.index, second.block_offset, second.is_first, second.is_last),
+            (1, 100.0, false, false)
+        );
+
+        context.advance();
+        context.advance();
+        assert_eq!(context.current(), None, "the sequence ends after its last page");
+        assert_eq!(context.used(), 3);
+    }
+
+    #[test]
+    fn a_tree_indexes_fragments_by_page_and_node() {
+        let node = NodeId::default();
+        let mut tree = FragmentTree::new();
+        let mut page = Fragment::new(
+            node,
+            0,
+            Point::ZERO,
+            Size {
+                width: 10.0,
+                height: 10.0,
+            },
+        );
+        page.children.push(Fragment::new(
+            node,
+            0,
+            Point::ZERO,
+            Size {
+                width: 5.0,
+                height: 5.0,
+            },
+        ));
+        tree.push_page(page);
+
+        assert_eq!(tree.page_count(), 1);
+        assert_eq!(tree.fragments_of(0, node).count(), 1);
+        assert_eq!(tree.fragments_of(1, node).count(), 0);
+    }
+}

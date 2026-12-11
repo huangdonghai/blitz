@@ -26,6 +26,7 @@ pub(crate) mod construct;
 pub(crate) mod counter_style;
 pub(crate) mod damage;
 pub mod fragmentation;
+pub(crate) mod fragmentation_v2;
 pub(crate) mod inline;
 pub(crate) mod list;
 pub(crate) mod margin;
@@ -705,6 +706,18 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
             tree.compute_child_layout_internal(node_id, inputs, None)
         })
+    }
+
+    fn is_ancestor(&self, ancestor: NodeId, descendant: NodeId) -> bool {
+        let ancestor = dom_node_id(ancestor);
+        let mut current = Some(dom_node_id(descendant));
+        while let Some(id) = current {
+            if id == ancestor {
+                return true;
+            }
+            current = self.nodes.get(id).and_then(|node| node.parent);
+        }
+        false
     }
 }
 

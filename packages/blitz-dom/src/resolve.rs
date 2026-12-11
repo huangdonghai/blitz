@@ -123,8 +123,11 @@ impl BaseDocument {
         // Cut the flow into pages, if this document is laid out for print. Runs after layout
         // because it reads the laid-out flow, and before the paint tree because paint is what
         // replays the pieces. Margin notes read those bands below, so they have to exist first;
-        // they are out of flow and cannot change the body's cuts.
-        self.resolve_fragmentation();
+        // they are out of flow and cannot change the body's cuts. The v2 path has already
+        // produced the fragment tree during layout, so there is nothing left to cut.
+        if self.fragment_tree.is_none() {
+            self.resolve_fragmentation();
+        }
         timer.record_time("fragment");
 
         crate::layout::margin::resolve_margin_notes(self);
@@ -449,6 +452,23 @@ impl BaseDocument {
     /// TODO: update taffy to use an associated type instead of slab key
     /// TODO: update taffy to support traited styles so we don't even need to rely on taffy for storage
     pub fn resolve_layout(&mut self) {
+        // The v2 path fills one fragmentainer at a time and builds a fragment tree, rather than
+        // laying the flow out once and cutting it afterwards. Vertical writing modes still take
+        // the v1 path until the fragmentainer driver carries their axis.
+        if self.fragmentation_v2 && self.page_box.is_some() {
+            #[cfg(feature = "writing-mode")]
+            let horizontal = {
+                let root_id = self.root_element().id;
+                !self.nodes[root_id].writing_mode().is_vertical()
+            };
+            #[cfg(not(feature = "writing-mode"))]
+            let horizontal = true;
+            if horizontal {
+                self.resolve_paged_fragmentation_v2();
+                return;
+            }
+        }
+
         // A paged document is laid out for its page area; the window only says what paper it is
         // printed on when the document asks for none.
         let available_space = match self.page_box.as_ref().map(|page| page.area()) {

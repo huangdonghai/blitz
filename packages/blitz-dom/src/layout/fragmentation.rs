@@ -549,6 +549,8 @@ impl BaseDocument {
     /// Runs on every layout pass, and only under print: a screen document has no page sequence,
     /// and walking the whole flow costs a traversal nobody asked for while scrolling a page.
     pub(crate) fn resolve_fragmentation(&mut self) {
+        // The v1 cut path replaces any fragment tree a v2 pass left behind.
+        self.fragment_tree = None;
         let root_id = self.root_element().id;
         let plan = if self.page_box.is_some() {
             page_plan(self, root_id)
@@ -562,6 +564,13 @@ impl BaseDocument {
     /// stacked. `None` for a document that is not paginated.
     pub fn page_canvas(&self) -> Option<Size<f32>> {
         let page = self.page_box.as_ref()?;
+        if let Some(tree) = &self.fragment_tree {
+            // The v2 slice is horizontal-only for now; pages stack down the paper.
+            return Some(Size {
+                width: page.size.width,
+                height: page.size.height * tree.page_count().max(1) as f32,
+            });
+        }
         let plan = self.root_element().break_plan.as_deref()?;
         Some(Size {
             width: match plan.axis {
@@ -577,6 +586,9 @@ impl BaseDocument {
 
     /// Number of page fragmentainers in the current print flow.
     pub fn page_count(&self) -> usize {
+        if let Some(tree) = &self.fragment_tree {
+            return tree.page_count();
+        }
         self.root_element()
             .break_plan
             .as_deref()

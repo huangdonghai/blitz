@@ -243,6 +243,9 @@ pub struct BaseDocument {
     /// The paper a paged document prints on, read from `@page` before layout so that the page
     /// area can be the root box's containing block. `None` for a document that is not paged.
     pub(crate) page_box: Option<crate::layout::fragmentation::PageBox>,
+    /// The fragment tree produced by the v2 layout path. `None` when the document is not paged
+    /// or when the v1 cut path is in use.
+    pub(crate) fragment_tree: Option<crate::layout::fragmentation_v2::FragmentTree>,
     /// Conservative per-page node membership, rebuilt when geometry changes.
     page_paint_membership: RefCell<Option<Arc<crate::layout::fragmentation::PagePaintMembership>>>,
     /// Painted-order selection segments, rebuilt when layout changes.
@@ -268,6 +271,9 @@ pub struct BaseDocument {
     pub(crate) incremental_layout: bool,
     /// Whether final layout boxes are snapped to integer CSS pixels.
     pub(crate) round_layout: bool,
+    /// Whether layout fills fragmentainers and produces a fragment tree (v2), rather than
+    /// laying the flow out once and cutting it afterwards (v1).
+    pub(crate) fragmentation_v2: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -502,6 +508,7 @@ impl BaseDocument {
             viewport,
             media_type,
             page_box: None,
+            fragment_tree: None,
             page_paint_membership: RefCell::new(None),
             selection_segments: RefCell::new(None),
             page_paint_epoch: 1,
@@ -511,6 +518,7 @@ impl BaseDocument {
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
             round_layout: config.round_layout,
+            fragmentation_v2: config.fragmentation_v2,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -2245,6 +2253,22 @@ impl BaseDocument {
     /// Whether final layout boxes are snapped to integer CSS pixels.
     pub fn round_layout(&self) -> bool {
         self.round_layout
+    }
+
+    /// Whether layout uses the fragment-tree (v2) path.
+    pub fn fragmentation_v2(&self) -> bool {
+        self.fragmentation_v2
+    }
+
+    /// Enable or disable the fragment-tree (v2) layout path.
+    ///
+    /// Changing the flag marks the document dirty so the next resolve uses the new path.
+    pub fn set_fragmentation_v2(&mut self, enabled: bool) {
+        if self.fragmentation_v2 == enabled {
+            return;
+        }
+        self.fragmentation_v2 = enabled;
+        self.mark_all_damaged();
     }
 
     /// Enable or disable final layout pixel snapping. Existing documents are
