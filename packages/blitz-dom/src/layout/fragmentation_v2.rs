@@ -427,19 +427,22 @@ fn build_fragment(
         }
     }
 
-    // A sliced column flex container holds the items between its incoming and outgoing flex
-    // tokens, shifted so the continuation's first item sits at the top of the page.
+    // A sliced flex container holds the flex lines (or, for a column, the items) between its
+    // incoming and outgoing flex tokens, shifted so the continuation's first band sits at the
+    // top of the page.
     if node.taffy_display() == Display::Flex {
         let flex_taffy = taffy_node_id(node_id);
         let flex_token = |token: BreakToken| {
             token.kind == BreakTokenKind::Flex && token.node == flex_taffy
         };
-        if incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token) {
-            let (start_item, shift) = match incoming_token.filter(|token| flex_token(*token)) {
+        if (incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token))
+            && let Some(bands) = crate::layout::flex::flex_bands(doc, node_id)
+        {
+            let (start_band, shift) = match incoming_token.filter(|token| flex_token(*token)) {
                 Some(token) => (token.child_index as usize, token.consumed_block_size),
                 None => (0, 0.0),
             };
-            let end_item = match token.filter(|token| flex_token(*token)) {
+            let end_band = match token.filter(|token| flex_token(*token)) {
                 Some(token) => token.child_index as usize,
                 None => usize::MAX,
             };
@@ -449,18 +452,24 @@ fn build_fragment(
 
             let children = node.layout_children.borrow();
             if let Some(children) = children.as_ref() {
-                let mut item = 0usize;
                 for &child_id in children.iter() {
                     let child = &doc.nodes[child_id];
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let index = item;
-                    item += 1;
-                    if index < start_item || index >= end_item {
+                    let child_layout = child.unrounded_layout();
+                    let top = child_layout.location.y;
+                    let Some(band) = bands
+                        .iter()
+                        .position(|(band_top, band_bottom)| {
+                            top >= *band_top - 0.5 && top <= *band_bottom + 0.5
+                        })
+                    else {
+                        continue;
+                    };
+                    if band < start_band || band >= end_band {
                         continue;
                     }
-                    let child_layout = child.unrounded_layout();
                     let child_offset = Point {
                         x: offset.x + child_layout.location.x,
                         y: offset.y + child_layout.location.y - shift,
