@@ -10,6 +10,7 @@ use anyrender::PaintScene;
 use blitz_dom::{BaseDocument, Fragment, LineRange, NodeId};
 use kurbo::{Affine, Rect, Vec2};
 use peniko::{Color, Fill};
+use style::properties::generated::longhands::box_decoration_break::computed_value::T as BoxDecorationBreak;
 
 use super::background;
 use crate::selection::SelectionPaint;
@@ -72,17 +73,31 @@ pub(crate) fn paint_page(
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
         eprintln!("v2 paint page {page}: origin {origin:?} paper {paper:?} area {page_area:?}");
     }
-    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_area.intersect(clip));
+    let page_clip = page_area.intersect(clip);
+    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_clip);
     let selection = SelectionPaint::new(doc, clip, false);
+    let custom_widget_scenes = crate::CustomWidgetSceneMap::new();
+    let painter = super::BlitzDomPainter::new(
+        doc,
+        scale,
+        page_clip.width().max(1.0) as u32,
+        page_clip.height().max(1.0) as u32,
+        0.0,
+        0.0,
+        &custom_widget_scenes,
+        false,
+    );
     let mut context = DrawTextContext::default();
     draw_fragment(
         scene,
         doc,
+        &painter,
         fragment,
         origin,
         page_box.margin.left,
         page_box.margin.top,
         scale,
+        page_clip,
         &selection,
         &mut context,
     );
@@ -94,14 +109,28 @@ pub(crate) fn paint_page(
 fn draw_fragment(
     scene: &mut impl PaintScene,
     doc: &BaseDocument,
+    painter: &super::BlitzDomPainter<'_, '_>,
     fragment: &Fragment,
     paper_origin: Vec2,
     page_area_x: f32,
     page_area_y: f32,
     scale: f64,
+    clip: Rect,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
+    draw_box(
+        scene,
+        doc,
+        painter,
+        fragment,
+        paper_origin.x,
+        paper_origin.y,
+        page_area_x,
+        page_area_y,
+        scale,
+        clip,
+    );
     if let Some(lines) = fragment.lines {
         draw_lines(
             scene,
@@ -120,15 +149,90 @@ fn draw_fragment(
         draw_fragment(
             scene,
             doc,
+            painter,
             child,
             paper_origin,
             page_area_x,
             page_area_y,
             scale,
+            clip,
             selection,
             context,
         );
     }
+}
+
+/// Draw one fragment's background and border.
+///
+/// The frame is the fragment's own border box. `box-decoration-break: slice` (the default) does
+/// not draw the edge at a break, so the bottom edge is dropped while the box continues and the
+/// top edge while it is a continuation; `clone` keeps every edge on every fragment.
+#[allow(clippy::too_many_arguments)]
+fn draw_box(
+    scene: &mut impl PaintScene,
+    doc: &BaseDocument,
+    painter: &super::BlitzDomPainter<'_, '_>,
+    fragment: &Fragment,
+    paper_x: f64,
+    paper_y: f64,
+    page_area_x: f32,
+    page_area_y: f32,
+    scale: f64,
+    clip: Rect,
+) {
+    let Some(node) = doc.get_node(fragment.node) else {
+        return;
+    };
+    let Some(element) = node.element_data() else {
+        return;
+    };
+    let Some(styles) = node.primary_styles() else {
+        return;
+    };
+    let style_arc = (*styles).clone();
+
+    let mut layout = *node.unrounded_layout();
+    layout.size = fragment.size;
+    if styles.get_border().box_decoration_break != BoxDecorationBreak::Clone {
+        if !fragment.flags.is_first {
+            layout.border.top = 0.0;
+            layout.padding.top = 0.0;
+        }
+        if !fragment.flags.is_last {
+            layout.border.bottom = 0.0;
+            layout.padding.bottom = 0.0;
+        }
+    }
+
+    let frame = super::create_css_rect(&style_arc, &layout, scale);
+    let origin = Vec2::new(
+        paper_x + f64::from(fragment.offset.x + page_area_x) * scale,
+        paper_y + f64::from(fragment.offset.y + page_area_y) * scale,
+    );
+    let cx = super::ElementCx {
+        context: painter,
+        frame,
+        style: style_arc,
+        scale,
+        node,
+        element,
+        transform: Affine::translate(origin),
+        clip_rect: clip,
+        page_content_clip: None,
+        band_applied: false,
+        frag: None,
+        #[cfg(feature = "svg")]
+        svg: None,
+        text_input: None,
+        list_item: None,
+        devtools: doc.devtools(),
+        custom_widget_scene: None,
+    };
+    cx.draw_background(scene);
+    cx.draw_border(scene);
+    cx.draw_image(scene);
+    #[cfg(feature = "svg")]
+    cx.draw_svg(scene);
 }
 
 /// Paint the lines of one inline-root fragment.

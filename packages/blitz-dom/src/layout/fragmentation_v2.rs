@@ -274,10 +274,15 @@ fn build_fragment(
     fragmentainer: u32,
     offset: Point<f32>,
     layout: &taffy::Layout,
+    incoming_token: Option<BreakToken>,
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
 ) -> Fragment {
     let node = &doc.nodes[node_id];
+    // Whether this page continues a fragment the previous page started. A box that merely
+    // produces a token for the next page is still first on this one.
+    let continued = incoming_token
+        .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
     let mut fragment = Fragment {
         node: node_id,
         fragmentainer,
@@ -338,7 +343,7 @@ fn build_fragment(
         }
     };
 
-    fragment.flags.is_first = true;
+    fragment.flags.is_first = !continued;
     fragment.flags.is_last = !token
         .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
 
@@ -357,18 +362,16 @@ fn build_fragment(
         } else {
             None
         };
-        let mut child_fragment = build_fragment(
+        let child_fragment = build_fragment(
             doc,
             child_id,
             fragmentainer,
             child_offset,
             &child_layout,
+            incoming_token,
             child_token,
             line_starts,
         );
-        if child_token.is_some() {
-            child_fragment.flags.is_first = false;
-        }
         fragment.children.push(child_fragment);
     }
 
@@ -437,8 +440,16 @@ impl BaseDocument {
                 fragmentainer,
                 token,
             );
-            let mut fragment =
-                build_fragment(&state, root, index as u32, layout.location, &layout, next_token, &line_starts);
+            let mut fragment = build_fragment(
+                &state,
+                root,
+                index as u32,
+                layout.location,
+                &layout,
+                token,
+                next_token,
+                &line_starts,
+            );
             fragment.flags.is_first = index == 0;
             tree.push_page(fragment);
 
