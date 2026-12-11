@@ -282,15 +282,46 @@ fn draw_lines(
     let layout = node.unrounded_layout();
     let content_left = fragment_x + layout.border.left + layout.padding.left;
     let content_top = fragment_y + layout.border.top + layout.padding.top;
+    let content_block_width = (layout.size.width
+        - layout.border.left
+        - layout.border.right
+        - layout.padding.left
+        - layout.padding.right)
+        .max(0.0);
+
+    #[cfg(feature = "writing-mode")]
+    let vertical = crate::text::vertical_text(doc, node_id, scale);
+    #[cfg(not(feature = "writing-mode"))]
+    let vertical = None;
 
     // The fragment's content box starts at its first line's block-start. Parley places later
     // lines relative to the layout origin, so shift the origin back by the first line's own
-    // block offset; the fragment height in the tree was measured the same way.
+    // block offset; the fragment height in the tree was measured the same way. A vertical
+    // flow's block axis is physical x (mirrored for `vertical-rl`), and Parley's block extent
+    // is the inline root's full text, so the fragment's first line sits at the page's content
+    // block-start after shifting by the full extent too.
     let first_line_top = f64::from(first_line.metrics().block_min_coord);
-    let device_origin = Vec2::new(
-        paper_origin.x + f64::from(content_left) * scale,
-        paper_origin.y + f64::from(content_top) * scale - first_line_top,
-    );
+    let device_origin = match vertical.as_ref() {
+        #[cfg(feature = "writing-mode")]
+        Some(vertical) => {
+            let content_left_device = paper_origin.x + f64::from(content_left) * scale;
+            let x = if vertical.block_axis_starts_at_right {
+                content_left_device
+                    + f64::from(content_block_width) * scale
+                    + first_line_top
+                    - f64::from(vertical.block_extent)
+            } else {
+                content_left_device - first_line_top
+            };
+            Vec2::new(x, paper_origin.y + f64::from(content_top) * scale)
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        Some(_) => unreachable!(),
+        None => Vec2::new(
+            paper_origin.x + f64::from(content_left) * scale,
+            paper_origin.y + f64::from(content_top) * scale - first_line_top,
+        ),
+    };
     #[cfg(debug_assertions)]
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
         eprintln!(
@@ -322,7 +353,7 @@ fn draw_lines(
         doc,
         transform,
         node_id,
-        None,
+        vertical.as_ref(),
     );
 
     // The highlight is drawn under the glyphs and only for the lines this fragment holds; a
@@ -335,7 +366,7 @@ fn draw_lines(
             &text_layout.layout,
             transform,
             range,
-            None,
+            vertical.as_ref(),
             lines.start as usize..lines.end as usize,
         );
     }

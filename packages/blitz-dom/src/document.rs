@@ -2890,9 +2890,34 @@ impl BaseDocument {
                                 .layout
                                 .get(lines.start as usize)
                                 .map_or(0.0, |line| line.metrics().block_min_coord / scale);
+                            // A fragment's lines are the layout's global ones: shift the point
+                            // by the first line's block offset. A vertical flow's block axis is
+                            // physical x (mirrored for `vertical-rl`) and its extent is the
+                            // inline root's full text block extent, not the fragment's.
+                            let (point_x, point_y) = match text.vertical_text {
+                                Some(vertical) => {
+                                    let local_x = x - content_x;
+                                    let content_width = (layout.size.width
+                                        - layout.border.left
+                                        - layout.border.right
+                                        - layout.padding.left
+                                        - layout.padding.right)
+                                        .max(0.0);
+                                    if vertical.block_axis_starts_at_right {
+                                        (
+                                            vertical.block_extent - first_top - content_width
+                                                + local_x,
+                                            y - content_y,
+                                        )
+                                    } else {
+                                        (first_top + local_x, y - content_y)
+                                    }
+                                }
+                                None => (x - content_x, y - content_y + first_top),
+                            };
                             if let Some(offset) = node.text_offset_at_point_in_lines(
-                                x - content_x,
-                                y - content_y + first_top,
+                                point_x,
+                                point_y,
                                 lines.start as usize,
                                 lines.end as usize,
                             ) {
