@@ -527,15 +527,16 @@ fn build_fragment(
                     }
                     let child_layout = child.unrounded_layout();
                     let top = child_layout.location.y;
-                    let Some(row) = rows
-                        .iter()
-                        .position(|(row_top, row_bottom)| {
-                            top >= *row_top - 0.5 && top <= *row_bottom + 0.5
-                        })
-                    else {
-                        continue;
-                    };
-                    if row < start_row || row >= end_row {
+                    let bottom = top + child_layout.size.height;
+                    // An item spanning rows belongs to every page a track it covers lands on;
+                    // the page clip shows its slice.
+                    let in_page = rows.iter().enumerate().any(|(row, (row_top, row_bottom))| {
+                        row >= start_row
+                            && row < end_row
+                            && top < *row_bottom - 0.5
+                            && bottom > *row_top + 0.5
+                    });
+                    if !in_page {
                         continue;
                     }
                     let child_offset = Point {

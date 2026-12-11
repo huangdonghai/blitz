@@ -5,41 +5,32 @@
 //! of overlapping item spans are the rows. The next page resumes at a row boundary and the
 //! fragment tree shifts the continuation so its first row sits at the top.
 
-use taffy::{BreakBetween, BreakToken, BreakTokenKind, Display, Fragmentainer};
+use taffy::{BreakBetween, BreakToken, BreakTokenKind, DetailedLayoutInfo, Fragmentainer};
 
 use crate::BaseDocument;
 
-/// The grid's rows, in the container's border-box coordinates: `(top, bottom)`.
+/// The grid's row tracks, in the container's border-box coordinates: `(top, bottom)`.
+///
+/// Taffy records the resolved track positions, which already carry the container's insets,
+/// gaps and content alignment. Using the tracks rather than the items' spans lets an item that
+/// spans several rows be sliced across the pages those rows occupy instead of merging them into
+/// one unbreakable band.
 pub(crate) fn grid_row_bands(
     doc: &BaseDocument,
     container: crate::NodeId,
 ) -> Option<Vec<(f32, f32)>> {
-    let children = doc.nodes[container].layout_children.borrow();
-    let children = children.as_ref()?;
-    let mut spans: Vec<(f32, f32)> = Vec::new();
-    for &child_id in children.iter() {
-        let child = &doc.nodes[child_id];
-        if child.taffy_display() == Display::None || child.is_out_of_flow() {
-            continue;
-        }
-        let layout = child.unrounded_layout();
-        if layout.size.height <= 0.0 {
-            continue;
-        }
-        spans.push((layout.location.y, layout.location.y + layout.size.height));
-    }
-    if spans.is_empty() {
+    let element = doc.nodes[container].element_data()?;
+    let DetailedLayoutInfo::Grid(info) = &element.detailed_layout_info else {
         return None;
-    }
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut rows: Vec<(f32, f32)> = Vec::new();
-    for (top, bottom) in spans {
-        match rows.last_mut() {
-            Some(last) if top < last.1 - 0.5 => last.1 = last.1.max(bottom),
-            _ => rows.push((top, bottom)),
-        }
-    }
-    Some(rows)
+    };
+    let bands: Vec<(f32, f32)> = info
+        .rows
+        .positions
+        .iter()
+        .filter(|line| line.end > line.start + 0.01)
+        .map(|line| (line.start, line.end))
+        .collect();
+    (!bands.is_empty()).then_some(bands)
 }
 
 /// Cut a laid-out grid into the rows that fit one fragmentainer.
