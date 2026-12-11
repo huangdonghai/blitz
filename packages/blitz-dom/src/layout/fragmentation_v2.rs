@@ -407,6 +407,42 @@ fn is_dom_ancestor(doc: &BaseDocument, ancestor: crate::NodeId, descendant: crat
     false
 }
 
+/// Append the root's out-of-flow boxes to a page fragment.
+///
+/// `position: fixed` boxes are laid out against every page's initial containing block, so they
+/// repeat. `position: absolute` boxes are placed once, on the first page; fragmenting an
+/// absolutely positioned box across the pages its content spans is not implemented yet.
+fn attach_root_out_of_flow(
+    doc: &BaseDocument,
+    root: crate::NodeId,
+    fragment: &mut Fragment,
+    page_index: usize,
+    line_starts: &HashMap<crate::NodeId, u32>,
+) {
+    let hoisted = doc.nodes[root].hoisted_children.borrow();
+    for &child_id in hoisted.iter() {
+        let child = &doc.nodes[child_id];
+        let fixed = child.taffy_position() == taffy::Position::Fixed;
+        if !fixed && page_index != 0 {
+            continue;
+        }
+        let layout = child.unrounded_layout();
+        let mut child_fragment = build_fragment(
+            doc,
+            child_id,
+            fragment.fragmentainer,
+            layout.location,
+            &layout,
+            None,
+            None,
+            line_starts,
+        );
+        child_fragment.flags.is_first = true;
+        child_fragment.flags.is_last = true;
+        fragment.children.push(child_fragment);
+    }
+}
+
 /// Whether the content that resumes at page `index` needs a blank page in front of it to land
 /// on the side of the spread its forced break asks for. Page 0 is a right page.
 fn blank_page_needed(side: BreakBetween, index: usize) -> bool {
@@ -453,12 +489,9 @@ impl BaseDocument {
             // right (even index), left (odd index); an empty page fills the wrong side.
             if let Some(token) = token {
                 if blank_page_needed(token.forced_break, page_index) {
-                    tree.push_page(Fragment::new(
-                        root,
-                        page_index as u32,
-                        Point::ZERO,
-                        Size::ZERO,
-                    ));
+                    let mut blank = Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO);
+                    attach_root_out_of_flow(self, root, &mut blank, page_index, &line_starts);
+                    tree.push_page(blank);
                     continue;
                 }
             }
@@ -497,6 +530,7 @@ impl BaseDocument {
                 &line_starts,
             );
             fragment.flags.is_first = content_page == 0;
+            attach_root_out_of_flow(&state, root, &mut fragment, page_index, &line_starts);
             tree.push_page(fragment);
             content_page += 1;
 
