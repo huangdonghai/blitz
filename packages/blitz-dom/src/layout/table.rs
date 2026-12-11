@@ -1346,9 +1346,6 @@ pub(crate) fn fragment_table(
     break_token: Option<taffy::BreakToken>,
 ) -> Option<(f32, Option<taffy::BreakToken>)> {
     let table_taffy = crate::taffy_node_id(table_node);
-    if full_height <= fragmentainer.block_size + 0.5 {
-        return None;
-    }
     let start_row = match break_token {
         Some(token) if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy => {
             token.child_index as usize
@@ -1358,6 +1355,52 @@ pub(crate) fn fragment_table(
     let row_count = table.rows.len();
     if start_row >= row_count {
         return None;
+    }
+
+    // A table that asks not to be broken inside and fits a whole page moves there instead of
+    // being sliced at the room left on this one. A table taller than a page has nowhere else
+    // to go and is sliced.
+    let table_avoids = doc.nodes[table_node].primary_styles().is_some_and(|styles| {
+        matches!(
+            styles.clone_break_inside(),
+            style::values::computed::BreakWithin::Avoid
+                | style::values::computed::BreakWithin::AvoidPage
+        )
+    });
+    let first_row_forced = start_row == 0
+        && table.rows.first().is_some_and(|row| {
+            doc.nodes[row.node_id].primary_styles().is_some_and(|styles| {
+                matches!(
+                    styles.clone_break_before(),
+                    style::values::computed::BreakBetween::Always
+                        | style::values::computed::BreakBetween::Page
+                        | style::values::computed::BreakBetween::Left
+                        | style::values::computed::BreakBetween::Right
+                        | style::values::computed::BreakBetween::Column
+                        | style::values::computed::BreakBetween::Region
+                )
+            })
+        });
+    let carry_to_next_page = !fragmentainer.is_first
+        && start_row == 0
+        && (first_row_forced
+            || (table_avoids
+                && full_height <= fragmentainer.full_block_size + 0.5
+                && full_height > fragmentainer.block_size + 0.5));
+    if carry_to_next_page {
+        return Some((
+            0.0,
+            Some(taffy::BreakToken {
+                kind: taffy::BreakTokenKind::Table,
+                node: table_taffy,
+                child_index: 0,
+                line_index: 0,
+                text_offset: 0,
+                consumed_block_size: 0.0,
+                forced_break: taffy::BreakBetween::Page,
+                page_name: None,
+            }),
+        ));
     }
 
     // The cell locations are relative to the table's border box and already carry the table's
@@ -1405,6 +1448,39 @@ pub(crate) fn fragment_table(
     } else {
         0.0
     };
+    // A forced break between rows is taken even when the next row would fit: the author asked
+    // for the page to end there (table-page-break-inside-avoid-5's `tr { break-before }`).
+    for row in (start_row + 1)..row_count {
+        let node = &doc.nodes[table.rows[row].node_id];
+        let forced = node.primary_styles().is_some_and(|styles| {
+            matches!(
+                styles.clone_break_before(),
+                style::values::computed::BreakBetween::Always
+                    | style::values::computed::BreakBetween::Page
+                    | style::values::computed::BreakBetween::Left
+                    | style::values::computed::BreakBetween::Right
+                    | style::values::computed::BreakBetween::Column
+                    | style::values::computed::BreakBetween::Region
+            )
+        });
+        if forced {
+            let cut = row_top[row];
+            let height = header_height + cut - row_top[start_row];
+            return Some((
+                height,
+                Some(taffy::BreakToken {
+                    kind: taffy::BreakTokenKind::Table,
+                    node: table_taffy,
+                    child_index: row as u32,
+                    line_index: 0,
+                    text_offset: 0,
+                    consumed_block_size: cut,
+                    forced_break: taffy::BreakBetween::Page,
+                    page_name: None,
+                }),
+            ));
+        }
+    }
     let content_depth = (fragmentainer.block_size - header_height).max(0.0);
     let mut end_row = start_row;
     while end_row < row_count {
