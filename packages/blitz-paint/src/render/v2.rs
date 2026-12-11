@@ -56,24 +56,31 @@ pub(crate) fn paint_page(
         return;
     }
 
-    let page_background = if fragment.flags.is_blank {
-        page_box.blank_background()
-    } else if let Some(name) = fragment.page_name {
-        page_box
-            .named_background(name)
-            .unwrap_or_else(|| page_box.background_for_page(page))
-    } else {
-        page_box.background_for_page(page)
-    };
-    background::draw_page_background(
-        scene,
-        &page_background.styles,
-        &page_background.images,
-        paper,
-        page_area,
-        visible,
-        scale,
-    );
+    // A document whose root has no principal box paints no page context, exactly as the v1
+    // painter's `root_has_principal_box` gate leaves the paper white.
+    let root_hidden = doc
+        .get_node(doc.root_element().id)
+        .is_some_and(|node| node.taffy_display() == taffy::Display::None);
+    if !root_hidden {
+        let page_background = if fragment.flags.is_blank {
+            page_box.blank_background()
+        } else if let Some(name) = fragment.page_name {
+            page_box
+                .named_background(name)
+                .unwrap_or_else(|| page_box.background_for_page(page))
+        } else {
+            page_box.background_for_page(page)
+        };
+        background::draw_page_background(
+            scene,
+            &page_background.styles,
+            &page_background.images,
+            paper,
+            page_area,
+            visible,
+            scale,
+        );
+    }
 
     // The page area is the fragmentainer. Clipping here, rather than at the break point, is what
     // lets a line's ink reach the edge of the space the page actually has.
