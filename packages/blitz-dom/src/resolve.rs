@@ -458,8 +458,27 @@ impl BaseDocument {
         if self.fragmentation_v2 && self.page_box.is_some() {
             #[cfg(feature = "writing-mode")]
             let horizontal = {
+                // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root
+                // stays horizontal; the page flow is the body's, so the fallback has to read
+                // it or v2 lays a vertical flow out along the wrong axis.
                 let root_id = self.root_element().id;
-                !self.nodes[root_id].writing_mode().is_vertical()
+                let root_mode = self.nodes[root_id].writing_mode();
+                let mode = if root_mode.is_vertical() {
+                    root_mode
+                } else {
+                    self.nodes[root_id]
+                        .children
+                        .iter()
+                        .find(|&&child| {
+                            self.nodes[child]
+                                .element_data()
+                                .is_some_and(|element| &*element.name.local == "body")
+                        })
+                        .map(|&body| self.nodes[body].writing_mode())
+                        .filter(|mode| mode.is_vertical())
+                        .unwrap_or(root_mode)
+                };
+                !mode.is_vertical()
             };
             #[cfg(not(feature = "writing-mode"))]
             let horizontal = true;
