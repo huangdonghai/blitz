@@ -401,10 +401,7 @@ fn build_fragment(
             }
 
             for cell in &table.cells {
-                if cell.caption
-                    || (cell.row as usize) < start_row
-                    || (cell.row as usize) >= end_row
-                {
+                if (cell.row as usize) < start_row || (cell.row as usize) >= end_row {
                     continue;
                 }
                 let child = &doc.nodes[cell.node_id];

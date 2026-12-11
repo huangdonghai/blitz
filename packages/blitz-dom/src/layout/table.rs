@@ -1407,9 +1407,6 @@ pub(crate) fn fragment_table(
     // insets. A row starts where its first cell starts.
     let mut row_top = vec![f32::INFINITY; row_count];
     for cell in &table.cells {
-        if cell.caption {
-            return None;
-        }
         if doc.nodes[cell.node_id]
             .attr(local_name!("rowspan"))
             .and_then(|value| value.trim().parse::<u16>().ok())
@@ -1484,10 +1481,17 @@ pub(crate) fn fragment_table(
     let content_depth = (fragmentainer.block_size - header_height).max(0.0);
     let mut end_row = start_row;
     while end_row < row_count {
-        let height = if start_row == 0 {
-            row_top[end_row]
+        // Fit the row's whole block extent, not only its top: the last row has no following
+        // top to stand in for its bottom.
+        let bottom = if end_row + 1 < row_count {
+            row_top[end_row + 1]
         } else {
-            row_top[end_row] - row_top[start_row]
+            full_height.max(row_top[end_row])
+        };
+        let height = if start_row == 0 {
+            bottom
+        } else {
+            bottom - row_top[start_row]
         };
         if height > content_depth + 0.5 && end_row > start_row {
             break;
