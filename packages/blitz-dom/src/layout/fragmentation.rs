@@ -667,6 +667,9 @@ pub struct PageBox {
     pub margin: Rect<f32>,
     /// Background contexts: first page, later right pages, later left pages, blank pages.
     pub backgrounds: [PageBackground; 4],
+    /// Background contexts of named pages (`@page <name>`), resolved on demand for the names the
+    /// fragment tree actually used. Keyed by the name's hash.
+    pub named_backgrounds: HashMap<u64, PageBackground>,
 }
 
 impl PageBox {
@@ -685,6 +688,11 @@ impl PageBox {
     /// The background context a blank page uses (`@page :blank`).
     pub fn blank_background(&self) -> &PageBackground {
         &self.backgrounds[3]
+    }
+
+    /// The background context of a named page, if one was resolved.
+    pub fn named_background(&self, name: u64) -> Option<&PageBackground> {
+        self.named_backgrounds.get(&name)
     }
 
     /// The page area: what the root box is laid out inside (CSS Page 3 §5.2).
@@ -1284,6 +1292,7 @@ fn page_box(doc: &BaseDocument) -> PageBox {
             PageBackground::new(left_background),
             PageBackground::new(blank_background),
         ],
+        named_backgrounds: HashMap::new(),
     };
     // A page inherits from the root element (CSS Page 3 §5.1.1), which is where a page rule's
     // `inherit` comes from — `page-margin-006-print` asks for the root's half-inch margin on every
@@ -1386,28 +1395,89 @@ fn page_box(doc: &BaseDocument) -> PageBox {
     page
 }
 
+impl BaseDocument {
+    /// Resolve the `@page <name>` background for every named page the fragment tree contains.
+    ///
+    /// The layout carries page names as hashes; the style wrapper remembers the atoms, so the
+    /// page sequence can match the named rules once the pages are known. Only backgrounds are
+    /// taken from a named page for now; the paper and margins are still the starting page's.
+    pub(crate) fn resolve_named_page_backgrounds(&mut self, names: &HashSet<u64>) {
+        let resolved = {
+            let Some(root_styles) = self.root_element().primary_styles() else {
+                return;
+            };
+            let guard = self.guard().read();
+            let guards = style::shared_lock::StylesheetGuards::same(&guard);
+            let parent_style = root_styles.as_ref();
+            let mut resolved = Vec::new();
+            for &hash in names {
+                if self
+                    .page_box
+                    .as_ref()
+                    .is_some_and(|page| page.named_backgrounds.contains_key(&hash))
+                {
+                    continue;
+                }
+                let Some(name) = stylo_taffy::page_name_for_hash(hash) else {
+                    continue;
+                };
+                let styles = cascade_page_styles(
+                    self,
+                    Some(parent_style),
+                    &guards,
+                    style::stylesheets::PagePseudoClassFlags::empty(),
+                    &Some(name),
+                );
+                resolved.push((hash, PageBackground::new(styles)));
+            }
+            resolved
+        };
+        if let Some(page) = self.page_box.as_mut() {
+            for (hash, background) in resolved {
+                page.named_backgrounds.insert(hash, background);
+            }
+        }
+    }
+}
+
 /// The name of the page the document starts on: the first box of its flow that asks for a page of
 /// its own, walking the flow in the order the page names are tracked in (`Planner::walk`).
 fn starting_page_name(doc: &BaseDocument) -> Option<style::Atom> {
-    page_name_in(doc, doc.root_element().id)
+    first_content_page_name(doc, doc.root_element().id, None).flatten()
 }
 
-fn page_name_in(doc: &BaseDocument, node_id: NodeId) -> Option<style::Atom> {
+/// The page name of the first content of the flow.
+///
+/// Only content names a page; a wrapper's `page` value applies to its descendants' content. The
+/// first content box decides the starting page's name, and a later box with another name forces
+/// a break, so this walk stops at the first content rather than returning the first named box.
+/// `Some(None)` means content was found on an unnamed page; `None` means no content at all.
+fn first_content_page_name(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    inherited: Option<style::Atom>,
+) -> Option<Option<style::Atom>> {
     let node = &doc.nodes[node_id];
-    if let Some(styles) = node.primary_styles() {
-        if let PageName::PageName(name) = styles.clone_page() {
-            return Some(name.0);
-        }
+    let own = node.primary_styles().and_then(|styles| match styles.clone_page() {
+        PageName::PageName(name) => Some(name.0),
+        PageName::Auto => None,
+    });
+    let used = own.or(inherited);
+    if node.flags.is_inline_root()
+        || node
+            .element_data()
+            .is_some_and(|element| is_replaced_element(&element.name.local))
+    {
+        return Some(used);
     }
     let children = node.layout_children.borrow();
     let children = children.as_ref()?;
-    for child in children.iter() {
-        let id = *child;
-        let child = &doc.nodes[id];
-        if child.taffy_display() == taffy::Display::None || child.is_out_of_flow() {
+    for &child in children.iter() {
+        let child_node = &doc.nodes[child];
+        if child_node.taffy_display() == taffy::Display::None || child_node.is_out_of_flow() {
             continue;
         }
-        if let Some(name) = page_name_in(doc, id) {
+        if let Some(name) = first_content_page_name(doc, child, used.clone()) {
             return Some(name);
         }
     }

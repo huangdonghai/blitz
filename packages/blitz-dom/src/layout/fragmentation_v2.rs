@@ -15,7 +15,7 @@
 // the probe use it. Remove this allowance when the page path starts producing a fragment tree.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use taffy::{
     AvailableSpace, BreakBetween, BreakToken, BreakTokenKind, Display, Fragmentainer, FragmentainerKind, Point,
@@ -70,6 +70,9 @@ pub struct Fragment {
     /// For an inline root, the lines of its text layout this fragment holds. `None` for a box
     /// whose content is boxes rather than lines.
     pub lines: Option<LineRange>,
+    /// The CSS page name the page's content is printed under, as a hash. Set on the page's root
+    /// fragment; `None` for an unnamed page.
+    pub page_name: Option<u64>,
     /// Where the next fragmentainer resumes this box, when its content did not end here.
     pub break_token: Option<BreakToken>,
     /// Fragments of this box's children, in paint order.
@@ -86,6 +89,7 @@ impl Fragment {
             size,
             flags: FragmentFlags::default(),
             lines: None,
+            page_name: None,
             break_token: None,
             children: Vec::new(),
         }
@@ -294,6 +298,7 @@ fn build_fragment(
         size: layout.size,
         flags: FragmentFlags::default(),
         lines: None,
+        page_name: None,
         break_token: token.filter(|token| token.node == taffy_node_id(node_id)),
         children: Vec::new(),
     };
@@ -836,13 +841,14 @@ impl BaseDocument {
                 width: AvailableSpace::Definite(area.width),
                 height: AvailableSpace::Definite(area.height),
             };
-            let (layout, next_token, _consumed) = taffy::compute_root_layout_fragmented(
-                &mut state,
-                root_taffy,
-                available_space,
-                fragmentainer,
-                token,
-            );
+            let (layout, next_token, _consumed, page_name) =
+                taffy::compute_root_layout_fragmented(
+                    &mut state,
+                    root_taffy,
+                    available_space,
+                    fragmentainer,
+                    token,
+                );
             let mut fragment = build_fragment(
                 &state,
                 root,
@@ -854,6 +860,7 @@ impl BaseDocument {
                 &line_starts,
             );
             fragment.flags.is_first = content_page == 0;
+            fragment.page_name = page_name;
             attach_root_out_of_flow(&state, root, &mut fragment, page_index, &line_starts);
             tree.push_page(fragment);
             content_page += 1;
@@ -875,6 +882,13 @@ impl BaseDocument {
             token = Some(next_token);
         }
 
+        let mut page_names = HashSet::new();
+        for page in tree.pages() {
+            if let Some(name) = page.page_name {
+                page_names.insert(name);
+            }
+        }
+        self.resolve_named_page_backgrounds(&page_names);
         expand_paged_multicol(self, root, &mut tree);
         self.fragment_tree = Some(tree);
         self.nodes[root].break_plan = None;

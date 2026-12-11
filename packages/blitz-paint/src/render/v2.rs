@@ -58,6 +58,10 @@ pub(crate) fn paint_page(
 
     let page_background = if fragment.flags.is_blank {
         page_box.blank_background()
+    } else if let Some(name) = fragment.page_name {
+        page_box
+            .named_background(name)
+            .unwrap_or_else(|| page_box.background_for_page(page))
     } else {
         page_box.background_for_page(page)
     };

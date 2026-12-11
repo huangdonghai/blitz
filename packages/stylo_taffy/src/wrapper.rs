@@ -72,6 +72,18 @@ fn page_name_hash(name: &str) -> u64 {
     hash
 }
 
+std::thread_local! {
+    /// Page names whose hash the layout has seen. A page sequence needs the atom back to match
+    /// `@page <name>` rules; the hash is all Taffy carries.
+    static PAGE_NAMES: std::cell::RefCell<std::collections::HashMap<u64, Atom>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The page name a [`page_name_hash`] stands for, if this thread has hashed it.
+pub fn page_name_for_hash(hash: u64) -> Option<Atom> {
+    PAGE_NAMES.with(|names| names.borrow().get(&hash).cloned())
+}
+
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
     /// The box's own `page` name, as a hash. `None` is `page: auto`.
     #[inline]
@@ -79,7 +91,13 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
         use style::values::computed::PageName;
         match self.style.clone_page() {
             PageName::Auto => None,
-            PageName::PageName(name) => Some(page_name_hash(name.0.as_ref())),
+            PageName::PageName(name) => {
+                let hash = page_name_hash(name.0.as_ref());
+                PAGE_NAMES.with(|names| {
+                    names.borrow_mut().insert(hash, name.0.clone());
+                });
+                Some(hash)
+            }
         }
     }
 
