@@ -244,11 +244,15 @@ fn draw_box(
         devtools: doc.devtools(),
         custom_widget_scene: None,
     };
+    // A CSS mask applies to the element's rendered group, so the box's own paint is drawn
+    // through the same isolation layer the v1 painter uses.
+    let mask_layer = cx.maybe_push_css_mask_layer(scene);
     cx.draw_background(scene);
     cx.draw_border(scene);
     cx.draw_image(scene);
     #[cfg(feature = "svg")]
     cx.draw_svg(scene);
+    cx.maybe_pop_css_mask_layer(scene, mask_layer);
 }
 
 /// Paint the lines of one inline-root fragment.
