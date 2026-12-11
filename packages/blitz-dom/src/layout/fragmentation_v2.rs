@@ -705,6 +705,49 @@ fn attach_root_out_of_flow(
     }
 }
 
+/// Attach the page's out-of-flow boxes with their fragment contexts.
+fn attach_root_out_of_flow_fragments(
+    state: &crate::layout::LayoutPassState<'_>,
+    root: crate::NodeId,
+    fragment: &mut Fragment,
+    page_index: usize,
+    line_starts: &HashMap<crate::NodeId, u32>,
+) {
+    let doc: &BaseDocument = state;
+    let hoisted = doc.nodes[root].hoisted_children.borrow();
+    for &child_id in hoisted.iter() {
+        let child = &doc.nodes[child_id];
+        let child_taffy = taffy_node_id(child_id);
+        let fixed = child.taffy_position() == taffy::Position::Fixed;
+        let incoming = state
+            .oof_fragment_tokens
+            .get(&child_taffy)
+            .and_then(|(_, token)| *token);
+        if !fixed && page_index != 0 && incoming.is_none() {
+            continue;
+        }
+        let outgoing = state
+            .oof_resume_tokens
+            .iter()
+            .find(|(node, _)| *node == child_taffy)
+            .map(|(_, token)| *token);
+        let layout = child.unrounded_layout();
+        let mut child_fragment = build_fragment(
+            doc,
+            child_id,
+            fragment.fragmentainer,
+            layout.location,
+            &layout,
+            incoming,
+            outgoing,
+            line_starts,
+        );
+        child_fragment.flags.is_first = incoming.is_none();
+        child_fragment.flags.is_last = outgoing.is_none();
+        fragment.children.push(child_fragment);
+    }
+}
+
 /// The page rows of a top-level multi-column container, and the depth of one row.
 ///
 /// A paged multicol lays its columns out in rows as deep as the page area; the page sequence
@@ -907,6 +950,7 @@ impl BaseDocument {
         let mut content_page = 0usize;
         let mut last_logical_layout: Option<taffy::Layout> = None;
         let mut vertical_flow = false;
+        let mut oof_tokens: HashMap<taffy::NodeId, taffy::BreakToken> = HashMap::new();
         for _ in 0..MAX_PAGES {
             let page_index = tree.page_count();
             // `break-before/after: left|right` asks for a side of the spread. Pages alternate
@@ -962,6 +1006,15 @@ impl BaseDocument {
                 width: AvailableSpace::Definite(area.width),
                 height: AvailableSpace::Definite(area.height),
             };
+            state.oof_page_fragment = Some(fragmentainer);
+            state.oof_fragment_tokens = oof_tokens
+                .iter()
+                .map(|(node, token)| {
+                    let mut continuation = fragmentainer;
+                    continuation.is_first = false;
+                    (*node, (continuation, Some(*token)))
+                })
+                .collect();
             let (logical_layout, next_token, _consumed, page_name) =
                 taffy::compute_root_layout_fragmented(
                     &mut state,
@@ -989,25 +1042,34 @@ impl BaseDocument {
             );
             fragment.flags.is_first = content_page == 0;
             fragment.page_name = page_name;
-            attach_root_out_of_flow(&state, root, &mut fragment, page_index, &line_starts);
+            attach_root_out_of_flow_fragments(&state, root, &mut fragment, page_index, &line_starts);
             tree.push_page(fragment);
             content_page += 1;
 
+            let next_oof = state.oof_resume_tokens.clone();
             line_starts.clear();
             if let Some(token) = next_token {
                 if token.kind == BreakTokenKind::Inline {
                     line_starts.insert(dom_node_id(token.node), token.line_index);
                 }
             }
+            for (node, token) in &next_oof {
+                if token.kind == BreakTokenKind::Inline {
+                    line_starts.insert(dom_node_id(*node), token.line_index);
+                }
+            }
+            let next_oof_map: HashMap<taffy::NodeId, taffy::BreakToken> =
+                next_oof.iter().copied().collect();
 
-            let Some(next_token) = next_token else {
+            if next_token.is_none() && next_oof_map.is_empty() {
                 break;
-            };
-            if token == Some(next_token) {
+            }
+            if token == next_token && oof_tokens == next_oof_map {
                 // The layout did not advance: stop rather than repeat the same fragment.
                 break;
             }
-            token = Some(next_token);
+            token = next_token;
+            oof_tokens = next_oof_map;
         }
 
         // A box that asked for more space than a page and could not be fragmented (an empty

@@ -112,6 +112,8 @@ pub(crate) struct LayoutPassState<'doc> {
         std::collections::HashMap<taffy::NodeId, (taffy::Fragmentainer, Option<taffy::BreakToken>)>,
     /// Tokens the page's out-of-flow boxes resume at on the next page.
     pub(crate) oof_resume_tokens: Vec<(taffy::NodeId, taffy::BreakToken)>,
+    /// The page's fragmentainer for an out-of-flow box that starts on it.
+    pub(crate) oof_page_fragment: Option<taffy::Fragmentainer>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -166,6 +168,7 @@ impl<'doc> LayoutPassState<'doc> {
             orthogonal_percent_basis: None,
             oof_fragment_tokens: std::collections::HashMap::new(),
             oof_resume_tokens: Vec::new(),
+            oof_page_fragment: None,
         }
     }
 }
@@ -817,7 +820,13 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         &self,
         node_id: NodeId,
     ) -> Option<(taffy::Fragmentainer, Option<taffy::BreakToken>)> {
-        self.oof_fragment_tokens.get(&node_id).copied()
+        if let Some(context) = self.oof_fragment_tokens.get(&node_id) {
+            return Some(*context);
+        }
+        if self.node_from_id(node_id).taffy_position() == taffy::Position::Fixed {
+            return None;
+        }
+        self.oof_page_fragment.map(|fragmentainer| (fragmentainer, None))
     }
 
     fn record_oof_fragment_token(&mut self, node_id: NodeId, token: taffy::BreakToken) {
