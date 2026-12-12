@@ -2066,6 +2066,13 @@ impl BaseDocument {
             x: f32,
             y: f32,
         ) -> Option<&'a crate::Fragment> {
+            // A clipped placement shows only inside its band: a box drawn into two columns must
+            // only be found in the one the point falls in.
+            if let Some(clip) = fragment.clip
+                && (x < clip.left || y < clip.top || x > clip.right || y > clip.bottom)
+            {
+                return None;
+            }
             if x < fragment.offset.x
                 || y < fragment.offset.y
                 || x > fragment.offset.x + fragment.size.width
@@ -2900,6 +2907,13 @@ impl BaseDocument {
             x: f32,
             y: f32,
         ) -> Option<(NodeId, usize)> {
+            // A placement is only on screen inside its band; the lines it holds where another
+            // column shows them belong to that column's placement.
+            if let Some(clip) = fragment.clip
+                && (x < clip.left || y < clip.top || x > clip.right || y > clip.bottom)
+            {
+                return None;
+            }
             if let Some(lines) = fragment.lines {
                 let inside = x >= fragment.offset.x - 1.0
                     && x <= fragment.offset.x + fragment.size.width + 1.0

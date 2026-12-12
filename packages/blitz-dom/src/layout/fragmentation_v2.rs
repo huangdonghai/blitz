@@ -19,10 +19,11 @@ use std::collections::{HashMap, HashSet};
 
 use taffy::{
     AvailableSpace, BreakBetween, BreakToken, BreakTokenKind, Display, Fragmentainer, FragmentainerKind, Point,
-    Size,
+    Rect, Size,
 };
 
 use crate::layout::LayoutPassState;
+use super::fragmentation::FlowAxis;
 use crate::{BaseDocument, NodeId, dom_node_id, taffy_node_id};
 
 /// What a fragment is, when the plain geometry does not say enough.
@@ -43,6 +44,10 @@ pub struct FragmentFlags {
     pub has_ink_overflow: bool,
     /// A page fragment inserted to satisfy `break-before/after: left|right`; it has no content.
     pub is_blank: bool,
+    /// This fragment paints only its lines and children. The box itself is painted by another
+    /// fragment of the same node: a multi-column container draws its background once, while each
+    /// column's slice of its text is a placement of its own.
+    pub content_only: bool,
 }
 
 /// The lines of an inline formatting context that one fragment holds.
@@ -75,6 +80,16 @@ pub struct Fragment {
     pub page_name: Option<u64>,
     /// Where the next fragmentainer resumes this box, when its content did not end here.
     pub break_token: Option<BreakToken>,
+    /// The page-local rectangle this fragment's subtree paints inside, in CSS pixels. `None`
+    /// means the whole page area. A multi-column container gives each column (or spanning run)
+    /// its own placement, clipped to the band it was placed in; hit testing prunes a fragment
+    /// whose clip does not hold the point, so a box drawn into two columns is only found where
+    /// the reader can see it.
+    pub clip: Option<Rect<f32>>,
+    /// Column rules this fragment paints, page-local, in CSS pixels. Only a multi-column
+    /// container's fragment carries them; the rules span the columns of the row this fragment
+    /// holds, including columns the content did not reach.
+    pub column_rules: Vec<Rect<f32>>,
     /// Fragments of this box's children, in paint order.
     pub children: Vec<Fragment>,
     /// Margin-note anchors this fragment's lines carry, in document order. The page driver
@@ -94,6 +109,8 @@ impl Fragment {
             lines: None,
             page_name: None,
             break_token: None,
+            clip: None,
+            column_rules: Vec::new(),
             children: Vec::new(),
             margin_anchors: Vec::new(),
         }
@@ -291,6 +308,24 @@ fn build_fragment(
     line_starts: &HashMap<crate::NodeId, u32>,
 ) -> Fragment {
     let node = &doc.nodes[node_id];
+    // A multi-column container is one box whose flow was laid out continuously and cut into
+    // columns afterwards. Its fragment carries the placement of each column (or spanning run)
+    // of the row this page holds; the flow's own children are placed into those bands here.
+    if node.is_multicol_box()
+        && let Some(plan) = node.break_plan.as_deref()
+        && plan.axis == FlowAxis::Y
+    {
+        return build_multicol_fragment(
+            doc,
+            node_id,
+            fragmentainer,
+            offset,
+            layout,
+            incoming_token,
+            token,
+            line_starts,
+        );
+    }
     // Whether this page continues a fragment the previous page started. A box that merely
     // produces a token for the next page is still first on this one.
     let continued = incoming_token
@@ -304,6 +339,8 @@ fn build_fragment(
         lines: None,
         page_name: None,
         break_token: token.filter(|token| token.node == taffy_node_id(node_id)),
+        clip: None,
+        column_rules: Vec::new(),
         children: Vec::new(),
         margin_anchors: Vec::new(),
     };
@@ -771,6 +808,221 @@ fn build_fragment(
     fragment
 }
 
+/// Build a multi-column container's fragment from its break plan.
+///
+/// The container's flow was laid out once, continuously, and the plan's bands say where each
+/// column (or spanning run) slice of that flow sits. An inline root in the container gets one
+/// placement per band holding only the lines that belong to it; the container's box is painted
+/// once, by the fragment this function returns. Each placement is clipped to its band, so paint
+/// and hit testing see a box only where its column shows it.
+fn build_multicol_fragment(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    layout: &taffy::Layout,
+    incoming_token: Option<BreakToken>,
+    token: Option<BreakToken>,
+    line_starts: &HashMap<crate::NodeId, u32>,
+) -> Fragment {
+    let node = &doc.nodes[node_id];
+    let plan = node
+        .break_plan
+        .as_deref()
+        .expect("a multi-column fragment is built from its plan");
+    // A paged container's plan cuts its flow into page rows; the page driver hands the row it
+    // resumed at through the token, and the row's content belongs at the top of this page. A
+    // container inside another column has one row and stacks its bands continuously.
+    let paged = plan.page_depth.is_some() && plan.page_rows > 0;
+    let last_row = plan.page_rows.saturating_sub(1) as u32;
+    let node_taffy = taffy_node_id(node_id);
+    let column_token = |token: BreakToken| {
+        token.kind == BreakTokenKind::Column && token.node == node_taffy
+    };
+    let row = if paged {
+        incoming_token
+            .filter(|token| column_token(*token))
+            .map_or(0, |token| token.child_index.min(last_row))
+    } else {
+        0
+    };
+    let stride = plan
+        .page_stride
+        .unwrap_or_else(|| plan.page_depth.unwrap_or(0.0));
+    let row_shift = if paged { row as f32 * stride } else { 0.0 };
+
+    let mut fragment = Fragment {
+        node: node_id,
+        fragmentainer,
+        offset,
+        size: layout.size,
+        flags: FragmentFlags::default(),
+        lines: None,
+        page_name: None,
+        break_token: token.filter(|token| column_token(*token)),
+        clip: None,
+        column_rules: Vec::new(),
+        children: Vec::new(),
+        margin_anchors: Vec::new(),
+    };
+    // `box-decoration-break: slice` draws the container's own start edge on its first fragment
+    // and its end edge on the last, exactly as it does for any box cut across pages.
+    fragment.flags.is_first = !paged || row == 0;
+    fragment.flags.is_last = !paged || row >= last_row;
+
+    // The column rules of this row, shifted onto the page it fragments.
+    for rule in plan.rules.iter().filter(|rule| !paged || rule.row == row) {
+        fragment.column_rules.push(Rect {
+            left: offset.x + rule.left,
+            top: offset.y + rule.top - row_shift,
+            right: offset.x + rule.right,
+            bottom: offset.y + rule.top + rule.depth - row_shift,
+        });
+    }
+
+    // The container's own lines, when it is an inline root. Parley measured every line from the
+    // content box; a band holds the lines whose block top falls inside its flow slice.
+    let text = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref());
+    let line_starts_css = text.map(|text| {
+        let scale = text.layout.scale();
+        text.line_block_starts()
+            .into_iter()
+            .map(|start| start / scale)
+            .collect::<Vec<f32>>()
+    });
+    let line_count = line_starts_css.as_ref().map_or(0, Vec::len) as u32;
+    let insets_top = layout.border.top + layout.padding.top;
+    let children: Vec<crate::NodeId> = node
+        .layout_children
+        .borrow()
+        .as_ref()
+        .map(|children| children.to_vec())
+        .unwrap_or_default();
+
+    for band in plan.bands.iter().filter(|band| !paged || band.row == row) {
+        let rect = plan.fragment_rect(band);
+        let clip = Rect {
+            left: offset.x + rect.left,
+            top: offset.y + rect.top - row_shift,
+            right: offset.x + rect.right,
+            bottom: offset.y + rect.bottom - row_shift,
+        };
+        let translate = plan.translate(band);
+        let band_depth = (band.end - band.start).max(0.0);
+
+        // The lines this band holds: a line belongs to the band whose flow slice its top falls
+        // in. A line taller than the band is still drawn whole; the clip shaves what overflows.
+        let mut line_range = None;
+        let mut first_line = 0.0;
+        if let Some(starts) = line_starts_css.as_ref() {
+            let mut start_index = None;
+            let mut end_index = 0u32;
+            for (index, start) in starts.iter().enumerate() {
+                let top = insets_top + start;
+                if top >= band.start - 0.5 && top < band.end - 0.5 {
+                    if start_index.is_none() {
+                        start_index = Some(index as u32);
+                        first_line = *start;
+                    }
+                    end_index = index as u32 + 1;
+                }
+            }
+            line_range = start_index.map(|start| LineRange {
+                start,
+                end: end_index,
+            });
+        }
+
+        let mut placement = Fragment::new(
+            node_id,
+            fragmentainer,
+            Point {
+                x: offset.x + translate.x,
+                y: offset.y + translate.y - row_shift + first_line,
+            },
+            Size {
+                width: band.cross,
+                height: (band_depth - first_line).max(0.0),
+            },
+        );
+        // The container's background and border are painted by the fragment above; this is the
+        // band's slice of its content.
+        placement.flags.content_only = true;
+        placement.clip = Some(clip);
+        placement.lines = line_range;
+        if let Some(range) = line_range {
+            placement.flags.is_first = range.start == 0;
+            placement.flags.is_last = range.end >= line_count;
+            if let Some(text) = text {
+                placement.margin_anchors = text.margin_anchors.clone();
+            }
+        }
+
+        // Only the boxes the band's flow slice reaches become placements of this band; the rest
+        // of the flow is drawn in the band that holds it.
+        for &child_id in &children {
+            let child = &doc.nodes[child_id];
+            if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                continue;
+            }
+            let child_layout = child.unrounded_layout();
+            let top = child_layout.location.y;
+            let bottom = top + child_layout.size.height;
+            if bottom <= band.start + 0.5 || top >= band.end - 0.5 {
+                continue;
+            }
+            let child_offset = Point {
+                x: offset.x + child_layout.location.x + translate.x,
+                y: offset.y + child_layout.location.y + translate.y - row_shift,
+            };
+            placement.children.push(build_fragment(
+                doc,
+                child_id,
+                fragmentainer,
+                child_offset,
+                &child_layout,
+                None,
+                None,
+                line_starts,
+            ));
+        }
+        if line_range.is_some() || !placement.children.is_empty() {
+            fragment.children.push(placement);
+        }
+    }
+
+    // Out-of-flow boxes positioned against the container as a whole are placed once, where
+    // layout put them, not once per band.
+    let hoisted: Vec<crate::NodeId> = node
+        .hoisted_children
+        .borrow()
+        .iter()
+        .copied()
+        .collect();
+    for child_id in hoisted {
+        let child = &doc.nodes[child_id];
+        let child_layout = child.unrounded_layout();
+        let child_offset = Point {
+            x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
+            y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
+        };
+        fragment.children.push(build_fragment(
+            doc,
+            child_id,
+            fragmentainer,
+            child_offset,
+            &child_layout,
+            None,
+            None,
+            line_starts,
+        ));
+    }
+
+    fragment
+}
+
 /// Whether `ancestor` is `descendant` or one of its DOM ancestors.
 fn is_dom_ancestor(doc: &BaseDocument, ancestor: crate::NodeId, descendant: crate::NodeId) -> bool {
     let mut current = Some(descendant);
@@ -866,136 +1118,12 @@ fn attach_root_out_of_flow_fragments(
     }
 }
 
-/// The page rows of a top-level multi-column container, and the depth of one row.
-///
-/// A paged multicol lays its columns out in rows as deep as the page area; the page sequence
-/// anchors its pages on those rows rather than on the container's position on the paper.
-fn paged_multicol_rows(doc: &BaseDocument, root: crate::NodeId) -> Option<(usize, f32)> {
-    // Descend through wrappers that hold a single flow child (html -> body -> the container),
-    // ignoring whitespace-only text. A container with other content before it is not anchored:
-    // its rows would not line up with the paper.
-    let mut current = root;
-    loop {
-        let children = doc.nodes[current].layout_children.borrow();
-        let children = children.as_ref()?;
-        let mut next = None;
-        for &child_id in children.iter() {
-            let child = &doc.nodes[child_id];
-            if child.taffy_display() == Display::None || child.is_out_of_flow() {
-                continue;
-            }
-            if child.text_content().trim().is_empty()
-                && (child.element_data().is_none() || child.is_anonymous())
-            {
-                continue;
-            }
-            if next.is_some() {
-                return None;
-            }
-            next = Some(child_id);
-        }
-        let child_id = next?;
-        let node = &doc.nodes[child_id];
-        if let Some(plan) = node.break_plan.as_deref()
-            && let Some(depth) = plan.page_depth
-        {
-            if depth <= 1.0 {
-                return None;
-            }
-            // The layout already counted its page rows; the distance between two rows on
-            // the paper is the stride, which is larger than the column depth by the root
-            // margin a page repeats.
-            let rows = plan.page_rows;
-            let stride = plan.page_stride.unwrap_or(depth);
-            // A malformed row count must not expand into an unbounded page sequence.
-            const MAX_PAGE_ROWS: usize = 512;
-            return (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, stride));
-        }
-        current = child_id;
-    }
-}
-
 /// Move a fragment and its subtree up by `dy`, placing it in `page`.
 fn shift_fragment(fragment: &mut Fragment, dy: f32, page: u32) {
     fragment.offset.y += dy;
     fragment.fragmentainer = page;
     for child in &mut fragment.children {
         shift_fragment(child, dy, page);
-    }
-}
-
-/// Turn one laid-out page row of a top-level multicol into the page sequence.
-///
-/// The multicol layout has already placed every column; each page row is the same page fragment
-/// shifted up by its row depth, clipped by that page's area. Only a single-page document whose
-/// first in-flow child is the multicol container takes this path for now.
-fn expand_paged_multicol(doc: &BaseDocument, root: crate::NodeId, tree: &mut FragmentTree) {
-    if tree.page_count() != 1 {
-        return;
-    }
-    let Some((rows, depth)) = paged_multicol_rows(doc, root) else {
-        return;
-    };
-    let Some(base) = tree.page(0).cloned() else {
-        return;
-    };
-    if let Some(page) = tree.page_mut(0) {
-        clip_line_ranges(doc, page, 0.0, depth);
-    }
-    for k in 1..rows {
-        let mut page = base.clone();
-        shift_fragment(&mut page, -(k as f32 * depth), k as u32);
-        clip_line_ranges(doc, &mut page, k as f32 * depth, depth);
-        tree.push_page(page);
-    }
-}
-
-/// A cloned page row only holds the lines its own fragmentainer shows.
-///
-/// The clone shifts every box by one fragmentainer, but a fragment's `lines` range still names
-/// the lines of the whole continuous layout: every row would claim every line, which selection
-/// and hit testing read as duplicate text. Keep the lines whose block extent reaches the row.
-fn clip_line_ranges(
-    doc: &BaseDocument,
-    fragment: &mut Fragment,
-    row_offset: f32,
-    row_depth: f32,
-) {
-    if let Some(range) = fragment.lines {
-        if let Some(node) = doc.get_node(fragment.node) {
-            if let Some(text) = node
-                .element_data()
-                .and_then(|element| element.inline_layout_data.as_ref())
-            {
-                let scale = text.layout.scale();
-                let layout = node.unrounded_layout();
-                let inset = layout.border.top + layout.padding.top;
-                let starts = text.line_block_starts();
-                let mut first = None;
-                let mut end = range.start;
-                for index in range.start..range.end {
-                    let Some(start) = starts.get(index as usize).copied() else {
-                        continue;
-                    };
-                    let top = fragment.offset.y
-                        + row_offset
-                        + inset
-                        + start / scale;
-                    let line_height = starts
-                        .get(index as usize + 1)
-                        .map_or(0.0, |next| (next - start).max(0.0) / scale);
-                    let bottom = top + line_height.max(0.0);
-                    if bottom > row_offset - 0.5 && top < row_offset + row_depth - 0.5 {
-                        first.get_or_insert(index);
-                        end = index + 1;
-                    }
-                }
-                fragment.lines = first.map(|start| LineRange { start, end });
-            }
-        }
-    }
-    for child in &mut fragment.children {
-        clip_line_ranges(doc, child, row_offset, row_depth);
     }
 }
 
@@ -1039,6 +1167,8 @@ fn build_fragment_windowed(
         lines: None,
         page_name: None,
         break_token: None,
+        clip: None,
+        column_rules: Vec::new(),
         children: Vec::new(),
         margin_anchors: Vec::new(),
     };
@@ -1401,7 +1531,6 @@ impl BaseDocument {
             }
         }
         self.resolve_named_page_backgrounds(&page_names);
-        expand_paged_multicol(self, root, &mut tree);
         self.fragment_tree = Some(tree);
         self.nodes[root].break_plan = None;
     }

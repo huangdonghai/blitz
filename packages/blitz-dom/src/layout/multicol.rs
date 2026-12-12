@@ -10,10 +10,17 @@
 //! balancing happens here, during layout: `column-fill: balance` asks for the shortest column
 //! that still holds the content in the number of columns asked for, and that height is the
 //! container's used height.
+//!
+//! In a page sequence ([`taffy::FragmentainerKind::Page`]) the container is fragmented one page
+//! row per page: the flow is cut into rows as deep as the page area, and each page lays the
+//! container out again and returns a [`taffy::BreakTokenKind::Column`] token naming the next
+//! row. Inside another column ([`taffy::FragmentainerKind::Column`]) there is no page row of its
+//! own: its runs stack continuously in the parent column and are cut with it.
 
 use taffy::{
-    AvailableSpace, BlockContext, CoreStyle as _, LayoutInput, LayoutOutput, NodeId, Rect,
-    ResolveOrZero as _, Size, compute_block_layout,
+    AvailableSpace, BlockContext, BreakBetween, BreakToken, BreakTokenKind, CoreStyle as _,
+    Fragmentainer, FragmentainerKind, LayoutInput, LayoutOutput, NodeId, Rect, ResolveOrZero as _,
+    Size, compute_block_layout,
 };
 use thin_vec::ThinVec;
 
@@ -26,7 +33,8 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use super::LayoutPassState;
 use super::fragmentation::{
-    Band, BreakPlan, CloneSpan, Edge, FlowAxis, Rank, Unit, cut_bands, edges_of, is_multicol,
+    Band, BreakPlan, CloneSpan, ColumnRule, Edge, FlowAxis, Rank, Unit, cut_bands, edges_of,
+    is_multicol,
 };
 use super::resolve_calc_value;
 use crate::{dom_node_id, taffy_node_id};
@@ -180,6 +188,15 @@ impl LayoutPassState<'_> {
     ) -> LayoutOutput {
         let dom_id = dom_node_id(node_id);
         let parent_width = inputs.parent_size.width.unwrap_or(0.0).max(0.0);
+        // Which fragmentainer sequence this container is laid out in. A page sequence fragments
+        // the container by page rows; a column sequence is a multi-column container that is
+        // itself inside a column, whose runs stack continuously inside the parent column.
+        let column_context = inputs
+            .fragmentainer
+            .is_some_and(|fragmentainer| fragmentainer.kind == FragmentainerKind::Column);
+        let page_context = inputs
+            .fragmentainer
+            .is_some_and(|fragmentainer| fragmentainer.kind == FragmentainerKind::Page);
         // Whether the container was measured under a width that is known. An intrinsic query — the
         // max-content or min-content measure a flex row, a float or a shrink-to-fit box asks with —
         // is not, and reading it as the parent's width collapses the box: a flex item with
@@ -273,24 +290,34 @@ impl LayoutPassState<'_> {
             let definite = outer.map(|size| (size - block_insets).max(0.0));
             // In print, a multicol container is fragmented inside the page area. Preserve that
             // block-size as the depth of each column so a row of columns belongs to one page.
-            let page_depth = self.page_box.as_ref().map(|page| {
-                let area = page.area();
-                let available = match inputs.available_space.height {
-                    AvailableSpace::Definite(height) => height,
-                    _ if vertical => area.width,
-                    _ => area.height,
-                };
-                (available - block_insets).max(1.0)
-            });
+            // Inside another column the container is not the one the page fragments: its runs
+            // stack in the parent column and are cut with it, so it has no page rows of its own.
+            let page_depth = self
+                .page_box
+                .as_ref()
+                .filter(|_| !column_context)
+                .map(|page| {
+                    let area = page.area();
+                    let available = match inputs.available_space.height {
+                        AvailableSpace::Definite(height) => height,
+                        _ if vertical => area.width,
+                        _ => area.height,
+                    };
+                    (available - block_insets).max(1.0)
+                });
             // Page rows advance by the paper's block size, not by the column height: the
             // root margin a page repeats sits between the rows.
-            let page_stride = self.page_box.as_ref().map(|page| {
-                if vertical {
-                    page.size.width
-                } else {
-                    page.size.height
-                }
-            });
+            let page_stride = self
+                .page_box
+                .as_ref()
+                .filter(|_| !column_context)
+                .map(|page| {
+                    if vertical {
+                        page.size.width
+                    } else {
+                        page.size.height
+                    }
+                });
             (
                 columns,
                 insets,
@@ -324,6 +351,25 @@ impl LayoutPassState<'_> {
             columns.width = (content_width - columns.gap * (used as f32 - 1.0)) / used as f32;
             columns.count = used;
         }
+        // The container's flow is laid out once, continuously: the bands below cut it into
+        // columns afterwards, so the flow must not stop at a fragmentainer edge. It still carries
+        // the fragmentainer sequence it belongs to, because a multi-column container nested in
+        // this flow has to know whether it is inside a column sequence (its runs stack in the
+        // parent column) or a page sequence (it is fragmented into page rows of its own).
+        let flow_fragmentainer = inputs.fragmentainer.map(|parent| Fragmentainer {
+            index: parent.index,
+            kind: FragmentainerKind::Column,
+            block_offset: 0.0,
+            // Larger than any flow this pass will see; the bands do the cutting.
+            block_size: 1.0e7,
+            full_block_size: if parent.kind == FragmentainerKind::Column {
+                parent.full_block_size
+            } else {
+                page_depth.unwrap_or(parent.full_block_size)
+            },
+            is_first: true,
+            is_last: false,
+        });
         if definite_width.is_none() {
             // Measured intrinsically, the container is one column of that measure (CSS Multicol 1
             // §5): ask the flow what it needs at the incoming constraint, give every column that
@@ -338,6 +384,8 @@ impl LayoutPassState<'_> {
                     width: inputs.available_space.width,
                     height: inputs.available_space.height,
                 },
+                fragmentainer: flow_fragmentainer,
+                break_token: None,
                 ..inputs
             };
             let measured = if inline_root {
@@ -362,6 +410,8 @@ impl LayoutPassState<'_> {
                     None => AvailableSpace::MaxContent,
                 },
             },
+            fragmentainer: flow_fragmentainer,
+            break_token: None,
             ..inputs
         };
         // A multi-column container starts a new block formatting context, so the parent's
@@ -437,9 +487,9 @@ impl LayoutPassState<'_> {
         // shortest columns that hold the flow, and Chrome measures a 300px flow in a 200px-tall
         // two-column box as two columns of 150px — the container keeps its own 200px box. Filling
         // sequentially (`column-fill: auto`) instead fills the height the author gave.
-        let (bands, height, page_rows) = if spanned {
+        let (bands, height, page_rows, rules) = if spanned {
             let segments = self.segments(dom_id, content_width);
-            let (bands, height) = self.spanner_bands(
+            let (bands, height, rules, page_rows) = self.spanner_bands(
                 &segments,
                 &edges,
                 &units,
@@ -452,7 +502,7 @@ impl LayoutPassState<'_> {
                 page_depth,
                 page_stride,
             );
-            (bands, height, 1)
+            (bands, height, page_rows, rules)
         } else {
             let height = match column_limit {
                 Some(limit) if columns.sequential => limit,
@@ -487,6 +537,7 @@ impl LayoutPassState<'_> {
                         } else {
                             (0, index)
                         };
+                        band.row = row as u32;
                         let row_step = page_stride.unwrap_or(page_depth.unwrap_or(0.0));
                         let page_offset = row_step * row as f32;
                         band.origin = if vertical {
@@ -515,7 +566,29 @@ impl LayoutPassState<'_> {
                         band
                     })
                     .collect();
-            (bands, height, page_rows)
+            // The rules are a property of the column box, not of the content that reached it:
+            // a declared column with nothing in it still has a gutter to its left. A balanced
+            // container rules to its balanced height, a paged one to its page row.
+            let mut rules = Vec::new();
+            if columns.count > 1 && columns.gap > 0.0 {
+                let stride = columns.width + columns.gap;
+                let rule_depth = definite.unwrap_or(height);
+                let rows = if page_depth.is_some() { page_rows } else { 1 };
+                for row in 0..rows {
+                    let top = insets.top + row as f32 * page_stride.unwrap_or(0.0);
+                    for slot in 1..columns.count {
+                        let right = insets.left + slot as f32 * stride;
+                        rules.push(ColumnRule {
+                            row: row as u32,
+                            left: right - columns.gap,
+                            right,
+                            top,
+                            depth: rule_depth,
+                        });
+                    }
+                }
+            }
+            (bands, height, page_rows, rules)
         };
 
         record_table_fragments(&*self, dom_id, &bands, axis);
@@ -523,7 +596,7 @@ impl LayoutPassState<'_> {
         #[cfg(debug_assertions)]
         if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
             eprintln!(
-                "multicol: count {} width {:.1} gap {:.1} definite {:?} flow {flow_height:.1}..{flow_end:.1} edges {} sequential {} spanner {} height {height:.1}",
+                "multicol: count {} width {:.1} gap {:.1} definite {:?} flow {flow_height:.1}..{flow_end:.1} edges {} sequential {} spanner {} height {height:.1} page_depth {page_depth:?} stride {page_stride:?} page_ctx {page_context} col_ctx {column_context} rows {page_rows}",
                 columns.count,
                 columns.width,
                 columns.gap,
@@ -581,12 +654,61 @@ impl LayoutPassState<'_> {
         } else {
             used
         };
-        // A paged multicol container has one row of columns per page. Its own
-        // block size spans those page rows so the outer page planner can emit
-        // the matching number of pages.
-        let output_block_depth = match (page_depth, spanned) {
-            (Some(depth), false) => page_rows as f32 * depth,
-            _ => definite.unwrap_or(height),
+        // A page fragments the container one page row per page: this fragment holds row
+        // `current_row` and names the row the next page resumes at. The container is laid out
+        // again for every page it reaches, so the flow above is measured once per page — the
+        // bands are the same on every page, and only the row this fragment draws changes.
+        let page_fragments = page_context && page_depth.is_some() && page_rows > 0 && !vertical;
+        let current_row = if page_fragments {
+            inputs
+                .break_token
+                .filter(|token| {
+                    token.kind == BreakTokenKind::Column && token.node == node_id
+                })
+                .map_or(0, |token| {
+                    token.child_index.min(page_rows.saturating_sub(1) as u32)
+                })
+        } else {
+            0
+        };
+        let last_row = page_rows.saturating_sub(1) as u32;
+        // How deep the row's columns are. Every row but the last fills its fragmentainer; the
+        // last one is as deep as the content that reached it, so the flow after the container
+        // starts right below it instead of a whole row further down.
+        let row_content_depth = |row: u32| -> f32 {
+            if row < last_row {
+                page_depth.unwrap_or(0.0)
+            } else {
+                definite.unwrap_or_else(|| {
+                    bands
+                        .iter()
+                        .filter(|band| band.row == row)
+                        .map(|band| (band.content_end - band.start).max(0.0))
+                        .fold(0.0, f32::max)
+                })
+            }
+        };
+        let (output_block_depth, output_height, break_token) = if page_fragments {
+            let content = row_content_depth(current_row);
+            let top = if current_row == 0 { insets.top } else { 0.0 };
+            let bottom = if current_row == last_row { insets.bottom } else { 0.0 };
+            let token = (current_row < last_row).then_some(BreakToken {
+                kind: BreakTokenKind::Column,
+                node: node_id,
+                child_index: current_row + 1,
+                line_index: 0,
+                text_offset: 0,
+                consumed_block_size: content,
+                forced_break: BreakBetween::Auto,
+                page_name: inputs.running_page_name.flatten().or(inputs.page_name),
+            });
+            (content, content + top + bottom, token)
+        } else {
+            let depth = match (page_depth, spanned) {
+                (Some(depth), false) => page_rows as f32 * depth,
+                _ => definite.unwrap_or(height),
+            };
+            (depth, depth + insets.top + insets.bottom, None)
         };
 
         // A box of definite width that balanced into fewer columns than it named has to be measured
@@ -626,8 +748,15 @@ impl LayoutPassState<'_> {
         }
 
         // A paged container laid its columns out one page row per sheet; the rows, and so the
-        // sheets, start at the container's own block-start content edge.
-        let page_rows_depth = page_depth.filter(|_| !spanned);
+        // sheets, start at the container's own block-start content edge. The v2 page driver
+        // fragments by the row grid; the v1 page plan anchors its own pages on the container's
+        // rows (but never on a spanning container) and keeps the plan it has always built.
+        let plan_page_depth = if page_context {
+            page_depth
+        } else {
+            page_depth.filter(|_| !spanned)
+        };
+        let plan_page_rows = if plan_page_depth.is_some() { page_rows } else { 0 };
         self.nodes[dom_id].break_plan = Some(Box::new(BreakPlan {
             axis,
             stride: columns.width + columns.gap,
@@ -645,14 +774,15 @@ impl LayoutPassState<'_> {
             // balanced height here slid every band sideways by the difference, so one band's
             // content spilled into the next one's clip.
             depth: if vertical_rl {
-                page_rows_depth.or(definite).unwrap_or(height)
+                plan_page_depth.or(definite).unwrap_or(height)
             } else {
                 0.0
             },
             flow_end: if vertical_rl { flow_end } else { 0.0 },
-            page_depth: page_rows_depth,
+            page_depth: plan_page_depth,
             page_stride,
-            page_rows: if page_rows_depth.is_some() { page_rows } else { 0 },
+            page_rows: plan_page_rows,
+            rules,
             // The flow was measured at one column's width inside this container's content box, so its
             // children begin at the container's own cross inset and the bands must not add it twice.
             cross_start: insets.left,
@@ -673,7 +803,13 @@ impl LayoutPassState<'_> {
                         + insets.left
                         + insets.right
                 },
-                height: output_block_depth + insets.top + insets.bottom,
+                height: output_height,
+            },
+            break_token,
+            consumed_block_size: if page_fragments {
+                output_block_depth
+            } else {
+                flow.consumed_block_size
             },
             ..flow
         }
@@ -698,8 +834,16 @@ impl LayoutPassState<'_> {
         flow_end: f32,
         page_depth: Option<f32>,
         page_stride: Option<f32>,
-    ) -> (ThinVec<Band>, f32) {
+    ) -> (ThinVec<Band>, f32, Vec<ColumnRule>, usize) {
         let stride = columns.width + columns.gap;
+        // Whether the runs advance by whole page rows. Only a container the page fragments does
+        // that; a container inside another column stacks its runs continuously.
+        let page_rows_used = page_depth.is_some()
+            && page_stride.is_some()
+            && definite.is_none()
+            && page_depth.is_some_and(|depth| depth > 0.5);
+        let mut row: u32 = 0;
+        let mut rules: Vec<ColumnRule> = Vec::new();
         // In a paged container an auto-height run fills whole page rows, so the next
         // run starts at the next page's content edge; that is what puts a spanner on
         // its own page (column-balancing-paged-001). The row capacity is the column
@@ -759,9 +903,14 @@ impl LayoutPassState<'_> {
                     },
                     cross: content_width,
                     depth: page_depth.unwrap_or(run_depth),
+                    row,
+                    content_end: run.end,
                 });
                 offset += step;
                 spent += step;
+                if page_rows_used {
+                    row += (step / page_stride.unwrap_or(step)).round().max(1.0) as u32;
+                }
                 continue;
             }
             let run_height = run.end - run.start;
@@ -822,13 +971,32 @@ impl LayoutPassState<'_> {
                 // number: `BreakPlan::fragment_rect` cuts at `end - start`, so the depth here never
                 // decides how much of a run's content shows.
                 band.depth = definite.or(page_depth).unwrap_or(height);
+                band.row = row;
                 bands.push(band);
+            }
+            // A run's rule spans the run's own column box, and a declared column with no content
+            // still shows the gutter that divides it.
+            if columns.count > 1 && columns.gap > 0.0 {
+                for slot in 1..columns.count {
+                    let right = insets.left + slot as f32 * stride;
+                    rules.push(ColumnRule {
+                        row,
+                        left: right - columns.gap,
+                        right,
+                        top: offset,
+                        depth: height,
+                    });
+                }
             }
             let step = page_step(height);
             offset += step;
             spent += step;
+            if page_rows_used {
+                row += (step / page_stride.unwrap_or(step)).round().max(1.0) as u32;
+            }
         }
-        (bands, (offset - insets.top).max(0.0))
+        let page_rows = if page_rows_used { row as usize } else { 1 };
+        (bands, (offset - insets.top).max(0.0), rules, page_rows)
     }
 
     /// Whether one of the container's own children spans every column.

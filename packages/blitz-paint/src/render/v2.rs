@@ -13,6 +13,7 @@ use peniko::{Color, Fill};
 use style::properties::generated::longhands::box_decoration_break::computed_value::T as BoxDecorationBreak;
 
 use super::background;
+use crate::color::ToColorColor;
 use crate::selection::SelectionPaint;
 use crate::text::{self, DrawTextContext};
 
@@ -125,6 +126,7 @@ pub(crate) fn paint_page(
         sheet.area().width,
         scale,
         page_clip,
+        None,
         &selection,
         &mut context,
     );
@@ -277,6 +279,7 @@ fn draw_fragment(
     page_area_width: f32,
     scale: f64,
     clip: Rect,
+    inherited_clip: Option<Rect>,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
@@ -292,7 +295,33 @@ fn draw_fragment(
         (f64::from(fragment.offset.y) - parent_offset.y) * scale,
     );
     let frame = parent_frame * Affine::translate(delta) * css;
-    draw_box(scene, doc, painter, fragment, frame, scale, clip);
+    // A multi-column container's placements are clipped to their band: the band's rectangle is
+    // page-local, like the fragment's own offset, so it moves onto the paper with the page.
+    let mut band_clip = inherited_clip;
+    let mut pushed_clip = false;
+    if let Some(own) = fragment.clip {
+        let own = Rect::new(
+            f64::from(own.left),
+            f64::from(own.top),
+            f64::from(own.right),
+            f64::from(own.bottom),
+        );
+        let clipped = band_clip.map_or(own, |inherited| inherited.intersect(own));
+        if clipped.area() > 0.0 {
+            let device = Rect::new(
+                paper_origin.x + (f64::from(page_area_x) + clipped.x0) * scale,
+                paper_origin.y + (f64::from(page_area_y) + clipped.y0) * scale,
+                paper_origin.x + (f64::from(page_area_x) + clipped.x1) * scale,
+                paper_origin.y + (f64::from(page_area_y) + clipped.y1) * scale,
+            );
+            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &device);
+            pushed_clip = true;
+        }
+        band_clip = Some(clipped);
+    }
+    if !fragment.flags.content_only {
+        draw_box(scene, doc, painter, fragment, frame, scale, clip);
+    }
     if let Some(lines) = fragment.lines {
         draw_lines(
             scene,
@@ -325,9 +354,13 @@ fn draw_fragment(
             page_area_width,
             scale,
             clip,
+            band_clip,
             selection,
             context,
         );
+    }
+    if pushed_clip {
+        scene.pop_layer();
     }
 }
 
@@ -371,6 +404,28 @@ fn draw_box(
         }
     }
 
+    // A multi-column container's rules belong to the box, not to its content: they span the
+    // columns of the row this fragment holds, including a declared column no content reached.
+    let column_rules = if fragment.column_rules.is_empty() {
+        None
+    } else {
+        use style::values::computed::BorderStyle;
+        let column = style_arc.get_column();
+        if matches!(
+            column.column_rule_style,
+            BorderStyle::None | BorderStyle::Hidden
+        ) {
+            None
+        } else {
+            let width = column.column_rule_width.0.to_f32_px().max(0.0);
+            let colour = column
+                .column_rule_color
+                .resolve_to_absolute(&style_arc.clone_color())
+                .as_srgb_color();
+            (width > 0.0 && colour != Color::TRANSPARENT).then_some((width, colour))
+        }
+    };
+
     let css_frame = super::create_css_rect(&style_arc, &layout, scale);
     let cx = super::ElementCx {
         context: painter,
@@ -396,6 +451,23 @@ fn draw_box(
     let mask_layer = cx.maybe_push_css_mask_layer(scene);
     cx.draw_background(scene);
     cx.draw_border(scene);
+    if let Some((width, colour)) = column_rules {
+        let half = width / 2.0;
+        for rule in &fragment.column_rules {
+            let centre = (rule.left + rule.right) / 2.0;
+            let local = |x: f32, y: f32| {
+                frame
+                    * kurbo::Point::new(
+                        (f64::from(x) - f64::from(fragment.offset.x)) * scale,
+                        (f64::from(y) - f64::from(fragment.offset.y)) * scale,
+                    )
+            };
+            let top_left = local(centre - half, rule.top);
+            let bottom_right = local(centre + half, rule.bottom);
+            let rect = Rect::new(top_left.x, top_left.y, bottom_right.x, bottom_right.y);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, colour, None, &rect);
+        }
+    }
     cx.draw_image(scene);
     #[cfg(feature = "svg")]
     cx.draw_svg(scene);

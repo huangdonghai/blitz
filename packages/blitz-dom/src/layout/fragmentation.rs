@@ -393,6 +393,30 @@ pub struct Band {
     /// How deep the fragmentainer is along the flow, whether or not the band filled it: a column
     /// rule spans the whole fragmentainer, not the content that happens to sit in it.
     pub depth: f32,
+    /// For a multi-column container that lays its columns out one page row per sheet: the page
+    /// row this band belongs to. Bands of a flow that is not paged all sit in row zero.
+    pub row: u32,
+    /// Where the band's content really stops, in the same flow coordinates as `start`. A band's
+    /// `end` is the far edge of its fragmentainer (or the cut), which may be past the content:
+    /// the last page row is as tall as its content, so the fragment tree and the page driver
+    /// measure it by this line.
+    pub content_end: f32,
+}
+
+/// One column rule of a multi-column container, in the container's border-box coordinates.
+///
+/// The painter draws the rule with the container's own `column-rule` width and colour inside
+/// the gutter, so the plan only records where the gutter is and how deep the column box runs.
+#[derive(Clone, Copy, Debug)]
+pub struct ColumnRule {
+    /// The page row the rule belongs to, for a container laid out in page rows.
+    pub row: u32,
+    /// The gutter, left to right.
+    pub left: f32,
+    pub right: f32,
+    /// Where the column box starts and ends along the block axis.
+    pub top: f32,
+    pub depth: f32,
 }
 
 /// The cut plan of one fragmented flow.
@@ -422,6 +446,8 @@ pub struct BreakPlan {
     pub page_stride: Option<f32>,
     /// For a paged multi-column container: how many page rows its content occupies.
     pub page_rows: usize,
+    /// The container's column rules, in the same coordinates as the bands' origins.
+    pub rules: Vec<ColumnRule>,
     /// Where the flow's content actually stops. The last band is drawn to its fragmentainer's depth,
     /// so without this its content would be measured longer than it is, and every reversed page would
     /// mis-align by exactly the difference.
@@ -719,7 +745,12 @@ impl BaseDocument {
         }
         let node = self.get_node(crate::dom_node_id(token.node))?;
         let inherited = used_page_name(self, node.id);
-        let name = if matches!(token.kind, taffy::BreakTokenKind::Inline) {
+        // A column token's `child_index` is a page row, not a child: the content resuming in the
+        // next row keeps the name the container's flow is under.
+        let name = if matches!(
+            token.kind,
+            taffy::BreakTokenKind::Inline | taffy::BreakTokenKind::Column
+        ) {
             inherited
         } else {
             let child = node
@@ -2941,6 +2972,8 @@ pub(crate) fn cut_bands(
             origin: Point::ZERO,
             cross,
             depth: extent,
+            row: 0,
+            content_end: cut,
         });
         if last {
             break;
@@ -3499,6 +3532,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         page_depth: None,
         page_stride: None,
         page_rows: 0,
+        rules: Vec::new(),
         flow_end: content_end,
         // A page's bands already carry the page's absolute position, and the content laid out into a
         // page starts at that band, so there is nothing to subtract: the shift is the origin itself.

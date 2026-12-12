@@ -933,6 +933,8 @@ fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> 
             origin: taffy::Point::ZERO,
             cross,
             depth,
+            row: 0,
+            content_end: (index + 1) as f32 * depth,
         })
         .collect();
     let plan = BreakPlan {
@@ -948,6 +950,7 @@ fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> 
         page_depth: None,
         page_stride: None,
         page_rows: 0,
+        rules: Vec::new(),
         flow_end: tree.page_count() as f32 * depth,
         cross_start: 0.0,
     };
