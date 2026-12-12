@@ -2203,6 +2203,7 @@ impl LayoutPassState<'_> {
             break_token: None,
             page_name: None,
             running_page_name: None,
+            suppress_page_name_breaks: false,
         };
         self.measure_inline_boxes_in_layout(layout, inputs, inputs, scale, vertical);
     }

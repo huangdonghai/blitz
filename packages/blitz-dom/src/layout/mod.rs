@@ -114,6 +114,8 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) oof_resume_tokens: Vec<(taffy::NodeId, taffy::BreakToken)>,
     /// The page's fragmentainer for an out-of-flow box that starts on it.
     pub(crate) oof_page_fragment: Option<taffy::Fragmentainer>,
+    /// Out-of-flow boxes laid out on this page.
+    pub(crate) oof_laid_out: Vec<taffy::NodeId>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -169,6 +171,7 @@ impl<'doc> LayoutPassState<'doc> {
             oof_fragment_tokens: std::collections::HashMap::new(),
             oof_resume_tokens: Vec::new(),
             oof_page_fragment: None,
+            oof_laid_out: Vec::new(),
         }
     }
 }
@@ -831,6 +834,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn record_oof_fragment_token(&mut self, node_id: NodeId, token: taffy::BreakToken) {
         self.oof_resume_tokens.push((node_id, token));
+    }
+
+    fn note_oof_box_laid_out(&mut self, node_id: NodeId) {
+        self.oof_laid_out.push(node_id);
     }
 
     fn clear_hoisted_children(&mut self, node_id: NodeId) {

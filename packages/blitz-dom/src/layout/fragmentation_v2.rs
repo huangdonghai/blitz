@@ -710,7 +710,7 @@ fn attach_root_out_of_flow_fragments(
     state: &crate::layout::LayoutPassState<'_>,
     root: crate::NodeId,
     fragment: &mut Fragment,
-    page_index: usize,
+    _page_index: usize,
     line_starts: &HashMap<crate::NodeId, u32>,
 ) {
     let doc: &BaseDocument = state;
@@ -723,7 +723,11 @@ fn attach_root_out_of_flow_fragments(
             .oof_fragment_tokens
             .get(&child_taffy)
             .and_then(|(_, token)| *token);
-        if !fixed && page_index != 0 && incoming.is_none() {
+        // A box belongs to this page when the page's own out-of-flow pass laid it out: its
+        // first fragment can be on any page, and a box that finished earlier is not laid out
+        // again. Fixed boxes repeat on every page.
+        let laid_out_here = state.oof_laid_out.contains(&child_taffy);
+        if !fixed && !laid_out_here {
             continue;
         }
         let outgoing = state
@@ -951,6 +955,9 @@ impl BaseDocument {
         let mut last_logical_layout: Option<taffy::Layout> = None;
         let mut vertical_flow = false;
         let mut oof_tokens: HashMap<taffy::NodeId, taffy::BreakToken> = HashMap::new();
+        // Out-of-flow boxes that have already had their first fragment placed. A box that the
+        // page's out-of-flow pass lays out again without a resume token is not painted twice.
+        let mut placed_oof: HashSet<taffy::NodeId> = HashSet::new();
         for _ in 0..MAX_PAGES {
             let page_index = tree.page_count();
             // `break-before/after: left|right` asks for a side of the spread. Pages alternate
@@ -1042,6 +1049,19 @@ impl BaseDocument {
             );
             fragment.flags.is_first = content_page == 0;
             fragment.page_name = page_name;
+            // Keep the boxes whose first fragment lands here and those continuing from the
+            // previous page; a fitting box that the page pass merely re-laid is not attached.
+            let laid_out = std::mem::take(&mut state.oof_laid_out);
+            state.oof_laid_out = laid_out
+                .into_iter()
+                .filter(|node| {
+                    !placed_oof.contains(node)
+                        || state.oof_fragment_tokens.contains_key(node)
+                })
+                .collect();
+            for node in &state.oof_laid_out {
+                placed_oof.insert(*node);
+            }
             attach_root_out_of_flow_fragments(&state, root, &mut fragment, page_index, &line_starts);
             tree.push_page(fragment);
             content_page += 1;
