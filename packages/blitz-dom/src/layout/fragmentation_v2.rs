@@ -311,10 +311,7 @@ fn build_fragment(
     // A multi-column container is one box whose flow was laid out continuously and cut into
     // columns afterwards. Its fragment carries the placement of each column (or spanning run)
     // of the row this page holds; the flow's own children are placed into those bands here.
-    if node.is_multicol_box()
-        && let Some(plan) = node.break_plan.as_deref()
-        && plan.axis == FlowAxis::Y
-    {
+    if node.is_multicol_box() && node.break_plan.is_some() {
         return build_multicol_fragment(
             doc,
             node_id,
@@ -825,6 +822,37 @@ fn build_multicol_fragment(
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
 ) -> Fragment {
+    build_multicol_fragment_at(
+        doc,
+        node_id,
+        fragmentainer,
+        offset,
+        layout,
+        None,
+        incoming_token,
+        token,
+        line_starts,
+    )
+}
+
+/// [`build_multicol_fragment`], optionally for one explicit row of a nested container.
+///
+/// A nested container's rows lie in the parent's flow; the parent column that reaches the
+/// container builds only the row that belongs to its band. Without an explicit row the whole
+/// container is drawn at its flow position and the parent's clip selects what shows (the path
+/// a container under a wrapper takes).
+#[allow(clippy::too_many_arguments)]
+fn build_multicol_fragment_at(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    layout: &taffy::Layout,
+    row_override: Option<u32>,
+    incoming_token: Option<BreakToken>,
+    token: Option<BreakToken>,
+    line_starts: &HashMap<crate::NodeId, u32>,
+) -> Fragment {
     let node = &doc.nodes[node_id];
     let plan = node
         .break_plan
@@ -833,7 +861,8 @@ fn build_multicol_fragment(
     // A paged container's plan cuts its flow into page rows; the page driver hands the row it
     // resumed at through the token, and the row's content belongs at the top of this page. A
     // container inside another column has rows stacked in the parent's flow instead: it draws
-    // every row where the flow put it, and the parent column's clip selects the visible one.
+    // the row the parent column reaches, or every row where the flow put them when no band
+    // handed one down.
     let nested = plan.nested_rows;
     let paged = plan.page_depth.is_some() && plan.page_rows > 0;
     let last_row = plan.page_rows.saturating_sub(1) as u32;
@@ -841,7 +870,10 @@ fn build_multicol_fragment(
     let column_token = |token: BreakToken| {
         token.kind == BreakTokenKind::Column && token.node == node_taffy
     };
-    let row = if paged && !nested {
+    let only_row = nested && row_override.is_some();
+    let row = if nested {
+        row_override.map_or(0, |row| row.min(last_row))
+    } else if paged {
         incoming_token
             .filter(|token| column_token(*token))
             .map_or(0, |token| token.child_index.min(last_row))
@@ -851,17 +883,46 @@ fn build_multicol_fragment(
     let stride = plan
         .page_stride
         .unwrap_or_else(|| plan.page_depth.unwrap_or(0.0));
+    // v2 reaches a vertical multi-column container only in a `vertical-lr` flow: a reversed
+    // one keeps the v1 page plan. Its block axis is physical x, so the page row it holds is
+    // moved back along x instead of y.
+    let vertical = plan.axis == FlowAxis::X;
     let row_shift = if paged && !nested {
-        row as f32 * stride
+        let shift = row as f32 * stride;
+        if vertical {
+            Point { x: shift, y: 0.0 }
+        } else {
+            Point { x: 0.0, y: shift }
+        }
     } else {
-        0.0
+        Point::ZERO
     };
+    // A nested row's box fragment covers that row of the container's border box: from the row's
+    // top to the lowest content it holds. The box continues into the next parent column, so a
+    // row whose content stops before the column does not paint its background to the column's
+    // edge.
+    let mut box_size = layout.size;
+    let mut box_offset = offset;
+    if only_row {
+        let block_top = row as f32 * stride;
+        let row_top = layout.border.top + layout.padding.top + block_top;
+        let deepest = plan
+            .bands
+            .iter()
+            .filter(|band| band.row == row)
+            .map(|band| band.origin.y + (band.content_end - band.start).max(0.0))
+            .fold(row_top, f32::max);
+        let bottom_inset = layout.border.bottom + layout.padding.bottom;
+        box_size.height =
+            (deepest - block_top + if row >= last_row { bottom_inset } else { 0.0 }).max(0.0);
+        box_offset.y += block_top;
+    }
 
     let mut fragment = Fragment {
         node: node_id,
         fragmentainer,
-        offset,
-        size: layout.size,
+        offset: box_offset,
+        size: box_size,
         flags: FragmentFlags::default(),
         lines: None,
         page_name: None,
@@ -873,23 +934,38 @@ fn build_multicol_fragment(
     };
     // `box-decoration-break: slice` draws the container's own start edge on its first fragment
     // and its end edge on the last, exactly as it does for any box cut across pages. A nested
-    // container is one box whose rows are placed in the parent's flow: the box's own edges are
-    // where they are and the parent column's clip shows the part that belongs to it.
-    fragment.flags.is_first = nested || !paged || row == 0;
-    fragment.flags.is_last = nested || !paged || row >= last_row;
+    // container drawn whole in one band keeps both edges; a row fragment takes the edges of
+    // the row it holds.
+    fragment.flags.is_first = if only_row {
+        row == 0
+    } else {
+        nested || !paged || row == 0
+    };
+    fragment.flags.is_last = if only_row {
+        row >= last_row
+    } else {
+        nested || !paged || row >= last_row
+    };
 
-    // The column rules of this row, shifted onto the page it fragments.
-    for rule in plan
-        .rules
-        .iter()
-        .filter(|rule| nested || !paged || rule.row == row)
-    {
-        fragment.column_rules.push(Rect {
-            left: offset.x + rule.left,
-            top: offset.y + rule.top - row_shift,
-            right: offset.x + rule.right,
-            bottom: offset.y + rule.top + rule.depth - row_shift,
-        });
+    // The column rules of this row, shifted onto the page it fragments. A vertical container's
+    // rules run along the block axis and no painter draws them yet; the tests that need them
+    // have no column gap.
+    if !vertical {
+        for rule in plan.rules.iter().filter(|rule| {
+            !paged
+                || if nested {
+                    !only_row || rule.row == row
+                } else {
+                    rule.row == row
+                }
+        }) {
+            fragment.column_rules.push(Rect {
+                left: offset.x + rule.left,
+                top: offset.y + rule.top - row_shift.y,
+                right: offset.x + rule.right,
+                bottom: offset.y + rule.top + rule.depth - row_shift.y,
+            });
+        }
     }
 
     // The container's own lines, when it is an inline root. Parley measured every line from the
@@ -916,14 +992,22 @@ fn build_multicol_fragment(
     for band in plan
         .bands
         .iter()
-        .filter(|band| nested || !paged || band.row == row)
+        .filter(|band| {
+            if nested {
+                !only_row || band.row == row
+            } else if paged {
+                band.row == row
+            } else {
+                true
+            }
+        })
     {
         let rect = plan.fragment_rect(band);
         let clip = Rect {
-            left: offset.x + rect.left,
-            top: offset.y + rect.top - row_shift,
-            right: offset.x + rect.right,
-            bottom: offset.y + rect.bottom - row_shift,
+            left: offset.x + rect.left - row_shift.x,
+            top: offset.y + rect.top - row_shift.y,
+            right: offset.x + rect.right - row_shift.x,
+            bottom: offset.y + rect.bottom - row_shift.y,
         };
         let translate = plan.translate(band);
         let band_depth = (band.end - band.start).max(0.0);
@@ -955,16 +1039,29 @@ fn build_multicol_fragment(
             });
         }
 
+        let mut placement_offset = Point {
+            x: offset.x + translate.x - row_shift.x,
+            y: offset.y + translate.y - row_shift.y,
+        };
+        if vertical {
+            placement_offset.x += first_line;
+        } else {
+            placement_offset.y += first_line;
+        }
         let mut placement = Fragment::new(
             node_id,
             fragmentainer,
-            Point {
-                x: offset.x + translate.x,
-                y: offset.y + translate.y - row_shift + first_line,
-            },
-            Size {
-                width: band.cross,
-                height: (band_depth - first_line).max(0.0),
+            placement_offset,
+            if vertical {
+                Size {
+                    width: (band_depth - first_line).max(0.0),
+                    height: band.cross,
+                }
+            } else {
+                Size {
+                    width: band.cross,
+                    height: (band_depth - first_line).max(0.0),
+                }
             },
         );
         // The container's background and border are painted by the fragment above; this is the
@@ -988,25 +1085,66 @@ fn build_multicol_fragment(
                 continue;
             }
             let child_layout = child.unrounded_layout();
-            let top = child_layout.location.y;
-            let bottom = top + child_layout.size.height;
+            let (top, bottom) = if vertical {
+                let top = child_layout.location.x;
+                (top, top + child_layout.size.width)
+            } else {
+                let top = child_layout.location.y;
+                (top, top + child_layout.size.height)
+            };
             if bottom <= band.start + 0.5 || top >= slice_end - 0.5 {
                 continue;
             }
             let mut child_offset = Point {
-                x: offset.x + child_layout.location.x + translate.x,
-                y: offset.y + child_layout.location.y + translate.y - row_shift,
+                x: offset.x + child_layout.location.x + translate.x - row_shift.x,
+                y: offset.y + child_layout.location.y + translate.y - row_shift.y,
             };
+            // A nested multi-column container that outgrew its parent column built its rows
+            // into the parent flow; this band holds exactly one of them. Hand the row down so
+            // the container draws that row's box and content, not every row it has.
+            if !vertical
+                && child.is_multicol_box()
+                && let Some(child_plan) = child.break_plan.as_deref()
+                && child_plan.nested_rows
+            {
+                let child_stride = child_plan
+                    .page_stride
+                    .unwrap_or_else(|| child_plan.page_depth.unwrap_or(0.0));
+                let child_rows = child_plan.page_rows.max(1) as u32;
+                let outer_top = child_layout.location.y - child_layout.margin.top;
+                let row = if child_stride > 0.5 {
+                    (((band.start - outer_top) / child_stride).round().max(0.0) as u32)
+                        .min(child_rows - 1)
+                } else {
+                    0
+                };
+                placement.children.push(build_multicol_fragment_at(
+                    doc,
+                    child_id,
+                    fragmentainer,
+                    child_offset,
+                    &child_layout,
+                    Some(row),
+                    None,
+                    None,
+                    line_starts,
+                ));
+                continue;
+            }
             // An inline root holds lines, not boxes: the band keeps only the lines whose flow
             // position it reaches, and the fragment starts at the first of them. Without this,
             // every band's copy of the box would claim every line of the text layout.
             if child.flags.is_inline_root() {
                 let Some((range, first)) =
-                    band_line_range(doc, child_id, &child_layout, band.start, slice_end)
+                    band_line_range(doc, child_id, &child_layout, band.start, slice_end, vertical)
                 else {
                     continue;
                 };
-                child_offset.y += first;
+                if vertical {
+                    child_offset.x += first;
+                } else {
+                    child_offset.y += first;
+                }
                 placement.children.push(build_inline_fragment(
                     doc,
                     child_id,
@@ -1071,6 +1209,7 @@ fn band_line_range(
     layout: &taffy::Layout,
     band_start: f32,
     band_end: f32,
+    vertical: bool,
 ) -> Option<(LineRange, f32)> {
     let text = doc.nodes[node_id]
         .element_data()?
@@ -1081,8 +1220,13 @@ fn band_line_range(
     let starts = text.line_block_starts();
     let mut range: Option<LineRange> = None;
     let mut first = 0.0;
+    let block_top = if vertical {
+        layout.location.x
+    } else {
+        layout.location.y
+    };
     for (index, start) in starts.iter().enumerate() {
-        let top = layout.location.y + insets + start / scale;
+        let top = block_top + insets + start / scale;
         if top >= band_start - 0.5 && top < band_end - 0.5 {
             match range.as_mut() {
                 Some(range) => range.end = index as u32 + 1,

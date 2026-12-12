@@ -629,16 +629,7 @@ fn draw_lines(
             .layout
             .lines()
             .skip(lines.start as usize)
-            .take((lines.end - lines.start) as usize)
-            .filter(|line| {
-                // A cloned page row of a multi-column container carries the full line range,
-                // shifted so only its row is on this page. Cull the lines that land elsewhere
-                // instead of drawing them into the clip.
-                let top = transform * kurbo::Point::new(0.0, f64::from(line.metrics().block_min_coord));
-                let bottom =
-                    transform * kurbo::Point::new(0.0, f64::from(line.metrics().block_max_coord));
-                bottom.y >= clip.y0 && top.y <= clip.y1
-            }),
+            .take((lines.end - lines.start) as usize),
         doc,
         transform,
         scale,

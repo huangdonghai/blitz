@@ -3556,6 +3556,12 @@ fn page_row_anchor(
     measure: f32,
     root_location: Point<f32>,
 ) -> Option<(f32, f32)> {
+    // A horizontal print flow's multi-column containers are the fragment tree's: their page rows
+    // are the pages the v2 driver cuts. Only the reversed vertical fallback still needs the v1
+    // page plan to line its pages up with a container's rows.
+    if axis != FlowAxis::X {
+        return None;
+    }
     let children = doc.nodes[root_id].layout_children.borrow();
     for &child_id in children.as_ref()?.iter() {
         let child = &doc.nodes[child_id];

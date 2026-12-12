@@ -514,7 +514,9 @@ impl LayoutPassState<'_> {
             .filter(|fragmentainer| fragmentainer.kind == FragmentainerKind::Column)
             .map(|fragmentainer| fragmentainer.full_block_size);
         let nested_rows = parent_depth.is_some_and(|depth| {
-            column_context && height + insets.top + insets.bottom > depth + 0.5
+            column_context
+                && !vertical
+                && height + insets.top + insets.bottom > depth + 0.5
         });
         let mut band_depth = page_depth;
         let mut band_stride = page_stride;
@@ -609,7 +611,10 @@ impl LayoutPassState<'_> {
         // `current_row` and names the row the next page resumes at. The container is laid out
         // again for every page it reaches, so the flow above is measured once per page — the
         // bands are the same on every page, and only the row this fragment draws changes.
-        let page_fragments = page_context && band_depth.is_some() && page_rows > 0 && !vertical;
+        let page_fragments = page_context
+            && band_depth.is_some()
+            && page_rows > 0
+            && !vertical_rl;
         let current_row = if page_fragments {
             inputs
                 .break_token
@@ -631,10 +636,19 @@ impl LayoutPassState<'_> {
                 band_depth.unwrap_or(0.0)
             } else {
                 definite.unwrap_or_else(|| {
+                    // A row can hold several runs stacked one below the other; its used depth
+                    // is how far the lowest of them reaches, not the deepest column.
+                    let stride = band_stride.unwrap_or(0.0);
+                    let row_top = insets.top + row as f32 * stride;
                     bands
                         .iter()
                         .filter(|band| band.row == row)
-                        .map(|band| (band.content_end - band.start).max(0.0))
+                        .map(|band| {
+                            // The block axis is physical x in a vertical flow.
+                            let origin = if vertical { band.origin.x } else { band.origin.y };
+                            (origin - row_top).max(0.0)
+                                + (band.content_end - band.start).max(0.0)
+                        })
                         .fold(0.0, f32::max)
                 })
             }
@@ -656,8 +670,10 @@ impl LayoutPassState<'_> {
             (content, content + top + bottom, token)
         } else if nested_rows {
             // The rows are stacked inside the parent column sequence: the box claims one
-            // parent column per row, so the flow after it starts after the last of them.
-            let depth = page_rows as f32 * band_stride.unwrap_or_else(|| band_depth.unwrap_or(0.0));
+            // parent column per full row, and the flow after it starts below what the last row
+            // actually holds.
+            let depth = last_row as f32 * band_stride.unwrap_or_else(|| band_depth.unwrap_or(0.0))
+                + row_content_depth(last_row);
             (depth, depth, None)
         } else {
             let depth = match (band_depth, spanned) {
@@ -923,12 +939,26 @@ impl LayoutPassState<'_> {
         page_stride: Option<f32>,
     ) -> (ThinVec<Band>, f32, Vec<ColumnRule>, usize) {
         let stride = columns.width + columns.gap;
-        // Whether the runs advance by whole page rows. Only a container the page fragments does
+        // Whether the runs are placed into page rows. Only a container the page fragments does
         // that; a container inside another column stacks its runs continuously.
         let page_rows_used = page_depth.is_some()
             && page_stride.is_some()
             && definite.is_none()
             && page_depth.is_some_and(|depth| depth > 0.5);
+        if page_rows_used {
+            return self.paged_spanner_bands(
+                segments,
+                edges,
+                units,
+                spans,
+                columns,
+                insets,
+                content_width,
+                flow_end,
+                page_depth.expect("a paged run has a row depth"),
+                page_stride.expect("a paged run has a row stride"),
+            );
+        }
         let mut row: u32 = 0;
         let mut rules: Vec<ColumnRule> = Vec::new();
         // In a paged container an auto-height run fills whole page rows, so the next
@@ -1125,6 +1155,198 @@ impl LayoutPassState<'_> {
         }
         let page_rows = if page_rows_used { row as usize } else { 1 };
         (bands, (offset - insets.top).max(0.0), rules, page_rows)
+    }
+
+    /// Place a spanned container's runs into page rows, stacking them continuously.
+    ///
+    /// A run starts where the run before it ended when it fits the space left in the row; one
+    /// that does not fit moves to the next row, and one taller than a row is cut there and goes
+    /// on in the rows below. A spanner is a run too: in `column-balancing-paged-001` it follows
+    /// the balanced columns of the run before it rather than taking a page row of its own, and
+    /// the run after it starts the next page only because it does not fit the rest of this one.
+    fn paged_spanner_bands(
+        &self,
+        segments: &[Segment],
+        edges: &[Edge],
+        units: &[Unit],
+        spans: &[CloneSpan],
+        columns: &Columns,
+        insets: Rect<f32>,
+        content_width: f32,
+        flow_end: f32,
+        row_depth: f32,
+        stride: f32,
+    ) -> (ThinVec<Band>, f32, Vec<ColumnRule>, usize) {
+        let count = columns.count.max(1);
+        let column_stride = columns.width + columns.gap;
+        let mut runs: Vec<Segment> = segments.to_vec();
+        let last = runs.last().map(|run| run.end).unwrap_or(0.0);
+        // Content the children do not account for — the container's own lines, a box that
+        // overflows its parent — is a run of column content of its own.
+        if flow_end > last {
+            runs.push(Segment {
+                start: last,
+                end: flow_end,
+                spanned: false,
+            });
+        }
+
+        let mut bands = ThinVec::new();
+        let mut rules = Vec::new();
+        let mut row: u32 = 0;
+        let mut row_fill: f32 = 0.0;
+        let mut any = false;
+        let row_top = |row: u32| insets.top + row as f32 * stride;
+        let mut cursor = runs
+            .iter()
+            .find(|run| run.end > run.start)
+            .map_or(0.0, |run| run.start);
+        for run in runs {
+            if run.end <= run.start {
+                continue;
+            }
+            any = true;
+            // The margin before a run is room inside the row; at a row boundary it is thrown
+            // away, exactly as a margin at a fragmentainer break is.
+            let gap = (run.start - cursor).max(0.0);
+            cursor = run.end;
+            if row_fill > 0.5 && gap > 0.0 {
+                if row_fill + gap > row_depth + 0.5 {
+                    row += 1;
+                    row_fill = 0.0;
+                } else {
+                    row_fill += gap;
+                }
+            }
+
+            if run.spanned {
+                let depth = run.end - run.start;
+                let remaining = (row_depth - row_fill).max(0.0);
+                let new_row = row_fill > 0.5 && depth > remaining + 0.5;
+                let placement_row = if new_row { row + 1 } else { row };
+                let placement_fill = if new_row { 0.0 } else { row_fill };
+                let slices = ((depth / row_depth).ceil().max(1.0)) as u32;
+                let mut start = run.start;
+                let mut fill = 0.0;
+                for slice in 0..slices {
+                    let end = (start + row_depth).min(run.end);
+                    let slice_row = placement_row + slice;
+                    let top = if slice == 0 {
+                        row_top(placement_row) + placement_fill
+                    } else {
+                        row_top(slice_row)
+                    };
+                    bands.push(Band {
+                        start,
+                        end,
+                        origin: taffy::Point {
+                            x: insets.left,
+                            y: top,
+                        },
+                        cross: content_width,
+                        depth: row_depth,
+                        row: slice_row,
+                        content_end: end,
+                    });
+                    fill = end - start;
+                    start = end;
+                }
+                row = placement_row + slices.saturating_sub(1);
+                row_fill = if slices == 1 {
+                    placement_fill + fill
+                } else {
+                    fill
+                };
+                continue;
+            }
+
+            let run_height = run.end - run.start;
+            let inside: Vec<Edge> = edges
+                .iter()
+                .filter(|edge| edge.at > run.start && edge.at < run.end)
+                .copied()
+                .collect();
+            let whole: Vec<Unit> = units
+                .iter()
+                .filter(|unit| unit.end > run.start && unit.start < run.end)
+                .copied()
+                .collect();
+            let clones: Vec<CloneSpan> = spans
+                .iter()
+                .filter(|span| span.end > run.start && span.start < run.end)
+                .copied()
+                .collect();
+            let balanced = balance(&inside, &whole, &clones, run_height, count);
+            let remaining = (row_depth - row_fill).max(0.0);
+            let new_row = row_fill > 0.5 && balanced > remaining + 0.5;
+            let placement_row = if new_row { row + 1 } else { row };
+            let placement_fill = if new_row { 0.0 } else { row_fill };
+            // The columns of this row are as deep as the space the row has left; a run that
+            // needs more is cut at the row depth and goes on in the next rows.
+            let capacity = (row_depth - placement_fill).max(1.0);
+            let extent = balanced.min(capacity);
+            let cut = cut_bands(&inside, &whole, &clones, run.start, extent, columns.width, run.end);
+            let cut_rows = if balanced <= capacity + 0.5 {
+                1
+            } else {
+                cut.len().max(1).div_ceil(count) as u32
+            };
+            let mut last_row_fill: f32 = 0.0;
+            for (index, mut band) in cut.into_iter().enumerate() {
+                let (band_row, slot) = if cut_rows == 1 {
+                    (0u32, index)
+                } else {
+                    ((index / count) as u32, index % count)
+                };
+                let slice_row = placement_row + band_row;
+                band.origin = taffy::Point {
+                    x: insets.left + slot as f32 * column_stride,
+                    y: if cut_rows == 1 {
+                        row_top(placement_row) + placement_fill
+                    } else {
+                        row_top(slice_row)
+                    },
+                };
+                band.depth = if cut_rows == 1 { extent } else { row_depth };
+                band.row = slice_row;
+                if band_row + 1 == cut_rows {
+                    last_row_fill = last_row_fill.max((band.content_end - band.start).max(0.0));
+                }
+                bands.push(band);
+            }
+            if columns.count > 1 && columns.gap > 0.0 {
+                for band_row in 0..cut_rows {
+                    let top = if cut_rows == 1 {
+                        row_top(placement_row) + placement_fill
+                    } else {
+                        row_top(placement_row + band_row)
+                    };
+                    for slot in 1..columns.count {
+                        let right = insets.left + slot as f32 * column_stride;
+                        rules.push(ColumnRule {
+                            row: placement_row + band_row,
+                            left: right - columns.gap,
+                            right,
+                            top,
+                            depth: if cut_rows == 1 { extent } else { row_depth },
+                        });
+                    }
+                }
+            }
+            row = placement_row + cut_rows.saturating_sub(1);
+            row_fill = if cut_rows == 1 {
+                placement_fill + extent
+            } else {
+                last_row_fill
+            };
+        }
+        let page_rows = if any { row as usize + 1 } else { 0 };
+        let height = if any {
+            row as f32 * stride + row_fill
+        } else {
+            0.0
+        };
+        (bands, height, rules, page_rows)
     }
 
     /// Whether one of the container's own children spans every column.

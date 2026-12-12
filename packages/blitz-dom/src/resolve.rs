@@ -486,7 +486,10 @@ impl BaseDocument {
                 continue;
             };
             // Flex and grid both cut along the algorithm's own block axis, which the
-            // fragment tree carries, so only a multi-column container still needs v1.
+            // fragment tree carries. A multi-column container cuts along the same axis, but
+            // its fragment tree branch places the page rows on the physical x axis only for a
+            // `vertical-lr` block direction; a reversed (`vertical-rl`) container still needs
+            // the v1 page plan.
             let columns = matches!(
                 styles.clone_column_count(),
                 ColumnCount::Integer(number) if number.0 > 1
@@ -494,7 +497,7 @@ impl BaseDocument {
                 styles.clone_column_width(),
                 NonNegativeLengthOrAuto::LengthPercentage(_)
             );
-            if columns {
+            if columns && node.writing_mode().is_vertical_rl() {
                 return true;
             }
         }
