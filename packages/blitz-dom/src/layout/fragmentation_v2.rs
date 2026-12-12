@@ -336,6 +336,11 @@ fn build_fragment(
         // where the line placed them.
         let children = node.layout_children.borrow();
         if let Some(children) = children.as_ref() {
+            let page_area_height = doc
+                .page_box_size()
+                .zip(doc.page_box_margin())
+                .map(|(paper, margin)| paper.height - margin.top - margin.bottom)
+                .unwrap_or(f32::INFINITY);
             for &child_id in children.iter() {
                 let child = &doc.nodes[child_id];
                 if child.taffy_display() == Display::None || child.is_out_of_flow() {
@@ -348,11 +353,6 @@ fn build_fragment(
                 // Only an atomic box that continues past the fragmentainer is a separate
                 // fragment of its own; a box that fits is already painted by the line and a
                 // child fragment would draw it twice.
-                let page_area_height = doc
-                    .page_box_size()
-                    .zip(doc.page_box_margin())
-                    .map(|(paper, margin)| paper.height - margin.top - margin.bottom)
-                    .unwrap_or(f32::INFINITY);
                 if child_layout.size.height <= page_area_height + 0.5 {
                     continue;
                 }
