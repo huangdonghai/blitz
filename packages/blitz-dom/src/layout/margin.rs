@@ -114,15 +114,15 @@ struct PendingNote {
 }
 
 pub(crate) struct PlacedGroup {
-    root_id: NodeId,
-    root: RootGeometry,
-    wm: stylo_taffy::WritingMode,
-    group: MarginNoteGroup,
-    block_start_inset: f32,
-    block_end_inset: f32,
-    margin: taffy::Rect<f32>,
-    padding: taffy::Rect<f32>,
-    border: taffy::Rect<f32>,
+    pub(crate) root_id: NodeId,
+    pub(crate) root: RootGeometry,
+    pub(crate) wm: stylo_taffy::WritingMode,
+    pub(crate) group: MarginNoteGroup,
+    pub(crate) block_start_inset: f32,
+    pub(crate) block_end_inset: f32,
+    pub(crate) margin: taffy::Rect<f32>,
+    pub(crate) padding: taffy::Rect<f32>,
+    pub(crate) border: taffy::Rect<f32>,
 }
 
 fn side_physical(wm: stylo_taffy::WritingMode, side: MarginNoteSide) -> PhysicalSide {
