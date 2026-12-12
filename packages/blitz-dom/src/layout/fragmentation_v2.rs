@@ -939,10 +939,63 @@ fn expand_paged_multicol(doc: &BaseDocument, root: crate::NodeId, tree: &mut Fra
     let Some(base) = tree.page(0).cloned() else {
         return;
     };
+    if let Some(page) = tree.page_mut(0) {
+        clip_line_ranges(doc, page, 0.0, depth);
+    }
     for k in 1..rows {
         let mut page = base.clone();
         shift_fragment(&mut page, -(k as f32 * depth), k as u32);
+        clip_line_ranges(doc, &mut page, k as f32 * depth, depth);
         tree.push_page(page);
+    }
+}
+
+/// A cloned page row only holds the lines its own fragmentainer shows.
+///
+/// The clone shifts every box by one fragmentainer, but a fragment's `lines` range still names
+/// the lines of the whole continuous layout: every row would claim every line, which selection
+/// and hit testing read as duplicate text. Keep the lines whose block extent reaches the row.
+fn clip_line_ranges(
+    doc: &BaseDocument,
+    fragment: &mut Fragment,
+    row_offset: f32,
+    row_depth: f32,
+) {
+    if let Some(range) = fragment.lines {
+        if let Some(node) = doc.get_node(fragment.node) {
+            if let Some(text) = node
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+            {
+                let scale = text.layout.scale();
+                let layout = node.unrounded_layout();
+                let inset = layout.border.top + layout.padding.top;
+                let starts = text.line_block_starts();
+                let mut first = None;
+                let mut end = range.start;
+                for index in range.start..range.end {
+                    let Some(start) = starts.get(index as usize).copied() else {
+                        continue;
+                    };
+                    let top = fragment.offset.y
+                        + row_offset
+                        + inset
+                        + start / scale;
+                    let line_height = starts
+                        .get(index as usize + 1)
+                        .map_or(0.0, |next| (next - start).max(0.0) / scale);
+                    let bottom = top + line_height.max(0.0);
+                    if bottom > row_offset - 0.5 && top < row_offset + row_depth - 0.5 {
+                        first.get_or_insert(index);
+                        end = index + 1;
+                    }
+                }
+                fragment.lines = first.map(|start| LineRange { start, end });
+            }
+        }
+    }
+    for child in &mut fragment.children {
+        clip_line_ranges(doc, child, row_offset, row_depth);
     }
 }
 
