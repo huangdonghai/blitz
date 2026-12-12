@@ -24,7 +24,6 @@ use taffy::{
 
 use crate::layout::LayoutPassState;
 use crate::{BaseDocument, NodeId, dom_node_id, taffy_node_id};
-use stylo_taffy::WritingModeExt;
 
 /// What a fragment is, when the plain geometry does not say enough.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -486,11 +485,6 @@ fn build_fragment(
             let vertical = node.writing_mode().is_vertical();
             let vertical_rl = node.writing_mode().is_vertical_rl();
             let draw_layout = *node.unrounded_layout();
-            let block_extent = if vertical {
-                draw_layout.size.width
-            } else {
-                draw_layout.size.height
-            };
             let block_start_inset = if vertical {
                 if vertical_rl {
                     draw_layout.border.right + draw_layout.padding.right
@@ -1103,6 +1097,9 @@ impl BaseDocument {
         // Out-of-flow boxes that have already had their first fragment placed. A box that the
         // page's out-of-flow pass lays out again without a resume token is not painted twice.
         let mut placed_oof: HashSet<taffy::NodeId> = HashSet::new();
+        // The name the page before this one settled on. A break whose page name differs from
+        // it is a page-name break, and the new page counts as named content for the sequence.
+        let mut last_page_name: Option<u64> = None;
         for _ in 0..MAX_PAGES {
             let page_index = tree.page_count();
             // `break-before/after: left|right` asks for a side of the spread. Pages alternate
@@ -1174,6 +1171,7 @@ impl BaseDocument {
                     available_space,
                     fragmentainer,
                     token,
+                    token.and_then(|token| token.page_name) != last_page_name,
                 );
             last_logical_layout = Some(logical_layout);
             // The layouts the page produced are in the flow's logical axes; the fragment tree
@@ -1194,6 +1192,7 @@ impl BaseDocument {
             );
             fragment.flags.is_first = content_page == 0;
             fragment.page_name = page_name;
+            last_page_name = page_name;
             // Keep the boxes whose first fragment lands here and those continuing from the
             // previous page; a fitting box that the page pass merely re-laid is not attached.
             // An out-of-flow box whose static position sits on this page's in-flow end belongs

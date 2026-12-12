@@ -930,6 +930,21 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         self.node_from_id(node_id).is_anonymous()
     }
 
+    fn subtree_has_content(&self, node_id: NodeId) -> bool {
+        fn rendered(nodes: &crate::NodeTree, node: &Node) -> bool {
+            if node.taffy_display() == taffy::Display::None || node.is_out_of_flow() {
+                return false;
+            }
+            if node.is_text_node() {
+                return !node.text_content().trim().is_empty();
+            }
+            node.children
+                .iter()
+                .any(|&child| rendered(nodes, &nodes[child]))
+        }
+        rendered(&self.nodes, self.node_from_id(node_id))
+    }
+
     #[inline(always)]
     fn compute_block_child_layout(
         &mut self,

@@ -952,6 +952,7 @@ impl LayoutPassState<'_> {
                 break_token: None,
                 page_name: None,
                 running_page_name: None,
+                page_has_content: false,
                 suppress_page_name_breaks: false,
             };
             let out = self.compute_child_layout_in_current_wm(taffy_node_id(id), inputs, None);
