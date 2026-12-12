@@ -325,6 +325,48 @@ fn build_fragment(
             fragment.flags.is_first = start == 0;
             fragment.flags.is_last = end >= line_count;
         }
+        // Atomic inline boxes on the page (an inline-block, an inline-table) are real box
+        // fragments too: build them under the inline root so paint and hit testing see them
+        // where the line placed them.
+        let children = node.layout_children.borrow();
+        if let Some(children) = children.as_ref() {
+            for &child_id in children.iter() {
+                let child = &doc.nodes[child_id];
+                if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                    continue;
+                }
+                let child_layout = child.unrounded_layout();
+                if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                    continue;
+                }
+                // Only an atomic box that continues past the fragmentainer is a separate
+                // fragment of its own; a box that fits is already painted by the line and a
+                // child fragment would draw it twice.
+                let page_area_height = doc
+                    .page_box_size()
+                    .zip(doc.page_box_margin())
+                    .map(|(paper, margin)| paper.height - margin.top - margin.bottom)
+                    .unwrap_or(f32::INFINITY);
+                if child_layout.size.height <= page_area_height + 0.5 {
+                    continue;
+                }
+                let child_offset = Point {
+                    x: offset.x + child_layout.location.x,
+                    y: offset.y + child_layout.location.y,
+                };
+                let child_fragment = build_fragment(
+                    doc,
+                    child_id,
+                    fragmentainer,
+                    child_offset,
+                    &child_layout,
+                    None,
+                    None,
+                    line_starts,
+                );
+                fragment.children.push(child_fragment);
+            }
+        }
         return fragment;
     }
 
