@@ -511,10 +511,7 @@ impl BaseDocument {
                 continue;
             };
             let display = styles.clone_display();
-            if matches!(
-                display.inside(),
-                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::Table
-            ) {
+            if matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid) {
                 return true;
             }
             let columns = matches!(

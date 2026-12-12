@@ -336,7 +336,7 @@ fn build_fragment(
             node.element_data().map(|element| &element.special_data)
         {
             let table_taffy = taffy_node_id(node_id);
-            let (start_row, shift) = match incoming_token {
+            let (start_row, token_shift) = match incoming_token {
                 Some(token)
                     if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
                 {
@@ -352,6 +352,32 @@ fn build_fragment(
                 }
                 _ => table.rows.len(),
             };
+            // The table's rows stack along the flow's block axis: physical y for a horizontal
+            // writing mode and physical x for a vertical one. The tokens carry the logical
+            // offset; the fragment tree's cells are physical, so the shift comes from the first
+            // cell of the resumed row.
+            let vertical = doc.nodes[node_id].writing_mode().is_vertical();
+            let block_of = |layout: &taffy::Layout| {
+                if vertical { layout.location.x } else { layout.location.y }
+            };
+            let block_size_of = |layout: &taffy::Layout| {
+                if vertical { layout.size.width } else { layout.size.height }
+            };
+            let mut row_blocks = vec![f32::INFINITY; table.rows.len()];
+            for cell in &table.cells {
+                let row = cell.row as usize;
+                if row < row_blocks.len() {
+                    let layout = doc.nodes[cell.node_id].unrounded_layout();
+                    row_blocks[row] = row_blocks[row].min(block_of(&layout));
+                }
+            }
+            let shift = if start_row == 0 {
+                0.0
+            } else if start_row < row_blocks.len() && row_blocks[start_row].is_finite() {
+                row_blocks[start_row]
+            } else {
+                token_shift
+            };
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
@@ -363,8 +389,8 @@ fn build_fragment(
                 for cell in &table.cells {
                     if table.repeat_header_rows.contains(&cell.row) {
                         let layout = doc.nodes[cell.node_id].unrounded_layout();
-                        top = top.min(layout.location.y);
-                        bottom = bottom.max(layout.location.y + layout.size.height);
+                        top = top.min(block_of(&layout));
+                        bottom = bottom.max(block_of(&layout) + block_size_of(&layout));
                     }
                 }
                 top.is_finite().then_some((top, (bottom - top).max(0.0)))
@@ -382,9 +408,16 @@ fn build_fragment(
                     if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                         continue;
                     }
-                    let child_offset = Point {
-                        x: offset.x + child_layout.location.x,
-                        y: offset.y + child_layout.location.y - header_top,
+                    let child_offset = if vertical {
+                        Point {
+                            x: offset.x + child_layout.location.x - header_top,
+                            y: offset.y + child_layout.location.y,
+                        }
+                    } else {
+                        Point {
+                            x: offset.x + child_layout.location.x,
+                            y: offset.y + child_layout.location.y - header_top,
+                        }
                     };
                     let child_fragment = build_fragment(
                         doc,
@@ -409,9 +442,16 @@ fn build_fragment(
                 if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                     continue;
                 }
-                let child_offset = Point {
-                    x: offset.x + child_layout.location.x,
-                    y: offset.y + child_layout.location.y - shift + header_height,
+                let child_offset = if vertical {
+                    Point {
+                        x: offset.x + child_layout.location.x - shift + header_height,
+                        y: offset.y + child_layout.location.y,
+                    }
+                } else {
+                    Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y - shift + header_height,
+                    }
                 };
                 let child_fragment = build_fragment(
                     doc,
