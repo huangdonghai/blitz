@@ -108,6 +108,11 @@ pub(crate) fn paint_page(
         doc,
         &painter,
         fragment,
+        Affine::translate(origin),
+        Vec2::new(
+            -f64::from(page_box.margin.left),
+            -f64::from(page_box.margin.top),
+        ),
         origin,
         page_box.margin.left,
         page_box.margin.top,
@@ -259,11 +264,14 @@ fn draw_margin_notes(
 
 /// Draw a fragment and its children.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn draw_fragment(
     scene: &mut impl PaintScene,
     doc: &BaseDocument,
     painter: &super::BlitzDomPainter<'_, '_>,
     fragment: &Fragment,
+    parent_frame: Affine,
+    parent_offset: Vec2,
     paper_origin: Vec2,
     page_area_x: f32,
     page_area_y: f32,
@@ -272,18 +280,19 @@ fn draw_fragment(
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
-    draw_box(
-        scene,
-        doc,
-        painter,
-        fragment,
-        paper_origin.x,
-        paper_origin.y,
-        page_area_x,
-        page_area_y,
-        scale,
-        clip,
+    // `parent_frame` is the transform at the parent's border-box origin, so the child
+    // contributes only its offset from that origin. A CSS transform on this box is
+    // composed the way the v1 painter composes it, and its subtree moves with it.
+    let css = doc
+        .get_node(fragment.node)
+        .and_then(|node| node.transform().as_deref().copied())
+        .unwrap_or_default();
+    let delta = Vec2::new(
+        (f64::from(fragment.offset.x) - parent_offset.x) * scale,
+        (f64::from(fragment.offset.y) - parent_offset.y) * scale,
     );
+    let frame = parent_frame * Affine::translate(delta) * css;
+    draw_box(scene, doc, painter, fragment, frame, scale, clip);
     if let Some(lines) = fragment.lines {
         draw_lines(
             scene,
@@ -292,7 +301,7 @@ fn draw_fragment(
             fragment.node,
             lines,
             fragment.offset.x + page_area_x,
-            fragment.offset.y + page_area_y,
+            frame,
             paper_origin,
             scale,
             clip,
@@ -306,6 +315,8 @@ fn draw_fragment(
             doc,
             painter,
             child,
+            frame,
+            Vec2::new(f64::from(fragment.offset.x), f64::from(fragment.offset.y)),
             paper_origin,
             page_area_x,
             page_area_y,
@@ -316,6 +327,7 @@ fn draw_fragment(
         );
     }
 }
+
 
 /// Draw one fragment's background and border.
 ///
@@ -328,10 +340,7 @@ fn draw_box(
     doc: &BaseDocument,
     painter: &super::BlitzDomPainter<'_, '_>,
     fragment: &Fragment,
-    paper_x: f64,
-    paper_y: f64,
-    page_area_x: f32,
-    page_area_y: f32,
+    frame: Affine,
     scale: f64,
     clip: Rect,
 ) {
@@ -359,19 +368,15 @@ fn draw_box(
         }
     }
 
-    let frame = super::create_css_rect(&style_arc, &layout, scale);
-    let origin = Vec2::new(
-        paper_x + f64::from(fragment.offset.x + page_area_x) * scale,
-        paper_y + f64::from(fragment.offset.y + page_area_y) * scale,
-    );
+    let css_frame = super::create_css_rect(&style_arc, &layout, scale);
     let cx = super::ElementCx {
         context: painter,
-        frame,
+        frame: css_frame,
         style: style_arc,
         scale,
         node,
         element,
-        transform: Affine::translate(origin),
+        transform: frame,
         clip_rect: clip,
         page_content_clip: None,
         band_applied: false,
@@ -403,7 +408,7 @@ fn draw_lines(
     node_id: NodeId,
     lines: LineRange,
     fragment_x: f32,
-    fragment_y: f32,
+    frame: Affine,
     paper_origin: Vec2,
     scale: f64,
     clip: Rect,
@@ -424,8 +429,12 @@ fn draw_lines(
     };
 
     let layout = node.unrounded_layout();
-    let content_left = fragment_x + layout.border.left + layout.padding.left;
-    let content_top = fragment_y + layout.border.top + layout.padding.top;
+    // The frame is at the fragment's border-box origin; text hangs off its content box.
+    let content_frame = frame
+        * Affine::translate((
+            f64::from(layout.border.left + layout.padding.left) * scale,
+            f64::from(layout.border.top + layout.padding.top) * scale,
+        ));
 
     #[cfg(feature = "writing-mode")]
     let vertical = crate::text::vertical_text(doc, node_id, scale);
@@ -474,35 +483,31 @@ fn draw_lines(
     } else {
         first_line.metrics().block_min_coord
     });
-    let device_origin = match vertical.as_ref() {
+    // The fragment's first line sits at its content box's block start; Parley measured every
+    // line from the layout origin, so shift the origin back by that first line's offset. A
+    // `vertical-rl` fragment right-aligns the slice inside the page area.
+    let transform = match vertical.as_ref() {
         #[cfg(feature = "writing-mode")]
         Some(vertical) => {
-            let content_left_device = paper_origin.x + f64::from(content_left) * scale;
             let x = if vertical.block_axis_starts_at_right {
-                content_left_device
-                    + f64::from(content_block_width) * scale
-                    + first_line_top
+                f64::from(content_block_width) * scale + first_line_top
                     - f64::from(vertical.block_extent)
             } else {
-                content_left_device - first_line_top
+                -first_line_top
             };
-            Vec2::new(x, paper_origin.y + f64::from(content_top) * scale)
+            content_frame * Affine::translate((x, 0.0))
         }
         #[cfg(not(feature = "writing-mode"))]
         Some(_) => unreachable!(),
-        None => Vec2::new(
-            paper_origin.x + f64::from(content_left) * scale,
-            paper_origin.y + f64::from(content_top) * scale - first_line_top,
-        ),
+        None => content_frame * Affine::translate((0.0, -first_line_top)),
     };
     #[cfg(debug_assertions)]
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
         eprintln!(
-            "v2 draw {node_id:?} lines {}..{} fragment ({fragment_x},{fragment_y}) origin {device_origin:?} first_top {first_line_top}",
+            "v2 draw {node_id:?} lines {}..{} fragment_x {fragment_x} first_top {first_line_top}",
             lines.start, lines.end
         );
     }
-    let transform = Affine::translate(device_origin);
     let cull_rect = if transform.determinant().abs() < f64::EPSILON {
         Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
     } else {

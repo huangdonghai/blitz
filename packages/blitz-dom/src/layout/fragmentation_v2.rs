@@ -526,39 +526,19 @@ fn build_fragment(
             token.kind == BreakTokenKind::Flex && token.node == flex_taffy
         };
         if incoming_token.is_some_and(flex_token) || token.is_some_and(flex_token) {
-            // The flex algorithm lays the container out in logical coordinates; the fragment
-            // tree reads physical ones. The token's cut is a logical block offset, so the
-            // builder maps it onto the container's physical block axis and shifts the items by
-            // the matching physical amount.
-            let vertical = node.writing_mode().is_vertical();
-            let vertical_rl = node.writing_mode().is_vertical_rl();
+            // The flex algorithm lays its items out in the container's axes, where `y` is the
+            // block axis in every writing mode — physicalise mirrors those coordinates only
+            // when the tree is read for painting. The token's cut is the same block offset,
+            // so the whole window is measured along `y`.
             let draw_layout = *node.unrounded_layout();
-            let block_start_inset = if vertical {
-                if vertical_rl {
-                    draw_layout.border.right + draw_layout.padding.right
-                } else {
-                    draw_layout.border.left + draw_layout.padding.left
-                }
-            } else {
-                draw_layout.border.top + draw_layout.padding.top
-            };
-            let block_end_inset = if vertical {
-                if vertical_rl {
-                    draw_layout.border.left + draw_layout.padding.left
-                } else {
-                    draw_layout.border.right + draw_layout.padding.right
-                }
-            } else {
-                draw_layout.border.bottom + draw_layout.padding.bottom
-            };
+            let block_start_inset = draw_layout.border.top + draw_layout.padding.top;
             let start = match incoming_token.filter(|token| flex_token(*token)) {
                 Some(token) => token.consumed_block_size,
                 None => 0.0,
             };
             // The container's layout size is this fragment's, not the full flow's; the
             // children still carry their continuous positions, so their furthest edge is the
-            // flow's content end. A vertical-rl child's position is measured from the full
-            // block's right edge, which the first child's edge plus the block-start inset gives.
+            // flow's content end.
             let mut max_extent: f32 = 0.0;
             let children = node.layout_children.borrow();
             if let Some(children) = children.as_ref() {
@@ -568,19 +548,11 @@ fn build_fragment(
                         continue;
                     }
                     let child_layout = child.unrounded_layout();
-                    let extent = if vertical {
-                        child_layout.location.x + child_layout.size.width
-                    } else {
-                        child_layout.location.y + child_layout.size.height
-                    };
+                    let extent = child_layout.location.y + child_layout.size.height;
                     max_extent = max_extent.max(extent);
                 }
             }
-            let content_end = if vertical_rl {
-                max_extent + block_start_inset - block_end_inset
-            } else {
-                max_extent
-            };
+            let content_end = max_extent;
             let end = match token.filter(|token| flex_token(*token)) {
                 Some(token) => token.consumed_block_size.min(content_end),
                 None => content_end,
@@ -588,15 +560,7 @@ fn build_fragment(
             // The fragment's content starts at the cut unless the first fragment's own inset
             // comes later; the item window is measured from the cut itself.
             let content_start = start.max(block_start_inset);
-            // The physical shift maps the block coordinate onto the fragment's block axis. A
-            // horizontal or vertical-lr fragment starts at the block start, while a
-            // vertical-rl fragment's block start is its right edge, so the items shift left by
-            // the part of the flow after the fragment's end.
-            let paint_shift = if vertical_rl {
-                content_end - end
-            } else {
-                content_start - block_start_inset
-            };
+            let paint_shift = content_start - block_start_inset;
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
@@ -608,40 +572,19 @@ fn build_fragment(
                         continue;
                     }
                     let child_layout = child.unrounded_layout();
-                    let block_size = if vertical {
-                        child_layout.size.width
-                    } else {
-                        child_layout.size.height
-                    };
+                    let block_size = child_layout.size.height;
                     if block_size <= 0.0 {
                         continue;
                     }
-                    let block_start = if vertical {
-                        if vertical_rl {
-                            // The full block's right edge, then back to this child's start.
-                            max_extent + block_start_inset
-                                - (child_layout.location.x + child_layout.size.width)
-                        } else {
-                            child_layout.location.x
-                        }
-                    } else {
-                        child_layout.location.y
-                    };
+                    let block_start = child_layout.location.y;
                     if block_start + block_size <= content_start + 0.5
                         || block_start >= end - 0.5
                     {
                         continue;
                     }
-                    let child_offset = if vertical {
-                        Point {
-                            x: offset.x + child_layout.location.x - paint_shift,
-                            y: offset.y + child_layout.location.y,
-                        }
-                    } else {
-                        Point {
-                            x: offset.x + child_layout.location.x,
-                            y: offset.y + child_layout.location.y - paint_shift,
-                        }
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y - paint_shift,
                     };
                     let window = (content_start - block_start, end - block_start);
                     let child_fragment = build_fragment_windowed(
@@ -1053,29 +996,21 @@ fn build_fragment_windowed(
     let Some(children) = children.as_ref() else {
         return fragment;
     };
-    let vertical = node.writing_mode().is_vertical();
-    let vertical_rl = node.writing_mode().is_vertical_rl();
-    let item_width = node.unrounded_layout().size.width;
     for &child_id in children.iter() {
         let child = &doc.nodes[child_id];
         if child.taffy_display() == Display::None || child.is_out_of_flow() {
             continue;
         }
         let child_layout = child.unrounded_layout();
-        let top = if vertical {
-            if vertical_rl {
-                item_width - (child_layout.location.x + child_layout.size.width)
-            } else {
-                child_layout.location.x
-            }
-        } else {
-            child_layout.location.y
-        };
-        let size = if vertical {
-            child_layout.size.width
-        } else {
-            child_layout.size.height
-        };
+        // The window is the flex container's block window, and every box below it is laid
+        // out in the same axes: `y` is the block axis in every writing mode. A zero-height
+        // wrapper around a float has no size of its own but still paints the float, so the
+        // overflow reaches into the window too.
+        let top = child_layout.location.y;
+        let size = child_layout
+            .size
+            .height
+            .max(child_layout.scrollable_overflow_rect.bottom);
         let bottom = top + size;
         if bottom <= window.0 + 0.5 || top >= window.1 - 0.5 {
             continue;

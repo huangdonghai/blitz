@@ -451,13 +451,12 @@ impl BaseDocument {
     ///
     /// An orthogonal descendant's page names are not part of the outer page's name sequence,
     /// so any document that mixes writing-mode families keeps the v1 page plan. A vertical
-    /// flow additionally falls back for the flex, grid, table and multicol branches, which
-    /// place their children along physical y. Plain block and text flows use v2.
+    /// flow additionally falls back for a multi-column container, whose column sequence is
+    /// anchored on page rows. Plain block, text, table, flex and grid flows use v2.
     #[cfg(feature = "writing-mode")]
     fn has_v2_fallbacks(&self, flow_vertical: bool) -> bool {
         use style::values::computed::length::NonNegativeLengthOrAuto;
         use style::values::computed::ColumnCount;
-        use style::values::specified::box_::DisplayInside;
         let root_id = self.root_element().id;
         for (id, node) in self.tree().iter() {
             let non_rendered = node.element_data().is_some_and(|element| {
@@ -486,10 +485,8 @@ impl BaseDocument {
             let Some(styles) = node.primary_styles() else {
                 continue;
             };
-            let display = styles.clone_display();
-            if matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid) {
-                return true;
-            }
+            // Flex and grid both cut along the algorithm's own block axis, which the
+            // fragment tree carries, so only a multi-column container still needs v1.
             let columns = matches!(
                 styles.clone_column_count(),
                 ColumnCount::Integer(number) if number.0 > 1
