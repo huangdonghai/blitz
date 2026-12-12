@@ -2444,6 +2444,9 @@ impl LayoutPassState<'_> {
         block_ctx: &mut BlockContext<'_>,
     ) -> taffy::LayoutOutput {
         let scale = self.viewport.scale();
+        // An atomic inline box that continues into the next fragmentainer (an inline-table
+        // carrying its avoid) moves the inline root's continuation with it.
+        let mut atomic_break_token: Option<taffy::BreakToken> = None;
         let LayoutInput {
             known_dimensions,
             parent_size,
@@ -2952,6 +2955,9 @@ impl LayoutPassState<'_> {
                 let mut box_inputs = box_inputs;
                 let mut output =
                     self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+                if let Some(token) = output.break_token {
+                    atomic_break_token.get_or_insert(token);
+                }
                 if auto_inline_size {
                     let refreshed = self.nodes[NodeId::from_u64(ibox.id)]
                         .element_data()
@@ -4507,6 +4513,9 @@ impl LayoutPassState<'_> {
         // token names the first line the next fragmentainer continues at. A line box is atomic;
         // the cut never falls inside one, so a line belongs to exactly one fragment.
         let mut break_token = None;
+        if atomic_break_token.is_some() {
+            break_token = atomic_break_token;
+        }
         if inputs.run_mode == RunMode::PerformLayout {
             if let Some(fragmentainer) = inputs.fragmentainer {
                 if inputs.known_dimensions.height.is_none() {
