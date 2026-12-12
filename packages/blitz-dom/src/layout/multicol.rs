@@ -438,6 +438,7 @@ impl LayoutPassState<'_> {
                 content_width,
                 definite,
                 flow_end,
+                page_depth,
             );
             (bands, height, 1)
         } else {
@@ -680,8 +681,18 @@ impl LayoutPassState<'_> {
         content_width: f32,
         definite: Option<f32>,
         flow_end: f32,
+        page_depth: Option<f32>,
     ) -> (ThinVec<Band>, f32) {
         let stride = columns.width + columns.gap;
+        // In a paged container an auto-height run fills whole page rows, so the next
+        // run starts at the next page's content edge; that is what puts a spanner on
+        // its own page (column-balancing-paged-001).
+        let page_step = |height: f32| match page_depth {
+            Some(depth) if definite.is_none() && depth > 0.5 => {
+                (height / depth).ceil().max(1.0) * depth
+            }
+            _ => height,
+        };
         let mut runs: Vec<Segment> = segments.to_vec();
         let last = runs.last().map(|run| run.end).unwrap_or(0.0);
         // Content the children do not account for — the container's own lines, a box that
@@ -720,6 +731,8 @@ impl LayoutPassState<'_> {
             offset += (run.start - cursor).max(0.0);
             cursor = run.end;
             if run.spanned {
+                let run_depth = run.end - run.start;
+                let step = page_step(run_depth);
                 bands.push(Band {
                     start: run.start,
                     end: run.end,
@@ -728,10 +741,10 @@ impl LayoutPassState<'_> {
                         y: offset,
                     },
                     cross: content_width,
-                    depth: run.end - run.start,
+                    depth: page_depth.unwrap_or(run_depth),
                 });
-                offset += run.end - run.start;
-                spent += run.end - run.start;
+                offset += step;
+                spent += step;
                 continue;
             }
             let run_height = run.end - run.start;
@@ -791,11 +804,12 @@ impl LayoutPassState<'_> {
                 // the reason measuring this by the run instead loses that pair. The clip is a separate
                 // number: `BreakPlan::fragment_rect` cuts at `end - start`, so the depth here never
                 // decides how much of a run's content shows.
-                band.depth = definite.unwrap_or(height);
+                band.depth = definite.or(page_depth).unwrap_or(height);
                 bands.push(band);
             }
-            offset += height;
-            spent += height;
+            let step = page_step(height);
+            offset += step;
+            spent += step;
         }
         (bands, (offset - insets.top).max(0.0))
     }
