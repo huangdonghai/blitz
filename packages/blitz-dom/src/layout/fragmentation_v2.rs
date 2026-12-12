@@ -1051,12 +1051,57 @@ impl BaseDocument {
             fragment.page_name = page_name;
             // Keep the boxes whose first fragment lands here and those continuing from the
             // previous page; a fitting box that the page pass merely re-laid is not attached.
+            // An out-of-flow box whose static position sits on this page's in-flow end belongs
+            // to the next page, exactly where a block-flow break at that boundary would put
+            // it (page-name breaks inside a wrapper, for example).
             let laid_out = std::mem::take(&mut state.oof_laid_out);
+            // The page's in-flow content ends at the last in-flow child's border box, not at the
+            // root's margin box: a trailing child margin must not claim an out-of-flow box whose
+            // static position sits on the page-name break.
+            let root_layout = *state.nodes[root].unrounded_layout();
+            let content_start = if vertical_flow {
+                root_layout.location.x
+            } else {
+                root_layout.location.y
+            };
+            let content_end = {
+                let mut content_end = content_start;
+                let root_children = state.nodes[root].layout_children.borrow();
+                if let Some(root_children) = root_children.as_ref() {
+                    for &child in root_children.iter() {
+                        let child_node = &state.nodes[child];
+                        if child_node.taffy_display() == Display::None
+                            || child_node.is_out_of_flow()
+                        {
+                            continue;
+                        }
+                        let child_layout = child_node.unrounded_layout();
+                        content_end = content_end.max(if vertical_flow {
+                            child_layout.location.x + child_layout.size.width
+                        } else {
+                            child_layout.location.y + child_layout.size.height
+                        });
+                    }
+                }
+                content_end
+            };
+            let content_has = content_end > content_start + 0.5;
             state.oof_laid_out = laid_out
                 .into_iter()
                 .filter(|node| {
-                    !placed_oof.contains(node)
-                        || state.oof_fragment_tokens.contains_key(node)
+                    if placed_oof.contains(node) {
+                        return state.oof_fragment_tokens.contains_key(node);
+                    }
+                    if !content_has {
+                        return true;
+                    }
+                    let node_layout = *state.nodes[dom_node_id(*node)].unrounded_layout();
+                    let static_start = if vertical_flow {
+                        node_layout.location.x
+                    } else {
+                        node_layout.location.y
+                    };
+                    static_start < content_end - 0.5
                 })
                 .collect();
             for node in &state.oof_laid_out {
