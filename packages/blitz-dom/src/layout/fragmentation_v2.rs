@@ -832,14 +832,16 @@ fn build_multicol_fragment(
         .expect("a multi-column fragment is built from its plan");
     // A paged container's plan cuts its flow into page rows; the page driver hands the row it
     // resumed at through the token, and the row's content belongs at the top of this page. A
-    // container inside another column has one row and stacks its bands continuously.
+    // container inside another column has rows stacked in the parent's flow instead: it draws
+    // every row where the flow put it, and the parent column's clip selects the visible one.
+    let nested = plan.nested_rows;
     let paged = plan.page_depth.is_some() && plan.page_rows > 0;
     let last_row = plan.page_rows.saturating_sub(1) as u32;
     let node_taffy = taffy_node_id(node_id);
     let column_token = |token: BreakToken| {
         token.kind == BreakTokenKind::Column && token.node == node_taffy
     };
-    let row = if paged {
+    let row = if paged && !nested {
         incoming_token
             .filter(|token| column_token(*token))
             .map_or(0, |token| token.child_index.min(last_row))
@@ -849,7 +851,11 @@ fn build_multicol_fragment(
     let stride = plan
         .page_stride
         .unwrap_or_else(|| plan.page_depth.unwrap_or(0.0));
-    let row_shift = if paged { row as f32 * stride } else { 0.0 };
+    let row_shift = if paged && !nested {
+        row as f32 * stride
+    } else {
+        0.0
+    };
 
     let mut fragment = Fragment {
         node: node_id,
@@ -866,12 +872,18 @@ fn build_multicol_fragment(
         margin_anchors: Vec::new(),
     };
     // `box-decoration-break: slice` draws the container's own start edge on its first fragment
-    // and its end edge on the last, exactly as it does for any box cut across pages.
-    fragment.flags.is_first = !paged || row == 0;
-    fragment.flags.is_last = !paged || row >= last_row;
+    // and its end edge on the last, exactly as it does for any box cut across pages. A nested
+    // container is one box whose rows are placed in the parent's flow: the box's own edges are
+    // where they are and the parent column's clip shows the part that belongs to it.
+    fragment.flags.is_first = nested || !paged || row == 0;
+    fragment.flags.is_last = nested || !paged || row >= last_row;
 
     // The column rules of this row, shifted onto the page it fragments.
-    for rule in plan.rules.iter().filter(|rule| !paged || rule.row == row) {
+    for rule in plan
+        .rules
+        .iter()
+        .filter(|rule| nested || !paged || rule.row == row)
+    {
         fragment.column_rules.push(Rect {
             left: offset.x + rule.left,
             top: offset.y + rule.top - row_shift,
@@ -901,7 +913,11 @@ fn build_multicol_fragment(
         .map(|children| children.to_vec())
         .unwrap_or_default();
 
-    for band in plan.bands.iter().filter(|band| !paged || band.row == row) {
+    for band in plan
+        .bands
+        .iter()
+        .filter(|band| nested || !paged || band.row == row)
+    {
         let rect = plan.fragment_rect(band);
         let clip = Rect {
             left: offset.x + rect.left,
@@ -911,6 +927,10 @@ fn build_multicol_fragment(
         };
         let translate = plan.translate(band);
         let band_depth = (band.end - band.start).max(0.0);
+        // The band's `end` is the far edge of its fragmentainer, which a last band reaches past
+        // the content that actually stopped there. Only the content slice belongs to the band:
+        // the next run's boxes are not this band's to draw.
+        let slice_end = band.content_end.max(band.start);
 
         // The lines this band holds: a line belongs to the band whose flow slice its top falls
         // in. A line taller than the band is still drawn whole; the clip shaves what overflows.
@@ -921,7 +941,7 @@ fn build_multicol_fragment(
             let mut end_index = 0u32;
             for (index, start) in starts.iter().enumerate() {
                 let top = insets_top + start;
-                if top >= band.start - 0.5 && top < band.end - 0.5 {
+                if top >= band.start - 0.5 && top < slice_end - 0.5 {
                     if start_index.is_none() {
                         start_index = Some(index as u32);
                         first_line = *start;
@@ -970,13 +990,33 @@ fn build_multicol_fragment(
             let child_layout = child.unrounded_layout();
             let top = child_layout.location.y;
             let bottom = top + child_layout.size.height;
-            if bottom <= band.start + 0.5 || top >= band.end - 0.5 {
+            if bottom <= band.start + 0.5 || top >= slice_end - 0.5 {
                 continue;
             }
-            let child_offset = Point {
+            let mut child_offset = Point {
                 x: offset.x + child_layout.location.x + translate.x,
                 y: offset.y + child_layout.location.y + translate.y - row_shift,
             };
+            // An inline root holds lines, not boxes: the band keeps only the lines whose flow
+            // position it reaches, and the fragment starts at the first of them. Without this,
+            // every band's copy of the box would claim every line of the text layout.
+            if child.flags.is_inline_root() {
+                let Some((range, first)) =
+                    band_line_range(doc, child_id, &child_layout, band.start, slice_end)
+                else {
+                    continue;
+                };
+                child_offset.y += first;
+                placement.children.push(build_inline_fragment(
+                    doc,
+                    child_id,
+                    fragmentainer,
+                    child_offset,
+                    &child_layout,
+                    range,
+                ));
+                continue;
+            }
             placement.children.push(build_fragment(
                 doc,
                 child_id,
@@ -1020,6 +1060,66 @@ fn build_multicol_fragment(
         ));
     }
 
+    fragment
+}
+
+/// The lines of an inline root whose flow position falls inside a column band, and where the
+/// first of them sits relative to the box's content top.
+fn band_line_range(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    layout: &taffy::Layout,
+    band_start: f32,
+    band_end: f32,
+) -> Option<(LineRange, f32)> {
+    let text = doc.nodes[node_id]
+        .element_data()?
+        .inline_layout_data
+        .as_ref()?;
+    let scale = text.layout.scale();
+    let insets = layout.border.top + layout.padding.top;
+    let starts = text.line_block_starts();
+    let mut range: Option<LineRange> = None;
+    let mut first = 0.0;
+    for (index, start) in starts.iter().enumerate() {
+        let top = layout.location.y + insets + start / scale;
+        if top >= band_start - 0.5 && top < band_end - 0.5 {
+            match range.as_mut() {
+                Some(range) => range.end = index as u32 + 1,
+                None => {
+                    first = start / scale;
+                    range = Some(LineRange {
+                        start: index as u32,
+                        end: index as u32 + 1,
+                    });
+                }
+            }
+        }
+    }
+    range.map(|range| (range, first))
+}
+
+/// A fragment of an inline root holding only one column band's lines.
+fn build_inline_fragment(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    layout: &taffy::Layout,
+    lines: LineRange,
+) -> Fragment {
+    let node = &doc.nodes[node_id];
+    let mut fragment = Fragment::new(node_id, fragmentainer, offset, layout.size);
+    fragment.lines = Some(lines);
+    fragment.flags.is_first = lines.start == 0;
+    let text = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref());
+    let line_count = text.map_or(0, |text| text.layout.len() as u32);
+    fragment.flags.is_last = lines.end >= line_count;
+    if let Some(text) = text {
+        fragment.margin_anchors = text.margin_anchors.clone();
+    }
     fragment
 }
 

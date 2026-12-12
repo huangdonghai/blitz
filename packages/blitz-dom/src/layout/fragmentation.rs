@@ -446,6 +446,10 @@ pub struct BreakPlan {
     pub page_stride: Option<f32>,
     /// For a paged multi-column container: how many page rows its content occupies.
     pub page_rows: usize,
+    /// The rows are stacked inside a parent column sequence rather than being pages of their
+    /// own: the fragment tree draws every row at its flow position and lets the parent column's
+    /// clip select the visible one.
+    pub nested_rows: bool,
     /// The container's column rules, in the same coordinates as the bands' origins.
     pub rules: Vec<ColumnRule>,
     /// Where the flow's content actually stops. The last band is drawn to its fragmentainer's depth,
@@ -3532,6 +3536,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         page_depth: None,
         page_stride: None,
         page_rows: 0,
+        nested_rows: false,
         rules: Vec::new(),
         flow_end: content_end,
         // A page's bands already carry the page's absolute position, and the content laid out into a
