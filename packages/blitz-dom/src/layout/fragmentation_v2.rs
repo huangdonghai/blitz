@@ -77,6 +77,9 @@ pub struct Fragment {
     pub break_token: Option<BreakToken>,
     /// Fragments of this box's children, in paint order.
     pub children: Vec<Fragment>,
+    /// Margin-note anchors this fragment's lines carry, in document order. The page driver
+    /// collects them so notes can be placed against the fragment they were anchored in.
+    pub margin_anchors: Vec<crate::node::MarginNoteAnchor>,
 }
 
 impl Fragment {
@@ -92,6 +95,7 @@ impl Fragment {
             page_name: None,
             break_token: None,
             children: Vec::new(),
+            margin_anchors: Vec::new(),
         }
     }
 
@@ -301,6 +305,7 @@ fn build_fragment(
         page_name: None,
         break_token: token.filter(|token| token.node == taffy_node_id(node_id)),
         children: Vec::new(),
+        margin_anchors: Vec::new(),
     };
 
     // An inline root holds lines, not boxes. Its full text layout is on the node; the fragment
@@ -324,6 +329,7 @@ fn build_fragment(
             fragment.lines = Some(LineRange { start, end });
             fragment.flags.is_first = start == 0;
             fragment.flags.is_last = end >= line_count;
+            fragment.margin_anchors = text.margin_anchors.clone();
         }
         // Atomic inline boxes on the page (an inline-block, an inline-table) are real box
         // fragments too: build them under the inline root so paint and hit testing see them
@@ -1038,6 +1044,7 @@ fn build_fragment_windowed(
         page_name: None,
         break_token: None,
         children: Vec::new(),
+        margin_anchors: Vec::new(),
     };
     fragment.flags.is_first = window.0 <= 0.5;
     fragment.flags.is_last = window.1 >= layout.size.height - 0.5;

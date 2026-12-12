@@ -323,7 +323,7 @@ pub enum MarginNoteSide {
     InlineEnd,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MarginNoteAnchor {
     pub node_id: NodeId,
     /// Body line whose block-start the note group aligns to.
