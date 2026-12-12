@@ -113,7 +113,7 @@ struct PendingNote {
     content: TextLayout,
 }
 
-struct PlacedGroup {
+pub(crate) struct PlacedGroup {
     root_id: NodeId,
     root: RootGeometry,
     wm: stylo_taffy::WritingMode,
@@ -717,7 +717,9 @@ fn content_extent(value: Option<f32>, natural: f32, border_box: bool, noncontent
         .unwrap_or(natural)
 }
 
-pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
+/// Measure and stack the margin notes for the current document, without deciding which page
+/// each note group lands on. The page plan (v1) or the fragment tree (v2) paginates the result.
+pub(crate) fn place_margin_note_groups(doc: &mut BaseDocument) -> Vec<PlacedGroup> {
     let scale = doc.viewport().scale();
     let page = page_rect(doc);
     let page_plan = doc
@@ -745,7 +747,7 @@ pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
     doc.margin_note_roots.sort_unstable();
     doc.margin_note_roots.dedup();
     if anchors.is_empty() {
-        return;
+        return Vec::new();
     }
 
     let mut seen = HashSet::new();
@@ -1253,7 +1255,17 @@ pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
         occupied = start + plan.outer_block;
     }
 
+    placed_groups
+}
+
+pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
+    let scale = doc.viewport().scale();
+    let page_plan = doc
+        .try_root_element()
+        .and_then(|root| root.break_plan.as_deref().cloned());
+    let mut placed_groups = place_margin_note_groups(doc);
     paginate_margin_groups(page_plan.as_ref(), scale, &mut placed_groups);
+    let mut pass = crate::layout::LayoutPassState::new(doc);
     for placed in placed_groups {
         let node = &mut pass.nodes[placed.root_id];
         if let Some(text) = node
