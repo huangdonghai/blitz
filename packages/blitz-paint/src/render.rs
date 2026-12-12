@@ -1700,6 +1700,7 @@ impl ElementCx<'_, '_> {
                 cull_rect,
                 &self.context.selection,
                 &mut draw_text_context,
+                0..text_layout.layout.len(),
             );
             crate::text::stroke_interline_notes(
                 scene,

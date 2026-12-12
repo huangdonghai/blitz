@@ -1140,7 +1140,10 @@ impl BaseDocument {
         let mut line_starts: HashMap<crate::NodeId, u32> = HashMap::new();
 
         let mut content_page = 0usize;
-        let mut last_logical_layout: Option<taffy::Layout> = None;
+        // How much of the root's block axis the page sequence has consumed. A page
+        // that ends at a break consumes at most its own depth; the last one carries
+        // the content that overflowed it, which is paper the sequence still needs.
+        let mut consumed_block = 0.0f32;
         let mut vertical_flow = false;
         let mut oof_tokens: HashMap<taffy::NodeId, taffy::BreakToken> = HashMap::new();
         // Out-of-flow boxes that have already had their first fragment placed. A box that the
@@ -1222,7 +1225,12 @@ impl BaseDocument {
                     token,
                     token.and_then(|token| token.page_name) != last_page_name,
                 );
-            last_logical_layout = Some(logical_layout);
+            let block_depth = if vertical_flow { area.width } else { area.height };
+            consumed_block += if next_token.is_some() {
+                logical_layout.size.height.min(block_depth)
+            } else {
+                logical_layout.size.height
+            };
             // The layouts the page produced are in the flow's logical axes; the fragment tree
             // and painter read physical page coordinates, exactly like the v1 path's
             // physicalise step.
@@ -1333,11 +1341,11 @@ impl BaseDocument {
         // A box that asked for more space than a page and could not be fragmented (an empty
         // body with a height, a monolithic block) still prints its overflow across the pages
         // the v1 page plan counted: add the paper the root's own block size reaches, so page
-        // backgrounds and `:first`/`:left`/`:right` rules cover it. The last page's logical
-        // layout height is the block size of its fragment in the flow's axes.
+        // backgrounds and `:first`/`:left`/`:right` rules cover it. The pages the loop already
+        // filled count as far as each one reached; the last page carries the overflow.
         let block_depth = if vertical_flow { area.width } else { area.height };
-        if let Some(logical) = last_logical_layout {
-            let pages_for_root = (logical.size.height / block_depth).ceil() as usize;
+        if consumed_block > 0.0 {
+            let pages_for_root = (consumed_block / block_depth).ceil() as usize;
             while tree.page_count() < pages_for_root {
                 let page_index = tree.page_count();
                 tree.push_page(Fragment::new(

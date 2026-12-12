@@ -2082,6 +2082,7 @@ pub(crate) fn stroke_inline_notes(
     cull_rect: Rect,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
+    lines: std::ops::Range<usize>,
 ) {
     #[cfg(feature = "writing-mode")]
     let vertical = vertical_text(doc, inline_root_id, scale);
@@ -2092,7 +2093,14 @@ pub(crate) fn stroke_inline_notes(
         return;
     }
 
-    for line in text_layout.layout.lines() {
+    // A note belongs to the line its inline box sits in: a fragment that does not hold
+    // that line must not paint the note into its own page.
+    for line in text_layout
+        .layout
+        .lines()
+        .skip(lines.start)
+        .take(lines.end.saturating_sub(lines.start))
+    {
         let justification_amount = line.justification_amount_per_opportunity();
         for item in line.items() {
             let PositionedLayoutItem::InlineBox(inline_box) = item else {

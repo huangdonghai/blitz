@@ -717,14 +717,246 @@ fn content_extent(value: Option<f32>, natural: f32, border_box: bool, noncontent
         .unwrap_or(natural)
 }
 
+/// Where a fragment-tree document's note anchors sit in a page flow.
+///
+/// v1 cuts one continuous layout, so a note's block position is one absolute flow coordinate.
+/// A fragment tree keeps only one page's slice at a time, so there is no such coordinate to
+/// read. This flow gives page `i` the window `[i * depth, (i + 1) * depth)` of a synthetic
+/// frame and records where each anchor line sits inside its own page's window; the placement
+/// and pagination code then stacks and slices notes exactly as it does against a v1
+/// `BreakPlan`.
+pub(crate) struct NoteFlow {
+    /// Synthetic geometry of each inline root that carries anchors. The block origin reads
+    /// as the flow's zero; the inline-axis fields stay page-local, like the painter's.
+    roots: HashMap<NodeId, RootGeometry>,
+    /// Flow coordinate of each note's anchor line, keyed by the note node.
+    declarations: HashMap<NodeId, f32>,
+}
+
+/// Build the page flow a fragment tree presents to margin-note placement.
+///
+/// Returns `None` when the document has no anchors: an empty flow cannot move a note, and
+/// the caller then needs neither the tree walk nor the band list.
+fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> {
+    let tree = doc.fragment_tree.as_ref()?;
+    let page = doc.page_box.as_ref()?;
+    let root_id = doc.try_root_element()?.id;
+    #[cfg(feature = "writing-mode")]
+    let wm = doc.root_layout_wm(root_id);
+    #[cfg(not(feature = "writing-mode"))]
+    let wm = stylo_taffy::WritingMode::empty();
+    let (axis, reversed) = if wm.is_vertical_rl() {
+        (FlowAxis::X, true)
+    } else if wm.is_vertical_lr() {
+        (FlowAxis::X, false)
+    } else if wm.is_vertical() {
+        return None;
+    } else {
+        (FlowAxis::Y, false)
+    };
+    let area = page.area();
+    let (depth, cross) = match axis {
+        FlowAxis::Y => (area.height, area.width),
+        FlowAxis::X => (area.width, area.height),
+    };
+    if depth <= 1.0 {
+        return None;
+    }
+    let scale = doc.viewport().scale();
+    let vertical = axis == FlowAxis::X;
+
+    let mut anchors = Vec::new();
+    for (root_id, node) in doc.nodes.iter() {
+        if let Some(text) = node
+            .element_data()
+            .and_then(|element| element.inline_layout_data.as_ref())
+        {
+            anchors.extend(
+                text.margin_anchors
+                    .iter()
+                    .copied()
+                    .map(|anchor| (root_id, anchor)),
+            );
+        }
+    }
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    anchors.retain(|(_, anchor)| seen.insert(anchor.node_id));
+
+    /// Where one inline root's fragment sits in the page flow.
+    struct LineFragment {
+        line_start: u32,
+        line_end: u32,
+        page: u32,
+        /// Page-local block position of the fragment's first line.
+        block_start: f32,
+        /// The first line's block coordinate in the text layout, in CSS pixels.
+        first_block: f32,
+    }
+    fn collect(
+        doc: &BaseDocument,
+        fragment: &crate::layout::fragmentation_v2::Fragment,
+        axis: FlowAxis,
+        reversed: bool,
+        scale: f32,
+        out: &mut HashMap<NodeId, Vec<LineFragment>>,
+    ) {
+        if let Some(lines) = fragment.lines {
+            let node = &doc.nodes[fragment.node];
+            let first = node
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+                .and_then(|text| text.layout.get(lines.start as usize));
+            if let Some(first) = first {
+                // The painter places a fragment's first line at its content edge: the
+                // content box's block start for a horizontal flow, the block-start edge
+                // of the content box for a vertical one.
+                let layout = node.unrounded_layout();
+                let block_start = match axis {
+                    FlowAxis::Y => {
+                        fragment.offset.y + layout.border.top + layout.padding.top
+                    }
+                    FlowAxis::X if reversed => {
+                        fragment.offset.x + layout.size.width
+                            - layout.border.right
+                            - layout.padding.right
+                    }
+                    FlowAxis::X => {
+                        fragment.offset.x + layout.border.left + layout.padding.left
+                    }
+                };
+                out.entry(fragment.node).or_default().push(LineFragment {
+                    line_start: lines.start,
+                    line_end: lines.end,
+                    page: fragment.fragmentainer,
+                    block_start,
+                    first_block: first.metrics().block_min_coord / scale,
+                });
+            }
+        }
+        for child in &fragment.children {
+            collect(doc, child, axis, reversed, scale, out);
+        }
+    }
+    let mut fragments: HashMap<NodeId, Vec<LineFragment>> = HashMap::new();
+    for index in 0..tree.page_count() {
+        if let Some(page_fragment) = tree.page(index) {
+            collect(doc, page_fragment, axis, reversed, scale, &mut fragments);
+        }
+    }
+
+    let mut flow = NoteFlow {
+        roots: HashMap::new(),
+        declarations: HashMap::new(),
+    };
+    for &(root_id, anchor) in &anchors {
+        let node = &doc.nodes[root_id];
+        let Some(text) = node
+            .element_data()
+            .and_then(|element| element.inline_layout_data.as_ref())
+        else {
+            continue;
+        };
+        let Some(line) = text.layout.get(anchor.line_index) else {
+            continue;
+        };
+        let Some(candidates) = fragments.get(&root_id) else {
+            continue;
+        };
+        let line_index = anchor.line_index as u32;
+        let block_min = line.metrics().block_min_coord / scale;
+        let mut chosen: Option<(f32, u32)> = None;
+        for candidate in candidates {
+            if line_index < candidate.line_start || line_index >= candidate.line_end {
+                continue;
+            }
+            let offset = block_min - candidate.first_block;
+            let local = if vertical && reversed {
+                candidate.block_start - offset
+            } else {
+                candidate.block_start + offset
+            };
+            // A cloned page row repeats a line range on every page it was shifted onto;
+            // only the copy whose line lands inside the page is where it is painted.
+            if local >= -0.5 && local <= depth + 0.5 {
+                chosen = Some((local, candidate.page));
+                break;
+            }
+            chosen.get_or_insert((local, candidate.page));
+        }
+        let Some((local, page_index)) = chosen else {
+            continue;
+        };
+        // A line within rounding of the page edge must still land inside its page's
+        // window, or pagination would treat the note as starting after the page.
+        let local = local.clamp(0.0, depth);
+        flow.declarations.insert(
+            anchor.node_id,
+            page_index as f32 * depth + if vertical && reversed { depth - local } else { local },
+        );
+
+        if !flow.roots.contains_key(&root_id) {
+            let Some(mut geometry) = root_geometry(doc, root_id) else {
+                continue;
+            };
+            match axis {
+                FlowAxis::Y => {
+                    let inset = geometry.content_y - geometry.border_y;
+                    geometry.content_y = 0.0;
+                    geometry.border_y = -inset;
+                }
+                FlowAxis::X => {
+                    let inset = geometry.content_x - geometry.border_x;
+                    geometry.content_x = 0.0;
+                    geometry.border_x = -inset;
+                    // The block progress is mapped against the page area's right edge,
+                    // which is what the reversed branch of `stack_position` subtracts.
+                    geometry.content_width = depth;
+                }
+            }
+            flow.roots.insert(root_id, geometry);
+        }
+    }
+    if flow.declarations.is_empty() {
+        return None;
+    }
+
+    let bands = (0..tree.page_count())
+        .map(|index| crate::layout::fragmentation::Band {
+            start: index as f32 * depth,
+            end: (index + 1) as f32 * depth,
+            origin: page.area_origin(index, axis),
+            cross,
+            depth,
+        })
+        .collect();
+    let plan = BreakPlan {
+        axis,
+        stride: match axis {
+            FlowAxis::Y => page.size.height,
+            FlowAxis::X => page.size.width,
+        },
+        bands,
+        reversed,
+        measure: if reversed { depth } else { 0.0 },
+        depth,
+        page_depth: None,
+        flow_end: tree.page_count() as f32 * depth,
+        cross_start: 0.0,
+    };
+    Some((plan, flow))
+}
+
 /// Measure and stack the margin notes for the current document, without deciding which page
 /// each note group lands on. The page plan (v1) or the fragment tree (v2) paginates the result.
-pub(crate) fn place_margin_note_groups(doc: &mut BaseDocument) -> Vec<PlacedGroup> {
+pub(crate) fn place_margin_note_groups(
+    doc: &mut BaseDocument,
+    flow: Option<&NoteFlow>,
+) -> Vec<PlacedGroup> {
     let scale = doc.viewport().scale();
     let page = page_rect(doc);
-    let page_plan = doc
-        .try_root_element()
-        .and_then(|root| root.break_plan.as_deref().cloned());
     let mut anchors = Vec::new();
     for (root_id, node) in doc.nodes.iter_mut() {
         if let Some(text) = node
@@ -761,14 +993,28 @@ pub(crate) fn place_margin_note_groups(doc: &mut BaseDocument) -> Vec<PlacedGrou
     for &(root_id, anchor) in &anchors {
         if !root_cache.contains_key(&root_id) {
             let node = &doc.nodes[root_id];
-            let Some(geometry) = root_geometry(doc, root_id) else {
-                continue;
+            let geometry = match flow.and_then(|flow| flow.roots.get(&root_id)) {
+                Some(geometry) => *geometry,
+                None if flow.is_some() => continue,
+                None => match root_geometry(doc, root_id) {
+                    Some(geometry) => geometry,
+                    None => continue,
+                },
             };
             let wm = node.writing_mode();
             let (start_margin, end_margin) = *root_margin_cache
                 .entry(wm.bits())
                 .or_insert_with(|| root_static_margins(doc, wm));
             root_cache.insert(root_id, (geometry, wm, start_margin, end_margin));
+        }
+        if let Some(flow) = flow {
+            // A fragment tree has no continuous layout to read a line's block position
+            // from; the flow recorded where the line was painted on its page instead.
+            let Some(&declaration) = flow.declarations.get(&anchor.node_id) else {
+                continue;
+            };
+            declarations.insert(anchor.node_id, declaration);
+            continue;
         }
         let node = &doc.nodes[root_id];
         let Some(text) = node
@@ -941,7 +1187,12 @@ pub(crate) fn place_margin_note_groups(doc: &mut BaseDocument) -> Vec<PlacedGrou
         } else {
             page.page_height()
         };
-        let declaration = *declarations.get(&anchor.node_id).unwrap_or(&0.0);
+        // An anchor without a declaration has no line to lean on — its layout was not
+        // committed, or a fragment tree has no window for it — and placing it at the
+        // page's block start would invent a note that was never anchored.
+        let Some(&declaration) = declarations.get(&anchor.node_id) else {
+            continue;
+        };
         let declaration_stack = stack_position(page, &geometry, declaration);
         pending.push(PendingNote {
             root_id,
@@ -1263,10 +1514,20 @@ pub(crate) fn resolve_margin_notes(doc: &mut BaseDocument) {
     let page_plan = doc
         .try_root_element()
         .and_then(|root| root.break_plan.as_deref().cloned());
-    let mut placed_groups = place_margin_note_groups(doc);
-    paginate_margin_groups(page_plan.as_ref(), scale, &mut placed_groups);
+    // A fragment-tree document has no page plan: the tree itself says which lines each
+    // page holds, and the synthetic flow turns that into the page windows the placement
+    // and pagination code expects.
+    let (plan, flow) = match page_plan {
+        Some(plan) => (Some(plan), None),
+        None => match fragment_tree_note_flow(doc) {
+            Some((plan, flow)) => (Some(plan), Some(flow)),
+            None => (None, None),
+        },
+    };
+    let mut placed_groups = place_margin_note_groups(doc, flow.as_ref());
+    paginate_margin_groups(plan.as_ref(), scale, &mut placed_groups);
     let mut pass = crate::layout::LayoutPassState::new(doc);
-    for placed in placed_groups {
+    for placed in placed_groups.drain(..) {
         let node = &mut pass.nodes[placed.root_id];
         if let Some(text) = node
             .element_data_mut()

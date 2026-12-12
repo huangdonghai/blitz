@@ -4541,6 +4541,10 @@ impl LayoutPassState<'_> {
                     if start_line < inline_layout.layout.len() {
                         let line_count = inline_layout.layout.len();
                         let scale = scale as f32;
+                        // A line's fragment starts at the interlinear slot that belongs to
+                        // it, not at the line box itself: an interline note painted in that
+                        // slot must move to the next page with the line it annotates.
+                        let line_starts = inline_layout.line_block_starts();
                         // The first fragment pays the box's top decoration; every later one
                         // begins where the previous one cut and pays none. The bottom edge is
                         // paid only by the fragment that holds the last line.
@@ -4554,7 +4558,11 @@ impl LayoutPassState<'_> {
                         let mut end_line = start_line;
                         for (index, line) in inline_layout.layout.lines().enumerate().skip(start_line) {
                             let metrics = line.metrics();
-                            let top = metrics.block_min_coord / scale;
+                            let top = line_starts
+                                .get(index)
+                                .copied()
+                                .unwrap_or(metrics.block_min_coord)
+                                / scale;
                             let bottom = metrics.block_max_coord / scale;
                             let first = *first_top.get_or_insert(top);
                             let height = bottom - first;
@@ -4601,10 +4609,7 @@ impl LayoutPassState<'_> {
                             && start_line == 0
                             && !fragmentainer.is_first
                         {
-                            let first = inline_layout
-                                .layout
-                                .get(0)
-                                .map_or(0.0, |line| line.metrics().block_min_coord / scale);
+                            let first = line_starts.first().copied().unwrap_or(0.0) / scale;
                             let last = inline_layout
                                 .layout
                                 .get(line_count - 1)

@@ -447,30 +447,6 @@ impl BaseDocument {
         self.deferred_construction_nodes.clear();
     }
 
-    /// Walk the nodes now that they're properly styled and transfer their styles to the taffy style system
-    ///
-    /// TODO: update taffy to use an associated type instead of slab key
-    /// TODO: update taffy to support traited styles so we don't even need to rely on taffy for storage
-    /// Whether any styled box places a margin or inline note.
-    ///
-    /// Notes are positioned by the v1 page plan and painted outside the fragment tree; the v2
-    /// painter does not carry them yet, so a document that uses them keeps the whole v1 page
-    /// path rather than silently dropping the notes.
-    fn has_notes(&self) -> bool {
-        for (_, node) in self.tree().iter() {
-            let Some(styles) = node.primary_styles() else {
-                continue;
-            };
-            if !matches!(
-                styles.clone__hutu_note_placement(),
-                crate::stylo_to_parley::stylo::HutuNotePlacement::None
-            ) {
-                return true;
-            }
-        }
-        false
-    }
-
     /// Whether the v2 fragment builder cannot carry this flow yet.
     ///
     /// An orthogonal descendant's page names are not part of the outer page's name sequence,
@@ -533,7 +509,7 @@ impl BaseDocument {
         // laying the flow out once and cutting it afterwards. Vertical flows now carry the
         // logical block axis; containers whose v2 branches still assume a horizontal axis take
         // the v1 path for the whole document.
-        if self.fragmentation_v2 && self.page_box.is_some() && !self.has_notes() {
+        if self.fragmentation_v2 && self.page_box.is_some() {
             #[cfg(feature = "writing-mode")]
             let vertical = {
                 // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root

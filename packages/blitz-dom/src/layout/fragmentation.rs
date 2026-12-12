@@ -565,10 +565,19 @@ impl BaseDocument {
     pub fn page_canvas(&self) -> Option<Size<f32>> {
         let page = self.page_box.as_ref()?;
         if let Some(tree) = &self.fragment_tree {
-            // The v2 slice is horizontal-only for now; pages stack down the paper.
-            return Some(Size {
-                width: page.size.width,
-                height: page.size.height * tree.page_count().max(1) as f32,
+            // A fragment-tree document stacks its pages along the flow's block axis,
+            // the same way the painter lays them out.
+            let count = tree.page_count().max(1) as f32;
+            return Some(if self.page_flow_is_vertical() {
+                Size {
+                    width: page.size.width * count,
+                    height: page.size.height,
+                }
+            } else {
+                Size {
+                    width: page.size.width,
+                    height: page.size.height * count,
+                }
             });
         }
         let plan = self.root_element().break_plan.as_deref()?;
@@ -598,10 +607,20 @@ impl BaseDocument {
     /// Whether the page sequence advances horizontally, as it does for a
     /// vertical writing mode, rather than down the paper.
     pub fn page_flow_is_vertical(&self) -> bool {
-        self.root_element()
-            .break_plan
-            .as_deref()
-            .is_some_and(|plan| plan.axis == FlowAxis::X)
+        if let Some(plan) = self.root_element().break_plan.as_deref() {
+            return plan.axis == FlowAxis::X;
+        }
+        // The fragment-tree path keeps no page plan; its page sequence runs along the
+        // root's block axis, the same axis the v2 driver fills.
+        #[cfg(feature = "writing-mode")]
+        {
+            let root_id = self.root_element().id;
+            self.root_layout_wm(root_id).is_vertical()
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            false
+        }
     }
 
     /// The page box that is currently being laid out, including its computed style.

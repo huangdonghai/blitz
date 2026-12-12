@@ -116,7 +116,145 @@ pub(crate) fn paint_page(
         &selection,
         &mut context,
     );
+    draw_margin_notes(
+        scene,
+        doc,
+        &painter,
+        page,
+        origin,
+        page_box.margin.left,
+        page_box.margin.top,
+        scale,
+        page_clip,
+        &selection,
+        &mut context,
+    );
     scene.pop_layer();
+}
+
+/// Paint the margin-note groups whose pagination places a piece on `page`.
+///
+/// A group's page fragments are in the page flow's coordinates: the block axis runs
+/// through the whole document and the inline axis is page-local. The note root's own
+/// box supplies that inline origin — the block shift is recomputed per fragment — so
+/// the same transform works on pages where the root has no line of its own.
+#[allow(clippy::too_many_arguments)]
+fn draw_margin_notes(
+    scene: &mut impl PaintScene,
+    doc: &BaseDocument,
+    painter: &super::BlitzDomPainter<'_, '_>,
+    page: usize,
+    paper_origin: Vec2,
+    page_area_x: f32,
+    page_area_y: f32,
+    scale: f64,
+    clip: Rect,
+    selection: &SelectionPaint,
+    context: &mut DrawTextContext,
+) {
+    // A fragment's page boxes are absolute flow coordinates, which count every sheet
+    // before this one; the page itself stands at a fixed flow origin inside the surface.
+    let flow_origin = doc.page_box_size().map_or(0.0, |size| {
+        if doc.page_flow_is_vertical() {
+            page as f64 * f64::from(size.width) * scale
+        } else {
+            page as f64 * f64::from(size.height) * scale
+        }
+    });
+    let page_transform = Affine::translate((
+        paper_origin.x - if doc.page_flow_is_vertical() { flow_origin } else { 0.0 },
+        paper_origin.y - if doc.page_flow_is_vertical() { 0.0 } else { flow_origin },
+    )) * Affine::scale(scale);
+    for &root_id in doc.margin_note_roots() {
+        let Some(node) = doc.get_node(root_id) else {
+            continue;
+        };
+        let Some(text_layout) = node
+            .element_data()
+            .and_then(|element| element.inline_layout_data.as_ref())
+        else {
+            continue;
+        };
+        if text_layout.margin_note_groups.is_empty() {
+            continue;
+        }
+        let position = node.absolute_position(0.0, 0.0);
+        let layout = node.final_layout();
+        let transform = Affine::translate(Vec2::new(
+            paper_origin.x
+                + f64::from(page_area_x + position.x + layout.border.left + layout.padding.left)
+                    * scale,
+            paper_origin.y
+                + f64::from(page_area_y + position.y + layout.border.top + layout.padding.top)
+                    * scale,
+        ));
+        for group in &text_layout.margin_note_groups {
+            for fragment in &group.page_fragments {
+                if fragment.page_index != page {
+                    continue;
+                }
+                let note_transform = transform
+                    * Affine::translate((
+                        f64::from(group.inline_dx) * scale,
+                        f64::from(group.inline_dy) * scale,
+                    ));
+                text::stroke_margin_note_group(
+                    scene,
+                    group,
+                    Some(fragment),
+                    doc,
+                    note_transform,
+                    page_transform,
+                    scale,
+                    root_id,
+                    clip,
+                    selection,
+                    context,
+                );
+                // Atomic boxes inside the note (an inline-block badge, a replaced
+                // image) are element boxes, not glyphs; the fragment tree does not
+                // carry them, so paint them at the same page-shifted transform the
+                // note's text uses.
+                let shift = text::margin_note_fragment_shift(
+                    group,
+                    fragment,
+                    doc,
+                    note_transform,
+                    page_transform,
+                    scale,
+                    root_id,
+                );
+                // An atomic box's own layout already carries its inline offset from
+                // the note's placement; only the per-page block shift is still
+                // missing. The note's `inline_dx`/`inline_dy` apply to its text
+                // layout, not to element boxes.
+                let atom_transform = transform * Affine::translate(shift);
+                for line in group
+                    .layout
+                    .lines()
+                    .skip(fragment.line_start)
+                    .take(fragment.line_end.saturating_sub(fragment.line_start))
+                {
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                            continue;
+                        };
+                        if inline_box.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        painter.render_element(
+                            scene,
+                            NodeId::from_u64(inline_box.id),
+                            atom_transform,
+                            clip,
+                            false,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Draw a fragment and its children.
@@ -150,6 +288,7 @@ fn draw_fragment(
         draw_lines(
             scene,
             doc,
+            painter,
             fragment.node,
             lines,
             fragment.offset.x + page_area_x,
@@ -260,6 +399,7 @@ fn draw_box(
 fn draw_lines(
     scene: &mut impl PaintScene,
     doc: &BaseDocument,
+    painter: &super::BlitzDomPainter<'_, '_>,
     node_id: NodeId,
     lines: LineRange,
     fragment_x: f32,
@@ -286,17 +426,36 @@ fn draw_lines(
     let layout = node.unrounded_layout();
     let content_left = fragment_x + layout.border.left + layout.padding.left;
     let content_top = fragment_y + layout.border.top + layout.padding.top;
-    let content_block_width = (layout.size.width
-        - layout.border.left
-        - layout.border.right
-        - layout.padding.left
-        - layout.padding.right)
-        .max(0.0);
 
     #[cfg(feature = "writing-mode")]
     let vertical = crate::text::vertical_text(doc, node_id, scale);
     #[cfg(not(feature = "writing-mode"))]
     let vertical = None;
+
+    // How wide the fragment's content box is along the block axis. For a horizontal flow
+    // that is the inline root's own layout width. A `vertical-rl` root measures its inline
+    // axis there instead, and the page shows a slice of its block axis right-aligned to
+    // the page area, so the slice's depth is what the page area has left of the root's
+    // content edge.
+    #[cfg(feature = "writing-mode")]
+    let vertical_slice = vertical.is_some_and(|vertical| vertical.block_axis_starts_at_right);
+    #[cfg(not(feature = "writing-mode"))]
+    let vertical_slice = false;
+    let content_block_width = if vertical_slice {
+        let (page_area_left, page_area_width) = doc.page_box().map_or((0.0, f32::INFINITY), |page| {
+            (page.margin.left, page.area().width)
+        });
+        (page_area_width
+            - (fragment_x - page_area_left + layout.border.left + layout.padding.left))
+            .max(0.0)
+    } else {
+        (layout.size.width
+            - layout.border.left
+            - layout.border.right
+            - layout.padding.left
+            - layout.padding.right)
+            .max(0.0)
+    };
 
     // The fragment's content box starts at its first line's block-start. Parley places later
     // lines relative to the layout origin, so shift the origin back by the first line's own
@@ -304,7 +463,17 @@ fn draw_lines(
     // flow's block axis is physical x (mirrored for `vertical-rl`), and Parley's block extent
     // is the inline root's full text, so the fragment's first line sits at the page's content
     // block-start after shifting by the full extent too.
-    let first_line_top = f64::from(first_line.metrics().block_min_coord);
+    // An interline note is painted in the slot before its body line, so a fragment
+    // starting at a line starts at that slot. The plain case is the line's own top.
+    let first_line_top = f64::from(if text_layout.interline.is_some() {
+        text_layout
+            .line_block_starts()
+            .get(lines.start as usize)
+            .copied()
+            .unwrap_or_else(|| first_line.metrics().block_min_coord)
+    } else {
+        first_line.metrics().block_min_coord
+    });
     let device_origin = match vertical.as_ref() {
         #[cfg(feature = "writing-mode")]
         Some(vertical) => {
@@ -398,4 +567,71 @@ fn draw_lines(
         cull_rect,
         context,
     );
+
+    // Inline and interline notes hang off the lines of this fragment. Both layouts are
+    // separate from the paragraph's line stream, so the body text above never draws
+    // them; each one is culled to this page's clip.
+    text::stroke_inline_notes(
+        scene,
+        text_layout,
+        doc,
+        transform,
+        scale,
+        node_id,
+        cull_rect,
+        selection,
+        context,
+        lines.start as usize..lines.end as usize,
+    );
+    text::stroke_interline_notes(
+        scene,
+        text_layout,
+        doc,
+        transform,
+        scale,
+        node_id,
+        cull_rect,
+        selection,
+        context,
+    );
+    // Atomic boxes inside the interlinear slots are element boxes; paint each one
+    // that belongs to a slot of this fragment's lines, at the same layout transform
+    // the note glyphs use.
+    if let Some(stream) = text_layout.interline.as_ref() {
+        let slots: Vec<usize> = text_layout
+            .interline_body_slots
+            .iter()
+            .enumerate()
+            .filter(|(line, _)| *line >= lines.start as usize && *line < lines.end as usize)
+            .map(|(_, &slot)| slot)
+            .collect();
+        for (index, interline_line) in text_layout.interline_lines.iter().enumerate() {
+            if !slots.contains(&interline_line.slot_index) {
+                continue;
+            }
+            let Some(stream_line) = stream.layout.get(index) else {
+                continue;
+            };
+            for item in stream_line.items() {
+                let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                    continue;
+                };
+                if inline_box.kind != parley::InlineBoxKind::InFlow {
+                    continue;
+                }
+                painter.render_element(
+                    scene,
+                    NodeId::from_u64(inline_box.id),
+                    transform,
+                    clip,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+
+    // Margin notes cannot be drawn from the fragment alone: a note continues through
+    // pages on which the inline root that owns it has no line at all, so a page-wide
+    // pass (`draw_margin_notes`) paints them from the note roots instead.
 }

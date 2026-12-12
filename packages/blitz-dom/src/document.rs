@@ -2082,8 +2082,19 @@ impl BaseDocument {
         }
 
         let area = page_box.area();
-        let page_x = x - page_box.margin.left;
-        let page_y = y - page_box.margin.top;
+        // Text — body lines and the notes in the page's margins alike — comes from
+        // the page's own fragments; a margin note stands outside every fragment, so
+        // asking the fragments first would make it unreachable.
+        if let Some((node_id, text_offset)) = self.find_text_position_on_page(page, x, y) {
+            return Some(Some(HitResult {
+                node_id,
+                is_text: true,
+                text_offset: Some(text_offset),
+                x,
+                y,
+            }));
+        }
+        let (page_x, page_y) = (x - page_box.margin.left, y - page_box.margin.top);
         #[cfg(debug_assertions)]
         if std::env::var_os("CUOTUO_DEBUG_V2_HIT").is_some() {
             eprintln!("v2 hit page {page} at ({x}, {y}) -> page ({page_x}, {page_y})");
@@ -2095,15 +2106,6 @@ impl BaseDocument {
         else {
             return Some(None);
         };
-        if let Some((node_id, text_offset)) = self.find_text_position_on_page(page, x, y) {
-            return Some(Some(HitResult {
-                node_id,
-                is_text: true,
-                text_offset: Some(text_offset),
-                x,
-                y,
-            }));
-        }
         Some(Some(HitResult {
             node_id: fragment.node,
             is_text: false,
@@ -2336,6 +2338,15 @@ impl BaseDocument {
     /// The fragment tree the v2 path produced, if the document was laid out with it.
     pub fn fragment_tree(&self) -> Option<&crate::layout::fragmentation_v2::FragmentTree> {
         self.fragment_tree.as_ref()
+    }
+
+    /// The inline roots whose margin-note groups are painted with the document.
+    ///
+    /// A note group's page fragments are independent of the line fragments the roots
+    /// produce: a note can continue onto pages where the root has no line at all, so
+    /// paint has to visit the roots themselves rather than the fragment tree.
+    pub fn margin_note_roots(&self) -> &[NodeId] {
+        &self.margin_note_roots
     }
 
     /// Enable or disable the fragment-tree (v2) layout path.
@@ -2830,10 +2841,10 @@ impl BaseDocument {
         // A fragmented document's layout tree holds only the last page's geometry. Hit testing
         // reads the active page's fragments instead, so a point in the margin or on a line that
         // belongs to another page cannot select text that is not drawn here.
-        if let Some(page) = self.active_page {
-            if self.fragment_tree.is_some() {
-                return self.find_text_position_on_page(page, x, y);
-            }
+        if self.fragment_tree.is_some() {
+            // A fragment-tree document is always read one page at a time; before any
+            // page has been selected, the reader is on the first one.
+            return self.find_text_position_on_page(self.active_page.unwrap_or(0), x, y);
         }
         let hit = self.hit(x, y)?;
         if let Some(offset) = hit.text_offset {
@@ -2859,6 +2870,15 @@ impl BaseDocument {
         let page_box = self.page_box.as_ref()?;
         let tree = self.fragment_tree.as_ref()?;
         let area = page_box.area();
+
+        // Margin notes stand in the margins, outside every fragment; their page
+        // boxes are the only thing that can answer for them.
+        if let Some(hit) = self.margin_note_position_on_page(page, x, y) {
+            return Some(hit);
+        }
+
+        // The page image is the paper of this page alone: fragments are laid out
+        // from the page area inside it.
         let x = x - page_box.margin.left;
         let y = y - page_box.margin.top;
         if x < 0.0 || y < 0.0 || x > area.width || y > area.height {
@@ -2868,6 +2888,7 @@ impl BaseDocument {
         fn find_in_fragment(
             doc: &BaseDocument,
             fragment: &crate::Fragment,
+            area: taffy::Size<f32>,
             x: f32,
             y: f32,
         ) -> Option<(NodeId, usize)> {
@@ -2886,10 +2907,17 @@ impl BaseDocument {
                             let content_x = fragment.offset.x + layout.border.left + layout.padding.left;
                             let content_y = fragment.offset.y + layout.border.top + layout.padding.top;
                             let scale = text.layout.scale();
-                            let first_top = text
-                                .layout
-                                .get(lines.start as usize)
-                                .map_or(0.0, |line| line.metrics().block_min_coord / scale);
+                            let first_top = if text.interline.is_some() {
+                                text.line_block_starts()
+                                    .get(lines.start as usize)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                    / scale
+                            } else {
+                                text.layout.get(lines.start as usize).map_or(0.0, |line| {
+                                    line.metrics().block_min_coord / scale
+                                })
+                            };
                             // A fragment's lines are the layout's global ones: shift the point
                             // by the first line's block offset. A vertical flow's block axis is
                             // physical x (mirrored for `vertical-rl`) and its extent is the
@@ -2897,12 +2925,11 @@ impl BaseDocument {
                             let (point_x, point_y) = match text.vertical_text {
                                 Some(vertical) => {
                                     let local_x = x - content_x;
-                                    let content_width = (layout.size.width
-                                        - layout.border.left
-                                        - layout.border.right
-                                        - layout.padding.left
-                                        - layout.padding.right)
-                                        .max(0.0);
+                                    // A `vertical-rl` page shows a slice of the block
+                                    // axis right-aligned to the page area, so the depth
+                                    // left of the root's content edge is the page
+                                    // area's, not the layout's inline extent.
+                                    let content_width = (area.width - content_x).max(0.0);
                                     if vertical.block_axis_starts_at_right {
                                         (
                                             vertical.block_extent - first_top - content_width
@@ -2915,6 +2942,17 @@ impl BaseDocument {
                                 }
                                 None => (x - content_x, y - content_y + first_top),
                             };
+                            // Inline and interline notes are separate layouts, so the
+                            // paragraph's own hit test cannot see them; the same
+                            // content-relative point reads their boxes first, as the
+                            // continuous path does.
+                            if let Some(hit) = text.note_text_position_at_point(
+                                point_x,
+                                point_y,
+                                lines.start as usize..lines.end as usize,
+                            ) {
+                                return Some(hit);
+                            }
                             if let Some(offset) = node.text_offset_at_point_in_lines(
                                 point_x,
                                 point_y,
@@ -2928,14 +2966,182 @@ impl BaseDocument {
                 }
             }
             for child in &fragment.children {
-                if let Some(hit) = find_in_fragment(doc, child, x, y) {
+                if let Some(hit) = find_in_fragment(doc, child, area, x, y) {
                     return Some(hit);
                 }
             }
             None
         }
 
-        find_in_fragment(self, tree.page(page)?, x, y)
+        find_in_fragment(self, tree.page(page)?, area, x, y)
+    }
+
+    /// Hit test the margin notes paginated onto `page`.
+    ///
+    /// The notes' boxes are measured inside the page area while a pointer on the
+    /// page image includes the `@page` margin around it, so both readings of the
+    /// inline coordinate are tried: the image frame and the note frame.
+    fn margin_note_position_on_page(
+        &self,
+        page: usize,
+        x: f32,
+        y: f32,
+    ) -> Option<(NodeId, usize)> {
+        if !self.has_margin_notes {
+            return None;
+        }
+        let page_box = self.page_box.as_ref()?;
+        for &root_id in &self.margin_note_roots {
+            let Some(text) = self
+                .get_node(root_id)
+                .and_then(|node| node.element_data())
+                .and_then(|element| element.inline_layout_data.as_ref())
+            else {
+                continue;
+            };
+            let scale = text.layout.scale();
+            for group in &text.margin_note_groups {
+                for fragment in &group.page_fragments {
+                    if fragment.page_index != page {
+                        continue;
+                    }
+                    // The page image is one paper: a note's page-flow boxes count
+                    // every sheet before this one along the block axis.
+                    let (page_x, page_y) = if text.vertical_text.is_some() {
+                        (page as f32 * page_box.size.width, 0.0)
+                    } else {
+                        (0.0, page as f32 * page_box.size.height)
+                    };
+                    let base = (x + page_x, y + page_y);
+                    let margin = if text.vertical_text.is_some() {
+                        page_box.margin.top
+                    } else {
+                        page_box.margin.left
+                    };
+                    let second = if text.vertical_text.is_some() {
+                        (base.0, base.1 - margin)
+                    } else {
+                        (base.0 - margin, base.1)
+                    };
+                    for (probe_x, probe_y) in [base, second] {
+                        if let Some(hit) = self.margin_note_atomic_on_page(
+                            root_id,
+                            group,
+                            fragment,
+                            text.vertical_text.as_ref(),
+                            page_box,
+                            probe_x,
+                            probe_y,
+                        ) {
+                            return Some(hit);
+                        }
+                        if let Some(offset) = margin_note_offset(
+                            &group.layout,
+                            fragment.content_box,
+                            fragment.line_start,
+                            probe_x,
+                            probe_y,
+                            scale,
+                            text.vertical_text.as_ref(),
+                        ) {
+                            return Some((group.node_id, offset));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Hit test the atomic inline children of one margin-note page fragment.
+    ///
+    /// An atomic box is painted at the note root's content origin plus its own
+    /// layout location, shifted onto this page; that is the box the reader sees, so
+    /// that is the box this tests. The point is then mapped into the element's own
+    /// box and its text layout resolves the caret.
+    #[allow(clippy::too_many_arguments)]
+    fn margin_note_atomic_on_page(
+        &self,
+        root_id: NodeId,
+        group: &crate::node::MarginNoteGroup,
+        fragment: &crate::node::MarginNotePageFragment,
+        vertical: Option<&crate::node::VerticalTextPaint>,
+        page_box: &crate::layout::fragmentation::PageBox,
+        x: f32,
+        y: f32,
+    ) -> Option<(NodeId, usize)> {
+        let scale = group.layout.scale();
+        let root = self.get_node(root_id)?;
+        let root_position = root.absolute_position(0.0, 0.0);
+        let root_layout = root.final_layout();
+        // The note root's content origin in the page image's CSS pixels. Element
+        // boxes hang off this directly; `inline_dx`/`inline_dy` shift the note's
+        // text layout, not its element children.
+        let origin_x = page_box.margin.left
+            + root_position.x
+            + root_layout.border.left
+            + root_layout.padding.left;
+        let origin_y = page_box.margin.top
+            + root_position.y
+            + root_layout.border.top
+            + root_layout.padding.top;
+        // The painter moves the note's continuous lines onto this page fragment;
+        // the boxes move by the same block shift.
+        let first = group.layout.get(fragment.line_start)?;
+        let block_start = first.metrics().block_min_coord;
+        let text_x = origin_x + group.inline_dx;
+        let text_y = origin_y + group.inline_dy;
+        let (shift_x, shift_y) = match vertical {
+            Some(vertical) if vertical.block_axis_starts_at_right => {
+                // `block_extent` is the CSS-pixel extent the inline layout
+                // recorded; the line metrics are device pixels.
+                let current = text_x + vertical.block_extent - block_start / scale;
+                (fragment.content_box.right - current, 0.0)
+            }
+            Some(_) => {
+                let current = text_x + block_start / scale;
+                (fragment.content_box.left - current, 0.0)
+            }
+            None => {
+                let current = text_y + block_start / scale;
+                (0.0, fragment.content_box.top - current)
+            }
+        };
+        for line in group
+            .layout
+            .lines()
+            .skip(fragment.line_start)
+            .take(fragment.line_end.saturating_sub(fragment.line_start))
+        {
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                    continue;
+                };
+                if inline_box.kind != parley::InlineBoxKind::InFlow {
+                    continue;
+                }
+                let id = NodeId::from_u64(inline_box.id);
+                let Some(node) = self.get_node(id) else {
+                    continue;
+                };
+                let layout = node.final_layout();
+                let left = origin_x + layout.location.x + shift_x;
+                let top = origin_y + layout.location.y + shift_y;
+                let right = left + layout.size.width;
+                let bottom = top + layout.size.height;
+                if x < left - 0.5 || x > right + 0.5 || y < top - 0.5 || y > bottom + 0.5 {
+                    continue;
+                }
+                let absolute = node.absolute_position(0.0, 0.0);
+                let offset = atomic_child_offset(
+                    node,
+                    absolute.x + ((x - left).max(0.0)).min(layout.size.width - 0.01),
+                    absolute.y + ((y - top).max(0.0)).min(layout.size.height - 0.01),
+                )?;
+                return Some((id, offset));
+            }
+        }
+        None
     }
 
     /// Set the text selection range (creates a new selection from anchor to focus)

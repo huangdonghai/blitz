@@ -1563,7 +1563,9 @@ impl Node {
         if self.flags.is_inline_root() {
             let element_data = &self.element_data().unwrap();
             if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                if let Some((node_id, text_offset)) = ild.note_text_position_at_point(x, y) {
+                if let Some((node_id, text_offset)) =
+                    ild.note_text_position_at_point(x, y, 0..ild.layout.len())
+                {
                     return Some(HitResult {
                         node_id,
                         x,

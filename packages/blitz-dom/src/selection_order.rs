@@ -18,7 +18,7 @@ use crate::{BaseDocument, Node};
 use blitz_traits::node_id::NodeId;
 use parley::InlineBoxKind;
 use parley::PositionedLayoutItem;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -159,14 +159,127 @@ fn flow_page_key(
     }
 }
 
+/// Where one inline-root fragment's lines are painted on its page, in page-local
+/// coordinates. A fragment tree has no continuous flow to order by, so selection
+/// reads the position each fragment actually occupies on its page instead.
+#[derive(Clone, Copy)]
+struct FragmentSpan {
+    page: usize,
+    /// Global layout block coordinate of the fragment's first and last line.
+    block_start: f32,
+    block_end: f32,
+    /// Page-local physical position of the fragment's content-box block start:
+    /// the top for a horizontal flow, the block-start edge (the right for
+    /// `vertical-rl`) for a vertical one.
+    block_origin: f32,
+    /// Page-local physical position of the fragment's content-box inline start.
+    inline_origin: f32,
+}
+
+/// Collect every inline-root fragment's page and page-local placement.
+fn fragment_spans(doc: &BaseDocument) -> Option<HashMap<NodeId, Vec<FragmentSpan>>> {
+    let tree = doc.fragment_tree()?;
+    let page_box = doc.page_box()?;
+    let area = page_box.area();
+    fn walk(
+        doc: &BaseDocument,
+        fragment: &crate::Fragment,
+        area_width: f32,
+        spans: &mut HashMap<NodeId, Vec<FragmentSpan>>,
+    ) {
+        if let Some(lines) = fragment.lines {
+            if let Some(text) = doc
+                .get_node(fragment.node)
+                .and_then(|node| node.element_data())
+                .and_then(|element| element.inline_layout_data.as_ref())
+            {
+                let starts = text.line_block_starts();
+                let block_start = starts.get(lines.start as usize).copied().unwrap_or(0.0);
+                let block_end = text
+                    .layout
+                    .get(lines.end.saturating_sub(1) as usize)
+                    .map(|line| line.metrics().block_max_coord)
+                    .unwrap_or(block_start);
+                let layout = doc
+                    .get_node(fragment.node)
+                    .map(|node| *node.unrounded_layout())
+                    .unwrap_or_default();
+                let (block_origin, inline_origin) = match text.vertical_text {
+                    Some(vertical) if vertical.block_axis_starts_at_right => (
+                        area_width,
+                        fragment.offset.y + layout.border.top + layout.padding.top,
+                    ),
+                    Some(_) => (
+                        fragment.offset.x + layout.border.left + layout.padding.left,
+                        fragment.offset.y + layout.border.top + layout.padding.top,
+                    ),
+                    None => (
+                        fragment.offset.y + layout.border.top + layout.padding.top,
+                        fragment.offset.x + layout.border.left + layout.padding.left,
+                    ),
+                };
+                spans
+                    .entry(fragment.node)
+                    .or_default()
+                    .push(FragmentSpan {
+                        page: fragment.fragmentainer as usize,
+                        block_start,
+                        block_end,
+                        block_origin,
+                        inline_origin,
+                    });
+            }
+        }
+        for child in &fragment.children {
+            walk(doc, child, area_width, spans);
+        }
+    }
+    let mut spans: HashMap<NodeId, Vec<FragmentSpan>> = HashMap::new();
+    for index in 0..tree.page_count() {
+        if let Some(page) = tree.page(index) {
+            walk(doc, page, area.width, &mut spans);
+        }
+    }
+    for list in spans.values_mut() {
+        list.sort_by(|left, right| left.block_start.total_cmp(&right.block_start));
+    }
+    Some(spans)
+}
+
 fn line_key(
     doc: &BaseDocument,
+    node_id: NodeId,
     frame: &RootFrame,
     layout: &TextLayout,
     block: f32,
     inline: f32,
+    spans: Option<&HashMap<NodeId, Vec<FragmentSpan>>>,
 ) -> (usize, f32, f32) {
     let scale = layout.layout.scale();
+    if let Some(span) = spans
+        .and_then(|spans| spans.get(&node_id))
+        .and_then(|list| {
+            list.iter()
+                .find(|span| block >= span.block_start - 0.5 && block <= span.block_end + 0.5)
+        })
+    {
+        let delta = (block - span.block_start) / scale;
+        let inline_css = inline / scale;
+        let inline = match frame.vertical {
+            Some(vertical) if vertical.inline_axis_needs_mirror => {
+                vertical.inline_extent - inline_css
+            }
+            _ => inline_css,
+        };
+        let (x, y) = match frame.vertical {
+            Some(vertical) if vertical.block_axis_starts_at_right => {
+                (span.block_origin - delta, span.inline_origin + inline)
+            }
+            Some(_) => (span.block_origin + delta, span.inline_origin + inline),
+            None => (span.inline_origin + inline, span.block_origin + delta),
+        };
+        return page_key(span.page, x, y, frame.vertical);
+    }
     let (x, y) = frame.physical(block / scale, inline / scale);
     flow_page_key(doc, x, y, frame.vertical)
 }
@@ -199,6 +312,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut order = 0u32;
     let mut next_lane = 0u32;
+    let spans = fragment_spans(doc);
     // Atomic inlines (inline-block badges) are painted as part of the line
     // that contains their placeholder, not as independent body boxes. Their
     // own inline roots are skipped; their text is emitted from the placeholder.
@@ -222,10 +336,12 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
             let metrics = line.metrics();
             let key = line_key(
                 doc,
+                node.id,
                 &frame,
                 layout,
                 metrics.block_min_coord,
                 metrics.inline_min_coord,
+                spans.as_ref(),
             );
             let lane = Lane {
                 id: next_lane,
@@ -292,7 +408,7 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
             if inline_notes_seen.contains(&source.node_id) {
                 continue;
             }
-            let key = line_key(doc, &frame, layout, 0.0, 0.0);
+            let key = line_key(doc, node.id, &frame, layout, 0.0, 0.0, spans.as_ref());
             let lane = Lane {
                 id: next_lane,
                 block: key.1,
@@ -310,10 +426,12 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 let metrics = line.metrics();
                 let key = line_key(
                     doc,
+                    node.id,
                     &frame,
                     layout,
                     metrics.block_min_coord,
                     metrics.inline_min_coord,
+                    spans.as_ref(),
                 );
                 let lane = Lane {
                     id: next_lane,
@@ -380,6 +498,25 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 let block_delta = (metrics.block_min_coord - block_start) / scale;
                 let inline_delta = metrics.inline_min_coord / scale;
                 let (x, y) = margin_physical(base, block_delta, inline_delta, frame.vertical);
+                // A fragment-tree body segment is keyed page-locally; the note's
+                // boxes count every sheet before this one along the block axis, so
+                // bring the note onto the same page. The v1 plan already keys both
+                // in the same absolute flow coordinates.
+                let (x, y) = if doc.fragment_tree().is_some() {
+                    match (frame.vertical, doc.page_box()) {
+                        (Some(_), Some(page_box)) => (
+                            x - page_box.margin.left - page as f32 * page_box.size.width,
+                            y,
+                        ),
+                        (None, Some(page_box)) => (
+                            x,
+                            y - page_box.margin.top - page as f32 * page_box.size.height,
+                        ),
+                        _ => (x, y),
+                    }
+                } else {
+                    (x, y)
+                };
                 let key = margin_key(page, x, y, frame.vertical);
                 let fragment_start = fragment.map_or(0, |fragment| fragment.line_start);
                 let lane_block = match fragment_lane {

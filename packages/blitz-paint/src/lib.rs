@@ -126,13 +126,23 @@ fn paint_region(
                 Some(index) => index..index.saturating_add(1),
                 None => 0..doc.page_count(),
             };
+            // Pages stack along the flow's block axis: down the paper for a horizontal
+            // writing mode, sideways for a vertical one. A single-page request offsets the
+            // whole sequence so the requested sheet sits at the surface origin; a whole
+            // document's canvas needs no offset.
+            let vertical = doc.page_flow_is_vertical();
             for index in pages {
-                // The v2 slice covers horizontal writing modes, whose pages stack down the
-                // paper. A vertical flow will pick its axis here once the driver carries it.
-                let origin = peniko::kurbo::Vec2::new(
-                    -offset.0,
-                    index as f64 * f64::from(size.height) * scale - offset.1,
-                );
+                let origin = if vertical {
+                    peniko::kurbo::Vec2::new(
+                        index as f64 * f64::from(size.width) * scale - offset.0,
+                        -offset.1,
+                    )
+                } else {
+                    peniko::kurbo::Vec2::new(
+                        -offset.0,
+                        index as f64 * f64::from(size.height) * scale - offset.1,
+                    )
+                };
                 crate::render::v2::paint_page(scene, doc, index, origin, scale, surface);
             }
             return SelectionGeometry::default();

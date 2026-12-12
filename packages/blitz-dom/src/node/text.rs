@@ -442,6 +442,45 @@ pub struct VerticalTextPaint {
 pub use parley::TextOrientation;
 
 impl TextLayout {
+    /// The block-start of each body line, in device pixels, including the
+    /// interlinear slot that belongs to it.
+    ///
+    /// An interline note is painted in the blank before its body line, so a page
+    /// fragment that starts at a line also starts at that slot: the slot travels
+    /// with the line rather than staying with the page above. A paragraph without
+    /// interline notes reads exactly the layout's own line positions.
+    pub fn line_block_starts(&self) -> Vec<f32> {
+        let mut starts: Vec<f32> = self
+            .layout
+            .lines()
+            .map(|line| line.metrics().block_min_coord)
+            .collect();
+        let Some(stream) = self.interline.as_ref() else {
+            return starts;
+        };
+        let slot_count = self
+            .interline_lines
+            .iter()
+            .map(|line| line.slot_index + 1)
+            .max()
+            .unwrap_or(0);
+        let mut slot_top = vec![f32::INFINITY; slot_count];
+        for (index, line) in self.interline_lines.iter().enumerate() {
+            if let Some(stream_line) = stream.layout.get(index) {
+                let top = stream_line.metrics().block_min_coord;
+                if let Some(slot) = slot_top.get_mut(line.slot_index) {
+                    *slot = slot.min(top);
+                }
+            }
+        }
+        for (line, &slot) in self.interline_body_slots.iter().enumerate() {
+            if let (Some(start), Some(&top)) = (starts.get_mut(line), slot_top.get(slot)) {
+                *start = start.min(top);
+            }
+        }
+        starts
+    }
+
     /// Map a physical point, relative to the inline root's content box, into
     /// Parley's layout coordinates.
     ///
@@ -482,7 +521,16 @@ impl TextLayout {
     /// than part of the main paragraph's text, so the ordinary inline-root
     /// hit test cannot see them. Their layout coordinates share the inline
     /// root's writing-mode axes.
-    pub(crate) fn note_text_position_at_point(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+    ///
+    /// `lines` restricts inline-note hits to the layout lines a page fragment holds; a
+    /// note must not be selectable on a page where its line is not drawn. The interline
+    /// stream is shared across the layout and is matched by its block coordinates.
+    pub(crate) fn note_text_position_at_point(
+        &self,
+        x: f32,
+        y: f32,
+        lines: std::ops::Range<usize>,
+    ) -> Option<(NodeId, usize)> {
         let (layout_x, layout_y) = self.layout_point(x, y);
         let scale = self.layout.scale();
         // The inline boxes and note fragment geometry below are in Parley's
@@ -574,7 +622,10 @@ impl TextLayout {
             }
         }
 
-        for line in self.layout.lines() {
+        for (line_index, line) in self.layout.lines().enumerate() {
+            if line_index < lines.start || line_index >= lines.end {
+                continue;
+            }
             for item in line.items() {
                 let PositionedLayoutItem::InlineBox(inline_box) = item else {
                     continue;
