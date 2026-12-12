@@ -1897,6 +1897,10 @@ struct Planner<'a> {
     /// test; column balancing learns its depth later, so it leaves these unset.
     fragmentainer_depth: Option<f32>,
     fragmentainer_cross: Option<f32>,
+    /// Whether this plan is a multi-column container's flow. A column may cut a nested table or
+    /// flex/grid container at the boundaries that container itself fragments at; a page plan
+    /// leaves those to the container's own break tokens.
+    multicol: bool,
     edges: Vec<Edge>,
     /// The stretches of this flow that cannot be cut (see [`Unit`]).
     units: Vec<Unit>,
@@ -2144,6 +2148,18 @@ impl<'a> Planner<'a> {
             if scroll_container || avoids_inside(styles.clone_break_inside()) || foreign_axis {
                 self.units.push(Unit::whole(outer_top, outer_bottom));
             }
+            // A column cuts its flow between the boxes it holds, but a table fragments by its
+            // rows and a flex or grid container by its lines and items: a cut anywhere else
+            // splits one of them across two columns. Record where that container itself would
+            // break, so the column's cut lands on the same boundaries without re-laying it out.
+            if self.multicol
+                && breakable
+                && !foreign_axis
+                && own_fragmentainer
+                && !is_multicol(&styles)
+            {
+                self.nested_fragmentainer_edges(child_id, top);
+            }
             // A flex item is one thing the container sized and placed: where it does not fit the
             // fragmentainer, the container moves it on rather than halving it
             // (`flexbox-unbreakable-child`). The room the container left before the item is part of
@@ -2218,7 +2234,7 @@ impl<'a> Planner<'a> {
                 if forced_after {
                     self.push(outer_bottom, Rank::Forced, breakable);
                 }
-                self.table_edges(&table, table_breakable);
+                self.table_edges(&table, table_breakable, top);
                 if table_breakable && clones_decoration(&styles) {
                     let insets = match self.axis {
                         FlowAxis::Y => {
@@ -2604,14 +2620,23 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn collect_table_line_boxes(&self, node_id: NodeId, out: &mut Vec<(f32, f32)>) {
+    fn collect_table_line_boxes(
+        &self,
+        node_id: NodeId,
+        block_top: Option<f32>,
+        out: &mut Vec<(f32, f32)>,
+    ) {
         let node = &self.doc.nodes[node_id];
         if let Some(text) = node
             .element_data()
             .and_then(|element| element.inline_layout_data.as_deref())
         {
-            let layout = node.final_layout();
-            let origin = self.inline_origin(node, &layout, text, 0.0);
+            let layout = if self.unrounded && self.multicol {
+                node.unrounded_layout()
+            } else {
+                node.final_layout()
+            };
+            let origin = self.inline_origin(node, layout, text, block_top.unwrap_or(0.0));
             let scale = text.layout.scale();
             out.extend(text.layout.lines().filter_map(|line| {
                 let metrics = line.metrics();
@@ -2632,7 +2657,14 @@ impl<'a> Planner<'a> {
         let children = node.layout_children.borrow();
         if let Some(children) = children.as_ref() {
             for &child in children.iter() {
-                self.collect_table_line_boxes(child, out);
+                let child_top = block_top.map(|top| {
+                    top + if self.unrounded && self.multicol {
+                        self.doc.nodes[child].unrounded_layout().location.y
+                    } else {
+                        self.doc.nodes[child].final_layout().location.y
+                    }
+                });
+                self.collect_table_line_boxes(child, child_top, out);
             }
         }
     }
@@ -2645,6 +2677,7 @@ impl<'a> Planner<'a> {
         &mut self,
         table: &crate::layout::table::TableContext,
         breakable: bool,
+        table_top: f32,
     ) {
         if !breakable {
             return;
@@ -2659,10 +2692,25 @@ impl<'a> Planner<'a> {
             let mut lines = Vec::new();
             let mut row_start = f32::INFINITY;
             let mut row_end = f32::NEG_INFINITY;
+            let flow_coords = self.unrounded && self.multicol;
+            let mut cell_tops = Vec::with_capacity(cells.len());
             for cell in cells.iter() {
                 let node = &self.doc.nodes[cell.node_id];
-                let layout = node.final_layout();
-                let (start, end) = self.flow_box(node, &layout);
+                let layout = if flow_coords {
+                    node.unrounded_layout()
+                } else {
+                    node.final_layout()
+                };
+                let (start, end) = if flow_coords {
+                    // A v2 column pass has no rounded/absolute positions yet (they are the
+                    // previous pass's, or all zero), which made a column's table plan differ
+                    // from the next page's: no row units were seen on the first page.
+                    let top = table_top + layout.location.y;
+                    (top, top + layout.size.height)
+                } else {
+                    self.flow_box(node, layout)
+                };
+                cell_tops.push(flow_coords.then_some(start));
                 row_start = row_start.min(start);
                 row_end = row_end.max(end);
             }
@@ -2700,8 +2748,8 @@ impl<'a> Planner<'a> {
                 continue;
             }
 
-            for cell in cells {
-                self.collect_table_line_boxes(cell.node_id, &mut lines);
+            for (cell, cell_top) in cells.iter().zip(cell_tops) {
+                self.collect_table_line_boxes(cell.node_id, cell_top, &mut lines);
             }
             lines.retain_mut(|(start, end)| {
                 *start = start.clamp(row_start, row_end);
@@ -2792,6 +2840,69 @@ impl<'a> Planner<'a> {
                 rank,
                 by_counts,
             });
+        }
+    }
+
+    /// The block-axis boundaries inside a table, flex or grid container that a column may cut
+    /// at, relative to the flow coordinate `top` of the container's border box.
+    fn nested_fragmentainer_edges(&mut self, node_id: crate::NodeId, top: f32) {
+        let doc = self.doc;
+        let node = &doc.nodes[node_id];
+        let mut starts: Vec<f32> = Vec::new();
+        if node.flags.is_table_root() {
+            if let Some(crate::node::SpecialElementData::TableRoot(table)) =
+                node.element_data().map(|element| &element.special_data)
+            {
+                let mut rows = vec![f32::INFINITY; table.rows.len()];
+                for cell in &table.cells {
+                    let row = cell.row as usize;
+                    if row < rows.len() {
+                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        rows[row] = rows[row].min(layout.location.y);
+                    }
+                }
+                starts.extend(rows.into_iter().filter(|at| at.is_finite()));
+            }
+        } else {
+            let Some(styles) = node.primary_styles() else {
+                return;
+            };
+            if !matches!(
+                styles.clone_display().inside(),
+                DisplayInside::Flex | DisplayInside::Grid
+            ) {
+                return;
+            }
+            let children = node.layout_children.borrow();
+            let Some(children) = children.as_ref() else {
+                return;
+            };
+            let mut spans: Vec<(f32, f32)> = Vec::new();
+            for &child_id in children.iter() {
+                let child = &doc.nodes[child_id];
+                if child.taffy_display() == taffy::Display::None || child.is_out_of_flow() {
+                    continue;
+                }
+                let layout = child.unrounded_layout();
+                spans.push((layout.location.y, layout.location.y + layout.size.height));
+            }
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Items of one flex line (or one grid row) overlap along the flow; where two spans
+            // do not overlap, the next line or row begins.
+            let mut end = f32::NEG_INFINITY;
+            for (start, span_end) in spans {
+                if start > end + 0.5 {
+                    starts.push(start);
+                    end = span_end;
+                } else {
+                    end = end.max(span_end);
+                }
+            }
+        }
+        for at in starts {
+            if at > 0.5 {
+                self.push(top + at, Rank::Legal, true);
+            }
         }
     }
 
@@ -3032,6 +3143,7 @@ pub(crate) fn edges_of(
     measure: f32,
     fragmentainer_depth: Option<f32>,
     flex_items: bool,
+    nested_boundaries: bool,
 ) -> (Vec<Edge>, Vec<Unit>, Vec<CloneSpan>, f32) {
     let mut planner = Planner {
         doc,
@@ -3043,6 +3155,7 @@ pub(crate) fn edges_of(
         measure,
         fragmentainer_depth,
         fragmentainer_cross: None,
+        multicol: nested_boundaries,
         edges: Vec::new(),
         units: Vec::new(),
         spans: Vec::new(),
@@ -3385,6 +3498,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         measure: flow_measure,
         fragmentainer_depth: Some(depth),
         fragmentainer_cross: Some(cross),
+        multicol: false,
         edges: Vec::new(),
         units: Vec::new(),
         spans: Vec::new(),

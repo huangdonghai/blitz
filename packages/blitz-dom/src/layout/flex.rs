@@ -57,6 +57,8 @@ pub(crate) fn fragment_flex(
         // The items of the flex container take no part in the page-name sequence; Chrome
         // lets the container ask for the page, not the items inside it.
         true,
+        // The v1 planner keeps the plan it has always built.
+        false,
     );
     let bands = cut_bands(
         &edges,

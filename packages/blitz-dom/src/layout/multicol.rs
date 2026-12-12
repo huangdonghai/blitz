@@ -458,6 +458,9 @@ impl LayoutPassState<'_> {
                 None
             },
             false,
+            // Only a v2 column pass records the boundaries inside a nested table or flex/grid
+            // container: the v1 layout must keep the plan it has always produced.
+            inputs.fragmentainer.is_some(),
         );
         // The pass knows where the flow ends: its own height. `extent` only sees the blocks of the
         // flow, and a column of text has none — its lines are the container's own. A definite
