@@ -946,6 +946,8 @@ fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> 
         measure: if reversed { depth } else { 0.0 },
         depth,
         page_depth: None,
+        page_stride: None,
+        page_rows: 0,
         flow_end: tree.page_count() as f32 * depth,
         cross_start: 0.0,
     };

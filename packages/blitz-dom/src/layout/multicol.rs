@@ -207,6 +207,7 @@ impl LayoutPassState<'_> {
             vertical,
             vertical_rl,
             page_depth,
+            page_stride,
         ) = {
             let node = &self.nodes[dom_id];
             let Some(styles) = node.primary_styles() else {
@@ -281,6 +282,15 @@ impl LayoutPassState<'_> {
                 };
                 (available - block_insets).max(1.0)
             });
+            // Page rows advance by the paper's block size, not by the column height: the
+            // root margin a page repeats sits between the rows.
+            let page_stride = self.page_box.as_ref().map(|page| {
+                if vertical {
+                    page.size.width
+                } else {
+                    page.size.height
+                }
+            });
             (
                 columns,
                 insets,
@@ -293,6 +303,7 @@ impl LayoutPassState<'_> {
                 vertical,
                 vertical_rl,
                 page_depth,
+                page_stride,
             )
         };
         let column_limit = definite.or(page_depth);
@@ -439,6 +450,7 @@ impl LayoutPassState<'_> {
                 definite,
                 flow_end,
                 page_depth,
+                page_stride,
             );
             (bands, height, 1)
         } else {
@@ -475,14 +487,15 @@ impl LayoutPassState<'_> {
                         } else {
                             (0, index)
                         };
-                        let page_offset = page_depth.unwrap_or(0.0) * row as f32;
+                        let row_step = page_stride.unwrap_or(page_depth.unwrap_or(0.0));
+                        let page_offset = row_step * row as f32;
                         band.origin = if vertical {
                             taffy::Point {
                                 // Each page row gets a page-width block band; the two columns in
                                 // that row advance along the vertical inline axis.
                                 x: if vertical_rl {
-                                    page_rows as f32 * page_depth.unwrap_or(height)
-                                        - (row as f32 + 1.0) * page_depth.unwrap_or(height)
+                                    page_rows as f32 * row_step
+                                        - (row as f32 + 1.0) * row_step
                                         + insets.bottom
                                 } else {
                                     insets.top + page_offset
@@ -638,6 +651,8 @@ impl LayoutPassState<'_> {
             },
             flow_end: if vertical_rl { flow_end } else { 0.0 },
             page_depth: page_rows_depth,
+            page_stride,
+            page_rows: if page_rows_depth.is_some() { page_rows } else { 0 },
             // The flow was measured at one column's width inside this container's content box, so its
             // children begin at the container's own cross inset and the bands must not add it twice.
             cross_start: insets.left,
@@ -682,14 +697,16 @@ impl LayoutPassState<'_> {
         definite: Option<f32>,
         flow_end: f32,
         page_depth: Option<f32>,
+        page_stride: Option<f32>,
     ) -> (ThinVec<Band>, f32) {
         let stride = columns.width + columns.gap;
         // In a paged container an auto-height run fills whole page rows, so the next
         // run starts at the next page's content edge; that is what puts a spanner on
-        // its own page (column-balancing-paged-001).
-        let page_step = |height: f32| match page_depth {
-            Some(depth) if definite.is_none() && depth > 0.5 => {
-                (height / depth).ceil().max(1.0) * depth
+        // its own page (column-balancing-paged-001). The row capacity is the column
+        // depth, the distance the next row's content starts at is the paper stride.
+        let page_step = |height: f32| match (page_depth, page_stride) {
+            (Some(depth), Some(stride)) if definite.is_none() && depth > 0.5 => {
+                (height / depth).ceil().max(1.0) * stride
             }
             _ => height,
         };

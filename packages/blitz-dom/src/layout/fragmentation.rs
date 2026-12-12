@@ -416,6 +416,12 @@ pub struct BreakPlan {
     /// page row is. The page planner anchors a page sequence on such a container, so the page
     /// boundaries fall on its row boundaries instead of on the container's position on the paper.
     pub page_depth: Option<f32>,
+    /// For a paged multi-column container: the distance between two page rows on the paper.
+    /// It is the paper's block size, while `page_depth` is the content height of one row; the
+    /// difference is the root margin a page repeats.
+    pub page_stride: Option<f32>,
+    /// For a paged multi-column container: how many page rows its content occupies.
+    pub page_rows: usize,
     /// Where the flow's content actually stops. The last band is drawn to its fragmentainer's depth,
     /// so without this its content would be measured longer than it is, and every reversed page would
     /// mis-align by exactly the difference.
@@ -3491,6 +3497,8 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         measure: flow_measure,
         depth: page_depth,
         page_depth: None,
+        page_stride: None,
+        page_rows: 0,
         flow_end: content_end,
         // A page's bands already carry the page's absolute position, and the content laid out into a
         // page starts at that band, so there is nothing to subtract: the shift is the origin itself.

@@ -896,20 +896,20 @@ fn paged_multicol_rows(doc: &BaseDocument, root: crate::NodeId) -> Option<(usize
         }
         let child_id = next?;
         let node = &doc.nodes[child_id];
-        if let Some(depth) = node.break_plan.as_deref().and_then(|plan| plan.page_depth) {
+        if let Some(plan) = node.break_plan.as_deref()
+            && let Some(depth) = plan.page_depth
+        {
             if depth <= 1.0 {
                 return None;
             }
-            let layout = node.unrounded_layout();
-            let insets = layout.border.top
-                + layout.padding.top
-                + layout.border.bottom
-                + layout.padding.bottom;
-            let content = (layout.size.height - insets).max(0.0);
-            let rows = (content / depth).round() as usize;
-            // A malformed row depth must not expand into an unbounded page sequence.
+            // The layout already counted its page rows; the distance between two rows on
+            // the paper is the stride, which is larger than the column depth by the root
+            // margin a page repeats.
+            let rows = plan.page_rows;
+            let stride = plan.page_stride.unwrap_or(depth);
+            // A malformed row count must not expand into an unbounded page sequence.
             const MAX_PAGE_ROWS: usize = 512;
-            return (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, depth));
+            return (rows > 1 && rows <= MAX_PAGE_ROWS).then_some((rows, stride));
         }
         current = child_id;
     }
