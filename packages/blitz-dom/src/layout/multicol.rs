@@ -454,8 +454,14 @@ impl LayoutPassState<'_> {
             // `edges_of` reads the Taffy axes, where the block-start inset is always top.
             let flow_start = insets.top;
             let cut = cut_bands(&edges, &units, &spans, flow_start, height, columns.width, flow_end);
+            // A paged container with no flow prints no page row at all: its auto block
+            // size is empty, not a page area tall (`auto-fill-auto-size-001`).
             let page_rows = if let Some(_) = page_depth {
-                cut.len().max(1).div_ceil(columns.count.max(1))
+                if flow_end > 0.5 {
+                    cut.len().max(1).div_ceil(columns.count.max(1))
+                } else {
+                    0
+                }
             } else {
                 1
             };

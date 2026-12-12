@@ -4,7 +4,7 @@
 //! used standalone, and serves as useful reference for anyone wanting to integrate [`stylo`](::style) with [`taffy`]
 
 mod wrapper;
-pub use wrapper::{StyleFlags, TaffyStyloStyle, page_name_for_hash};
+pub use wrapper::{StyleFlags, TaffyStyloStyle, page_name_for_hash, page_name_hash};
 
 pub mod convert;
 #[doc(inline)]

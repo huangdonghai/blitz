@@ -63,7 +63,7 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
 
 /// FNV-1a over a page name. The layout only compares names for equality, so a stable hash is
 /// enough and keeps Taffy independent of the atom type.
-fn page_name_hash(name: &str) -> u64 {
+pub fn page_name_hash(name: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for byte in name.as_bytes() {
         hash ^= u64::from(*byte);

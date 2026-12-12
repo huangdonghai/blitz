@@ -37,18 +37,24 @@ pub(crate) fn paint_page(
     let Some(page_box) = doc.page_box() else {
         return;
     };
+    // This page prints on the paper its context asks for, which may differ from the
+    // document's starting sheet.
+    let sheet = doc.page_sheet(page).unwrap_or(blitz_dom::PageSheet {
+        size: page_box.size,
+        margin: page_box.margin,
+    });
 
     let paper = Rect::new(
         origin.x,
         origin.y,
-        origin.x + f64::from(page_box.size.width) * scale,
-        origin.y + f64::from(page_box.size.height) * scale,
+        origin.x + f64::from(sheet.size.width) * scale,
+        origin.y + f64::from(sheet.size.height) * scale,
     );
     let page_area = Rect::new(
-        paper.x0 + f64::from(page_box.margin.left) * scale,
-        paper.y0 + f64::from(page_box.margin.top) * scale,
-        paper.x1 - f64::from(page_box.margin.right) * scale,
-        paper.y1 - f64::from(page_box.margin.bottom) * scale,
+        paper.x0 + f64::from(sheet.margin.left) * scale,
+        paper.y0 + f64::from(sheet.margin.top) * scale,
+        paper.x1 - f64::from(sheet.margin.right) * scale,
+        paper.y1 - f64::from(sheet.margin.bottom) * scale,
     );
     scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
     let visible = paper.intersect(clip);
@@ -110,12 +116,13 @@ pub(crate) fn paint_page(
         fragment,
         Affine::translate(origin),
         Vec2::new(
-            -f64::from(page_box.margin.left),
-            -f64::from(page_box.margin.top),
+            -f64::from(sheet.margin.left),
+            -f64::from(sheet.margin.top),
         ),
         origin,
-        page_box.margin.left,
-        page_box.margin.top,
+        sheet.margin.left,
+        sheet.margin.top,
+        sheet.area().width,
         scale,
         page_clip,
         &selection,
@@ -127,8 +134,8 @@ pub(crate) fn paint_page(
         &painter,
         page,
         origin,
-        page_box.margin.left,
-        page_box.margin.top,
+        sheet.margin.left,
+        sheet.margin.top,
         scale,
         page_clip,
         &selection,
@@ -157,18 +164,10 @@ fn draw_margin_notes(
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
-    // A fragment's page boxes are absolute flow coordinates, which count every sheet
-    // before this one; the page itself stands at a fixed flow origin inside the surface.
-    let flow_origin = doc.page_box_size().map_or(0.0, |size| {
-        if doc.page_flow_is_vertical() {
-            page as f64 * f64::from(size.width) * scale
-        } else {
-            page as f64 * f64::from(size.height) * scale
-        }
-    });
+    // A paginated note box is page-local; the page area sits inside the paper's margin.
     let page_transform = Affine::translate((
-        paper_origin.x - if doc.page_flow_is_vertical() { flow_origin } else { 0.0 },
-        paper_origin.y - if doc.page_flow_is_vertical() { 0.0 } else { flow_origin },
+        paper_origin.x + f64::from(page_area_x) * scale,
+        paper_origin.y + f64::from(page_area_y) * scale,
     )) * Affine::scale(scale);
     for &root_id in doc.margin_note_roots() {
         let Some(node) = doc.get_node(root_id) else {
@@ -275,6 +274,7 @@ fn draw_fragment(
     paper_origin: Vec2,
     page_area_x: f32,
     page_area_y: f32,
+    page_area_width: f32,
     scale: f64,
     clip: Rect,
     selection: &SelectionPaint,
@@ -301,6 +301,8 @@ fn draw_fragment(
             fragment.node,
             lines,
             fragment.offset.x + page_area_x,
+            page_area_x,
+            page_area_width,
             frame,
             paper_origin,
             scale,
@@ -320,6 +322,7 @@ fn draw_fragment(
             paper_origin,
             page_area_x,
             page_area_y,
+            page_area_width,
             scale,
             clip,
             selection,
@@ -408,6 +411,8 @@ fn draw_lines(
     node_id: NodeId,
     lines: LineRange,
     fragment_x: f32,
+    page_area_left: f32,
+    page_area_width: f32,
     frame: Affine,
     paper_origin: Vec2,
     scale: f64,
@@ -451,9 +456,6 @@ fn draw_lines(
     #[cfg(not(feature = "writing-mode"))]
     let vertical_slice = false;
     let content_block_width = if vertical_slice {
-        let (page_area_left, page_area_width) = doc.page_box().map_or((0.0, f32::INFINITY), |page| {
-            (page.margin.left, page.area().width)
-        });
         (page_area_width
             - (fragment_x - page_area_left + layout.border.left + layout.padding.left))
             .max(0.0)

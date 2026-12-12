@@ -1034,6 +1034,16 @@ fn build_fragment_windowed(
     fragment
 }
 
+/// Mark a cloned continuation page's fragments: none is the box's first fragment, and only
+/// the final sheet keeps the box's own end edge.
+fn set_page_edges(fragment: &mut Fragment, last: bool) {
+    fragment.flags.is_first = false;
+    fragment.flags.is_last = fragment.flags.is_last && last;
+    for child in &mut fragment.children {
+        set_page_edges(child, last);
+    }
+}
+
 /// Whether the content that resumes at page `index` needs a blank page in front of it to land
 /// on the side of the spread its forced break asks for. Page 0 is a right page.
 fn blank_page_needed(side: BreakBetween, index: usize) -> bool {
@@ -1053,13 +1063,15 @@ impl BaseDocument {
     /// return break tokens.
     pub(crate) fn resolve_paged_fragmentation_v2(&mut self) {
         self.fragment_tree = None;
-        let Some(page) = self.page_box.as_ref() else {
+        let Some(page_box) = self.page_box.clone() else {
             return;
         };
-        let area = page.area();
-        if area.width <= 1.0 || area.height <= 1.0 {
+        let start_area = page_box.area();
+        if start_area.width <= 1.0 || start_area.height <= 1.0 {
             return;
         }
+        // The page the flow starts on is the name its first content asks for.
+        let starting_sheet_name = self.starting_page_name_hash();
 
         let root = self.root_element().id;
         let root_taffy = taffy_node_id(root);
@@ -1101,6 +1113,15 @@ impl BaseDocument {
                 }
             }
 
+            // The paper the content that starts this page asks for: the name its break
+            // token carries (an unnamed page when the token names none), or the document's
+            // starting name on the first page.
+            let sheet_name = match token {
+                Some(token) => self.resume_page_name(&token),
+                None => starting_sheet_name,
+            };
+            let sheet = page_box.sheet_for_page(page_index, sheet_name, false);
+            let area = sheet.area();
             let mut state = LayoutPassState::new(self);
             #[cfg(feature = "writing-mode")]
             let vertical = {
@@ -1160,7 +1181,7 @@ impl BaseDocument {
                     token,
                     token.and_then(|token| token.page_name) != last_page_name,
                 );
-            let block_depth = if vertical_flow { area.width } else { area.height };
+            let block_depth = if vertical { area.width } else { area.height };
             consumed_block += if next_token.is_some() {
                 logical_layout.size.height.min(block_depth)
             } else {
@@ -1183,7 +1204,9 @@ impl BaseDocument {
                 &line_starts,
             );
             fragment.flags.is_first = content_page == 0;
-            fragment.page_name = page_name;
+            // The page prints under the name its first content asks for; the running
+            // name the layout returns decides whether the next page starts a new sequence.
+            fragment.page_name = sheet_name;
             last_page_name = page_name;
             // Keep the boxes whose first fragment lands here and those continuing from the
             // previous page; a fitting box that the page pass merely re-laid is not attached.
@@ -1278,17 +1301,43 @@ impl BaseDocument {
         // the v1 page plan counted: add the paper the root's own block size reaches, so page
         // backgrounds and `:first`/`:left`/`:right` rules cover it. The pages the loop already
         // filled count as far as each one reached; the last page carries the overflow.
-        let block_depth = if vertical_flow { area.width } else { area.height };
+        let block_depth = if vertical_flow {
+            start_area.width
+        } else {
+            start_area.height
+        };
         if consumed_block > 0.0 {
             let pages_for_root = (consumed_block / block_depth).ceil() as usize;
+            // The overflow is the last content page's continuation, so each extra sheet
+            // repeats that page one fragmentainer further along the block axis; the page
+            // clip then shows the slice v1's bands showed.
+            let last_content_page = tree.page_count().checked_sub(1);
+            let base = last_content_page.and_then(|index| tree.page(index).cloned());
+            let mut extra = 0usize;
             while tree.page_count() < pages_for_root {
                 let page_index = tree.page_count();
-                tree.push_page(Fragment::new(
-                    root,
-                    page_index as u32,
-                    Point::ZERO,
-                    Size::ZERO,
-                ));
+                extra += 1;
+                match base.clone() {
+                    Some(mut fragment) => {
+                        shift_fragment(
+                            &mut fragment,
+                            -(extra as f32 * block_depth),
+                            page_index as u32,
+                        );
+                        // Only the last continuation holds the content's own end edge;
+                        // the sheets before it are cut and pay no end decoration.
+                        let last = extra + 1
+                            == pages_for_root - last_content_page.unwrap_or(0);
+                        set_page_edges(&mut fragment, last);
+                        tree.push_page(fragment);
+                    }
+                    None => tree.push_page(Fragment::new(
+                        root,
+                        page_index as u32,
+                        Point::ZERO,
+                        Size::ZERO,
+                    )),
+                }
             }
         }
 

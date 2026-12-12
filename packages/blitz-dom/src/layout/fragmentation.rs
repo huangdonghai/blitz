@@ -565,18 +565,36 @@ impl BaseDocument {
     pub fn page_canvas(&self) -> Option<Size<f32>> {
         let page = self.page_box.as_ref()?;
         if let Some(tree) = &self.fragment_tree {
-            // A fragment-tree document stacks its pages along the flow's block axis,
-            // the same way the painter lays them out.
-            let count = tree.page_count().max(1) as f32;
-            return Some(if self.page_flow_is_vertical() {
+            // A fragment-tree document stacks its pages along the flow's block axis, each
+            // on the paper its own page context asks for.
+            let vertical = self.page_flow_is_vertical();
+            let page_box = self.page_box.as_ref()?;
+            let mut along = 0.0f32;
+            let mut cross = 0.0f32;
+            for index in 0..tree.page_count() {
+                let (name, blank) = tree
+                    .page(index)
+                    .map_or((None, false), |fragment| {
+                        (fragment.page_name, fragment.flags.is_blank)
+                    });
+                let sheet = page_box.sheet_for_page(index, name, blank);
+                let (size_along, size_cross) = if vertical {
+                    (sheet.size.width, sheet.size.height)
+                } else {
+                    (sheet.size.height, sheet.size.width)
+                };
+                along += size_along;
+                cross = cross.max(size_cross);
+            }
+            return Some(if vertical {
                 Size {
-                    width: page.size.width * count,
-                    height: page.size.height,
+                    width: along,
+                    height: cross,
                 }
             } else {
                 Size {
-                    width: page.size.width,
-                    height: page.size.height * count,
+                    width: cross,
+                    height: along,
                 }
             });
         }
@@ -628,6 +646,93 @@ impl BaseDocument {
         self.page_box.as_ref()
     }
 
+    /// The paper `page` prints on, from the fragment tree's page name and blank flag.
+    pub fn page_sheet(&self, page: usize) -> Option<PageSheet> {
+        let page_box = self.page_box.as_ref()?;
+        let (name, blank) = self
+            .fragment_tree
+            .as_ref()
+            .and_then(|tree| tree.page(page))
+            .map_or((None, false), |fragment| {
+                (fragment.page_name, fragment.flags.is_blank)
+            });
+        Some(page_box.sheet_for_page(page, name, blank))
+    }
+
+    /// Where `page`'s paper begins on the document canvas: pages stack along the flow's
+    /// block axis, each adding its own sheet's depth.
+    pub fn page_stack_origin(&self, page: usize) -> Option<(f32, f32)> {
+        let page_box = self.page_box.as_ref()?;
+        let vertical = self.page_flow_is_vertical();
+        let mut along = 0.0f32;
+        for index in 0..page {
+            let (name, blank) = self
+                .fragment_tree
+                .as_ref()
+                .and_then(|tree| tree.page(index))
+                .map_or((None, false), |fragment| {
+                    (fragment.page_name, fragment.flags.is_blank)
+                });
+            let sheet = page_box.sheet_for_page(index, name, blank);
+            along += if vertical {
+                sheet.size.width
+            } else {
+                sheet.size.height
+            };
+        }
+        Some(if vertical {
+            (along, 0.0)
+        } else {
+            (0.0, along)
+        })
+    }
+
+    /// The hash of the document's starting page name, if its first content names one.
+    pub(crate) fn starting_page_name_hash(&self) -> Option<u64> {
+        starting_page_name(self).map(|name| {
+            let name: &str = name.as_ref();
+            stylo_taffy::page_name_hash(name)
+        })
+    }
+
+    /// The name of the page the content resuming at `token` prints on.
+    ///
+    /// A token's `page_name` is the name the flow was running under when it stopped, which
+    /// is the *previous* page's name. The page the content resumes on takes the name of the
+    /// first content on it, so a forced break into `page: auto` content ends a named page
+    /// sequence even though the token still carries the old name.
+    pub(crate) fn resume_page_name(&self, token: &taffy::BreakToken) -> Option<u64> {
+        fn used_page_name(doc: &BaseDocument, node_id: NodeId) -> Option<style::Atom> {
+            let node = doc.get_node(node_id)?;
+            if let Some(styles) = node.primary_styles()
+                && let PageName::PageName(name) = styles.clone_page()
+            {
+                return Some(name.0);
+            }
+            used_page_name(doc, node.parent?)
+        }
+        let node = self.get_node(crate::dom_node_id(token.node))?;
+        let inherited = used_page_name(self, node.id);
+        let name = if matches!(token.kind, taffy::BreakTokenKind::Inline) {
+            inherited
+        } else {
+            let child = node
+                .layout_children
+                .borrow()
+                .as_ref()
+                .and_then(|children| children.get(token.child_index as usize).copied());
+            child
+                .and_then(|child| {
+                    first_content_page_name(self, child, inherited.clone()).flatten()
+                })
+                .or(inherited)
+        };
+        name.map(|name| {
+            let name: &str = name.as_ref();
+            stylo_taffy::page_name_hash(name)
+        })
+    }
+
     /// Size of one sheet of paper, including its page margins.
     pub fn page_box_size(&self) -> Option<Size<f32>> {
         self.page_box.as_ref().map(|page| page.size)
@@ -677,6 +782,24 @@ impl PageBackground {
     }
 }
 
+/// The paper one page context prints on, and the margin that keeps content off its edge.
+#[derive(Clone, Copy, Debug)]
+pub struct PageSheet {
+    pub size: Size<f32>,
+    /// The margins, as insets from the page box's edge.
+    pub margin: Rect<f32>,
+}
+
+impl PageSheet {
+    /// The page area: what the root box is laid out inside (CSS Page 3 §5.2).
+    pub fn area(&self) -> Size<f32> {
+        Size {
+            width: (self.size.width - self.margin.left - self.margin.right).max(1.0),
+            height: (self.size.height - self.margin.top - self.margin.bottom).max(1.0),
+        }
+    }
+}
+
 /// The paper one page is printed on, and the margin that keeps content off its edge, in the CSS
 /// pixels layout works in.
 #[derive(Clone, Debug)]
@@ -689,9 +812,34 @@ pub struct PageBox {
     /// Background contexts of named pages (`@page <name>`), resolved on demand for the names the
     /// fragment tree actually used. Keyed by the name's hash.
     pub named_backgrounds: HashMap<u64, PageBackground>,
+    /// The paper of the four contexts, in the same order as `backgrounds`.
+    pub sheets: [PageSheet; 4],
+    /// The paper of each named page context, in the same order as `sheets`.
+    pub named_sheets: HashMap<u64, [PageSheet; 4]>,
 }
 
 impl PageBox {
+    /// The context a page prints under. The first page is a right page, and a blank page
+    /// filled to reach a spread's side uses `:blank`.
+    pub fn context_index(index: usize, blank: bool) -> usize {
+        if blank {
+            3
+        } else if index == 0 {
+            0
+        } else if index % 2 == 0 {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// The paper the page prints on: its named page's if it has one, else the unnamed context.
+    pub fn sheet_for_page(&self, index: usize, name: Option<u64>, blank: bool) -> PageSheet {
+        let context = Self::context_index(index, blank);
+        name.and_then(|name| self.named_sheets.get(&name))
+            .map_or(self.sheets[context], |sheets| sheets[context])
+    }
+
     /// Select the background context for page `index`; the first page is on the right.
     pub fn background_for_page(&self, index: usize) -> &PageBackground {
         let context = if index == 0 {
@@ -1262,49 +1410,199 @@ fn page_declarations<'a>(
 /// again.
 fn page_box(doc: &BaseDocument) -> PageBox {
     let root_styles = doc.root_element().primary_styles();
-    let mut area = Size::default();
     let guard = doc.guard().read();
     let guards = style::shared_lock::StylesheetGuards::same(&guard);
-    let page_name = starting_page_name(doc);
-    let pseudos = style::stylesheets::PagePseudoClassFlags::FIRST
-        | style::stylesheets::PagePseudoClassFlags::RIGHT;
+    let starting_name = starting_page_name(doc);
+    let window_size = window(doc);
+    let zero = Rect {
+        left: 0.0,
+        right: 0.0,
+        top: 0.0,
+        bottom: 0.0,
+    };
     let parent_style = root_styles.as_deref().map(|styles| styles.as_ref());
     let first_background = cascade_page_styles(
         doc,
         parent_style,
         &guards,
-        pseudos,
-        &page_name,
+        style::stylesheets::PagePseudoClassFlags::FIRST
+            | style::stylesheets::PagePseudoClassFlags::RIGHT,
+        &starting_name,
     );
     let right_background = cascade_page_styles(
         doc,
         parent_style,
         &guards,
         style::stylesheets::PagePseudoClassFlags::RIGHT,
-        &page_name,
+        &starting_name,
     );
     let left_background = cascade_page_styles(
         doc,
         parent_style,
         &guards,
         style::stylesheets::PagePseudoClassFlags::LEFT,
-        &page_name,
+        &starting_name,
     );
     let blank_background = cascade_page_styles(
         doc,
         parent_style,
         &guards,
         style::stylesheets::PagePseudoClassFlags::BLANK,
-        &page_name,
+        &starting_name,
     );
-    let mut page = PageBox {
-        size: window(doc),
-        margin: Rect {
-            left: 0.0,
-            right: 0.0,
-            top: 0.0,
-            bottom: 0.0,
-        },
+    // A page inherits from the root element (CSS Page 3 §5.1.1), which is where a page rule's
+    // `inherit` comes from — `page-margin-006-print` asks for the root's half-inch margin on
+    // every side of the paper. The root box's own containing block is the page area, so a
+    // percentage of its margin asks for the measure the page box has.
+    let root_margin = doc.root_element().layout_style().margin();
+    // Compute the paper of one context. A name carries more specificity than the plain `@page`,
+    // so the unnamed rules go first and the page's own name after them; within each group a
+    // `:first` or `:right` selector outranks a bare one, which is what sorting by specificity
+    // does.
+    let mut sheet_for = |pseudos: style::stylesheets::PagePseudoClassFlags,
+                         name: Option<&style::Atom>|
+     -> PageSheet {
+        let mut sheet = PageSheet {
+            size: window_size,
+            margin: zero,
+        };
+        let inherited_margin =
+            root_margin.resolve_or_zero(Some(sheet.size.width), resolve_calc_value);
+        let mut area = Size::default();
+        let mut keys = Vec::with_capacity(2);
+        keys.push(style::Atom::default());
+        if let Some(name) = name {
+            keys.push(name.clone());
+        }
+        for key in keys {
+            for (data, _) in doc.stylist.iter_extra_data_origins() {
+                let Some(rules) = data.pages.rules.get(&key) else {
+                    continue;
+                };
+                let mut ordered = Vec::new();
+                for entry in rules.iter() {
+                    let Some(spec) = entry.rule.read_with(&guard).match_specificity(pseudos)
+                    else {
+                        continue;
+                    };
+                    ordered.push((spec, entry));
+                }
+                ordered.sort_by_key(|(spec, _)| *spec);
+                for (_, entry) in ordered {
+                    let rule = entry.rule.read_with(&guard);
+                    for declaration in rule.block.read_with(&guard).declarations() {
+                        match declaration {
+                            PropertyDeclaration::Size(size) => {
+                                apply_size(size, &mut sheet.size, doc)
+                            }
+                            // A shorthand reaches a declaration block as its four longhands.
+                            PropertyDeclaration::MarginTop(value) => {
+                                sheet.margin.top = margin_px(value, sheet.size.height);
+                            }
+                            PropertyDeclaration::MarginRight(value) => {
+                                sheet.margin.right = margin_px(value, sheet.size.width);
+                            }
+                            PropertyDeclaration::MarginBottom(value) => {
+                                sheet.margin.bottom = margin_px(value, sheet.size.height);
+                            }
+                            PropertyDeclaration::MarginLeft(value) => {
+                                sheet.margin.left = margin_px(value, sheet.size.width);
+                            }
+                            // `width` and `height` in a page rule size the page *area* — the
+                            // box the content is laid out in — so the paper grows to fit them
+                            // and their margins (`page-size-013-print`, whose `size: 500px;
+                            // width: 200px; height: 300px; margin: 50px` prints on paper 300px
+                            // by 400px).
+                            PropertyDeclaration::Width(value) => {
+                                area.width =
+                                    page_edge(value, sheet.size.width).unwrap_or(area.width);
+                            }
+                            PropertyDeclaration::Height(value) => {
+                                area.height =
+                                    page_edge(value, sheet.size.height).unwrap_or(area.height);
+                            }
+                            // A CSS-wide keyword reaches an expanded declaration block one per
+                            // longhand. `inherit` asks for the root element's margin, `initial`
+                            // and `unset` for nothing, which is what a margin starts at; a
+                            // reverted page rule is not read here, and leaves the margin as
+                            // the rules before it made it.
+                            PropertyDeclaration::CSSWideKeyword(keyword) => {
+                                use style::properties::{
+                                    CSSWideKeyword as Keyword, LonghandId, PropertyDeclarationId,
+                                };
+                                let PropertyDeclarationId::Longhand(id) = declaration.id()
+                                else {
+                                    continue;
+                                };
+                                let (target, inherited): (&mut f32, f32) = match id {
+                                    LonghandId::MarginTop => {
+                                        (&mut sheet.margin.top, inherited_margin.top)
+                                    }
+                                    LonghandId::MarginRight => {
+                                        (&mut sheet.margin.right, inherited_margin.right)
+                                    }
+                                    LonghandId::MarginBottom => {
+                                        (&mut sheet.margin.bottom, inherited_margin.bottom)
+                                    }
+                                    LonghandId::MarginLeft => {
+                                        (&mut sheet.margin.left, inherited_margin.left)
+                                    }
+                                    _ => continue,
+                                };
+                                *target = match keyword.keyword {
+                                    Keyword::Inherit => inherited,
+                                    Keyword::Initial | Keyword::Unset => 0.0,
+                                    _ => continue,
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if area.width > 0.0 {
+            sheet.size.width = area.width + sheet.margin.left + sheet.margin.right;
+        }
+        if area.height > 0.0 {
+            sheet.size.height = area.height + sheet.margin.top + sheet.margin.bottom;
+        }
+        sheet
+    };
+    use style::stylesheets::PagePseudoClassFlags as Pseudo;
+    // Only the first page's sheet carries the starting name; the sheets of later
+    // unnamed pages are the plain contexts, or every page would keep the starting
+    // name's paper.
+    let sheets = [
+        sheet_for(Pseudo::FIRST | Pseudo::RIGHT, starting_name.as_ref()),
+        sheet_for(Pseudo::RIGHT, None),
+        sheet_for(Pseudo::LEFT, None),
+        sheet_for(Pseudo::BLANK, None),
+    ];
+    // Every name the stylesheets give a page rule gets its own four sheets, so a page whose
+    // content names it can print on the paper it asks for without a second layout pass.
+    let mut names = Vec::new();
+    for (data, _) in doc.stylist.iter_extra_data_origins() {
+        names.extend(data.pages.rules.keys().cloned());
+    }
+    let mut named_sheets = HashMap::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let name_text: &str = name.as_ref();
+        if name_text.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let sheets = [
+            sheet_for(Pseudo::FIRST | Pseudo::RIGHT, Some(&name)),
+            sheet_for(Pseudo::RIGHT, Some(&name)),
+            sheet_for(Pseudo::LEFT, Some(&name)),
+            sheet_for(Pseudo::BLANK, Some(&name)),
+        ];
+        named_sheets.insert(stylo_taffy::page_name_hash(name.as_ref()), sheets);
+    }
+    PageBox {
+        size: sheets[0].size,
+        margin: sheets[0].margin,
         backgrounds: [
             PageBackground::new(first_background),
             PageBackground::new(right_background),
@@ -1312,106 +1610,9 @@ fn page_box(doc: &BaseDocument) -> PageBox {
             PageBackground::new(blank_background),
         ],
         named_backgrounds: HashMap::new(),
-    };
-    // A page inherits from the root element (CSS Page 3 §5.1.1), which is where a page rule's
-    // `inherit` comes from — `page-margin-006-print` asks for the root's half-inch margin on every
-    // side of the paper. The root box's own containing block is the page area, so a percentage of
-    // its margin asks for the measure the page box has.
-    let root_margin = doc
-        .root_element()
-        .layout_style()
-        .margin()
-        .resolve_or_zero(Some(page.size.width), resolve_calc_value);
-    // A name carries more specificity than the plain `@page`, so the unnamed rules go first and
-    // the page's own name after them; within each group a `:first` or `:right` selector outranks a
-    // bare one, which is what sorting by specificity does.
-    let mut keys = Vec::with_capacity(2);
-    keys.push(style::Atom::default());
-    if let Some(name) = starting_page_name(doc) {
-        keys.push(name);
+        sheets,
+        named_sheets,
     }
-    for key in keys {
-        for (data, _) in doc.stylist.iter_extra_data_origins() {
-            let Some(rules) = data.pages.rules.get(&key) else {
-                continue;
-            };
-            let mut ordered = Vec::new();
-            for entry in rules.iter() {
-                let Some(spec) = entry.rule.read_with(&guard).match_specificity(pseudos) else {
-                    continue;
-                };
-                ordered.push((spec, entry));
-            }
-            ordered.sort_by_key(|(spec, _)| *spec);
-            for (_, entry) in ordered {
-                let rule = entry.rule.read_with(&guard);
-                for declaration in rule.block.read_with(&guard).declarations() {
-                    match declaration {
-                        PropertyDeclaration::Size(size) => apply_size(size, &mut page, doc),
-                        // A shorthand reaches a declaration block as its four longhands.
-                        PropertyDeclaration::MarginTop(value) => {
-                            page.margin.top = margin_px(value, page.size.height);
-                        }
-                        PropertyDeclaration::MarginRight(value) => {
-                            page.margin.right = margin_px(value, page.size.width);
-                        }
-                        PropertyDeclaration::MarginBottom(value) => {
-                            page.margin.bottom = margin_px(value, page.size.height);
-                        }
-                        PropertyDeclaration::MarginLeft(value) => {
-                            page.margin.left = margin_px(value, page.size.width);
-                        }
-                        // `width` and `height` in a page rule size the page *area* — the box the
-                        // content is laid out in — so the paper grows to fit them and their margins
-                        // (`page-size-013-print`, whose `size: 500px; width: 200px; height: 300px;
-                        // margin: 50px` prints on paper 300px by 400px).
-                        PropertyDeclaration::Width(value) => {
-                            area.width = page_edge(value, page.size.width).unwrap_or(area.width);
-                        }
-                        PropertyDeclaration::Height(value) => {
-                            area.height = page_edge(value, page.size.height).unwrap_or(area.height);
-                        }
-                        // A CSS-wide keyword reaches an expanded declaration block one per longhand.
-                        // `inherit` asks for the root element's margin, `initial` and `unset` for
-                        // nothing, which is what a margin starts at; a reverted page rule is not
-                        // read here, and leaves the margin as the rules before it made it.
-                        PropertyDeclaration::CSSWideKeyword(keyword) => {
-                            use style::properties::{
-                                CSSWideKeyword as Keyword, LonghandId, PropertyDeclarationId,
-                            };
-                            let PropertyDeclarationId::Longhand(id) = declaration.id() else {
-                                continue;
-                            };
-                            let (target, inherited): (&mut f32, f32) = match id {
-                                LonghandId::MarginTop => (&mut page.margin.top, root_margin.top),
-                                LonghandId::MarginRight => {
-                                    (&mut page.margin.right, root_margin.right)
-                                }
-                                LonghandId::MarginBottom => {
-                                    (&mut page.margin.bottom, root_margin.bottom)
-                                }
-                                LonghandId::MarginLeft => (&mut page.margin.left, root_margin.left),
-                                _ => continue,
-                            };
-                            *target = match keyword.keyword {
-                                Keyword::Inherit => inherited,
-                                Keyword::Initial | Keyword::Unset => 0.0,
-                                _ => continue,
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
-    if area.width > 0.0 {
-        page.size.width = area.width + page.margin.left + page.margin.right;
-    }
-    if area.height > 0.0 {
-        page.size.height = area.height + page.margin.top + page.margin.bottom;
-    }
-    page
 }
 
 impl BaseDocument {
@@ -1520,7 +1721,11 @@ fn page_edge(
 
 /// `@page { size: … }`: two edges, one edge with the other left to the paper the window gives,
 /// an orientation, or a named sheet of paper.
-fn apply_size(size: &style::values::specified::PageSize, page: &mut PageBox, doc: &BaseDocument) {
+fn apply_size(
+    size: &style::values::specified::PageSize,
+    page_size: &mut Size<f32>,
+    doc: &BaseDocument,
+) {
     use style::values::specified::page::PageSize as S;
     let window = window(doc);
     match size {
@@ -1530,15 +1735,15 @@ fn apply_size(size: &style::values::specified::PageSize, page: &mut PageBox, doc
             // window supplies. An `auto` edge arrives as nothing, so a zero is read as `auto`.
             let width = positive(absolute(&physical.width.0)).unwrap_or(window.width);
             let height = positive(absolute(&physical.height.0)).unwrap_or(window.height);
-            page.size = Size { width, height };
+            *page_size = Size { width, height };
         }
         S::Orientation(orientation) => {
             use style::values::specified::page::PageSizeOrientation as O;
             let (short, long) = (
-                page.size.width.min(page.size.height),
-                page.size.width.max(page.size.height),
+                page_size.width.min(page_size.height),
+                page_size.width.max(page_size.height),
             );
-            page.size = match orientation {
+            *page_size = match orientation {
                 O::Portrait => Size {
                     width: short,
                     height: long,
@@ -1556,7 +1761,7 @@ fn apply_size(size: &style::values::specified::PageSize, page: &mut PageBox, doc
                 style::values::specified::page::PageSizeOrientation::Portrait => (short, long),
                 _ => (long, short),
             };
-            page.size = Size { width, height };
+            *page_size = Size { width, height };
         }
     }
 }

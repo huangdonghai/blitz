@@ -497,26 +497,9 @@ fn build_segments(doc: &BaseDocument) -> Vec<Segment> {
                 let metrics = line.metrics();
                 let block_delta = (metrics.block_min_coord - block_start) / scale;
                 let inline_delta = metrics.inline_min_coord / scale;
+                // A fragment-tree note fragment is already keyed page-locally, like the
+                // body segments; the v1 plan keys both in absolute flow coordinates.
                 let (x, y) = margin_physical(base, block_delta, inline_delta, frame.vertical);
-                // A fragment-tree body segment is keyed page-locally; the note's
-                // boxes count every sheet before this one along the block axis, so
-                // bring the note onto the same page. The v1 plan already keys both
-                // in the same absolute flow coordinates.
-                let (x, y) = if doc.fragment_tree().is_some() {
-                    match (frame.vertical, doc.page_box()) {
-                        (Some(_), Some(page_box)) => (
-                            x - page_box.margin.left - page as f32 * page_box.size.width,
-                            y,
-                        ),
-                        (None, Some(page_box)) => (
-                            x,
-                            y - page_box.margin.top - page as f32 * page_box.size.height,
-                        ),
-                        _ => (x, y),
-                    }
-                } else {
-                    (x, y)
-                };
                 let key = margin_key(page, x, y, frame.vertical);
                 let fragment_start = fragment.map_or(0, |fragment| fragment.line_start);
                 let lane_block = match fragment_lane {

@@ -98,7 +98,13 @@ pub fn paint_page(
     let Some(size) = doc.page_box_size() else {
         return;
     };
-    let offset = if doc.page_flow_is_vertical() {
+    // A fragment-tree page's paper is wherever the pages before it end on the canvas;
+    // the v1 page plan counts a uniform paper instead.
+    let offset = if doc.fragment_tree().is_some() {
+        doc.page_stack_origin(page).map_or((0.0, 0.0), |(x, y)| {
+            (f64::from(x) * scale, f64::from(y) * scale)
+        })
+    } else if doc.page_flow_is_vertical() {
         (f64::from(page as f32 * size.width) * scale, 0.0)
     } else {
         (0.0, f64::from(page as f32 * size.height) * scale)
@@ -120,29 +126,21 @@ fn paint_region(
     // A fragment-tree document is painted from its fragments, one page at a time. The v1 painter
     // below reads the continuous layout tree and cannot tell which lines belong to which page.
     if doc.fragment_tree().is_some() {
-        if let Some(size) = doc.page_box_size() {
+        if doc.page_box_size().is_some() {
             let surface = peniko::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
             let pages = match page {
                 Some(index) => index..index.saturating_add(1),
                 None => 0..doc.page_count(),
             };
-            // Pages stack along the flow's block axis: down the paper for a horizontal
-            // writing mode, sideways for a vertical one. A single-page request offsets the
-            // whole sequence so the requested sheet sits at the surface origin; a whole
-            // document's canvas needs no offset.
-            let vertical = doc.page_flow_is_vertical();
+            // Pages stack along the flow's block axis, each on its own sheet: the stack
+            // origin sums the sizes of the sheets before this one. A single-page request
+            // offsets the sequence so the requested sheet sits at the surface origin.
             for index in pages {
-                let origin = if vertical {
-                    peniko::kurbo::Vec2::new(
-                        index as f64 * f64::from(size.width) * scale - offset.0,
-                        -offset.1,
-                    )
-                } else {
-                    peniko::kurbo::Vec2::new(
-                        -offset.0,
-                        index as f64 * f64::from(size.height) * scale - offset.1,
-                    )
-                };
+                let (stack_x, stack_y) = doc.page_stack_origin(index).unwrap_or((0.0, 0.0));
+                let origin = peniko::kurbo::Vec2::new(
+                    f64::from(stack_x) * scale - offset.0,
+                    f64::from(stack_y) * scale - offset.1,
+                );
                 crate::render::v2::paint_page(scene, doc, index, origin, scale, surface);
             }
             return SelectionGeometry::default();

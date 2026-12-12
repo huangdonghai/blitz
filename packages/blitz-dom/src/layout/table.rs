@@ -1543,7 +1543,15 @@ pub(crate) fn fragment_table(
         end_row += 1;
     }
     if end_row >= row_count {
-        return Some((header_height + full_height - row_top[start_row], None));
+        // The first fragment starts at the table's border box, so it keeps the table's
+        // top insets as well as its bottom ones; a continuation starts at its resumed
+        // row and only reaches from there to the table's end.
+        let height = if start_row == 0 {
+            full_height
+        } else {
+            header_height + full_height - row_top[start_row]
+        };
+        return Some((height, None));
     }
     let height = header_height + row_top[end_row] - row_top[start_row];
     let token = taffy::BreakToken {

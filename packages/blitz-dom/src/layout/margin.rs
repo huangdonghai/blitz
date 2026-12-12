@@ -923,11 +923,14 @@ fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> 
         return None;
     }
 
+    // A paginated note box is page-local: the block window still counts the sheets
+    // before it so the anchor's flow coordinate finds its band, but the page's own
+    // origin is applied by the painter, once, from the paper.
     let bands = (0..tree.page_count())
         .map(|index| crate::layout::fragmentation::Band {
             start: index as f32 * depth,
             end: (index + 1) as f32 * depth,
-            origin: page.area_origin(index, axis),
+            origin: taffy::Point::ZERO,
             cross,
             depth,
         })

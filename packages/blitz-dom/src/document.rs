@@ -2081,7 +2081,11 @@ impl BaseDocument {
             Some(fragment)
         }
 
-        let area = page_box.area();
+        let sheet = self.page_sheet(page).unwrap_or(crate::layout::fragmentation::PageSheet {
+            size: page_box.size,
+            margin: page_box.margin,
+        });
+        let area = sheet.area();
         // Text — body lines and the notes in the page's margins alike — comes from
         // the page's own fragments; a margin note stands outside every fragment, so
         // asking the fragments first would make it unreachable.
@@ -2094,7 +2098,7 @@ impl BaseDocument {
                 y,
             }));
         }
-        let (page_x, page_y) = (x - page_box.margin.left, y - page_box.margin.top);
+        let (page_x, page_y) = (x - sheet.margin.left, y - sheet.margin.top);
         #[cfg(debug_assertions)]
         if std::env::var_os("CUOTUO_DEBUG_V2_HIT").is_some() {
             eprintln!("v2 hit page {page} at ({x}, {y}) -> page ({page_x}, {page_y})");
@@ -2869,18 +2873,22 @@ impl BaseDocument {
     pub fn find_text_position_on_page(&self, page: usize, x: f32, y: f32) -> Option<(NodeId, usize)> {
         let page_box = self.page_box.as_ref()?;
         let tree = self.fragment_tree.as_ref()?;
-        let area = page_box.area();
+        let sheet = self.page_sheet(page).unwrap_or(crate::layout::fragmentation::PageSheet {
+            size: page_box.size,
+            margin: page_box.margin,
+        });
+        let area = sheet.area();
 
-        // Margin notes stand in the margins, outside every fragment; their page
-        // boxes are the only thing that can answer for them.
+        // The page image is the paper of this page alone: fragments and the notes in
+        // the page's margins are laid out from the page area inside it.
+        let x = x - sheet.margin.left;
+        let y = y - sheet.margin.top;
+        // Margin notes stand outside every fragment; their page boxes are the only
+        // thing that can answer for them. The box may reach the area's edge, so this
+        // runs before the bounds check.
         if let Some(hit) = self.margin_note_position_on_page(page, x, y) {
             return Some(hit);
         }
-
-        // The page image is the paper of this page alone: fragments are laid out
-        // from the page area inside it.
-        let x = x - page_box.margin.left;
-        let y = y - page_box.margin.top;
         if x < 0.0 || y < 0.0 || x > area.width || y > area.height {
             return None;
         }
@@ -2979,8 +2987,7 @@ impl BaseDocument {
     /// Hit test the margin notes paginated onto `page`.
     ///
     /// The notes' boxes are measured inside the page area while a pointer on the
-    /// page image includes the `@page` margin around it, so both readings of the
-    /// inline coordinate are tried: the image frame and the note frame.
+    /// `(x, y)` are page-area coordinates, the frame the paginated note boxes use.
     fn margin_note_position_on_page(
         &self,
         page: usize,
@@ -2990,7 +2997,7 @@ impl BaseDocument {
         if !self.has_margin_notes {
             return None;
         }
-        let page_box = self.page_box.as_ref()?;
+        self.page_box.as_ref()?;
         for &root_id in &self.margin_note_roots {
             let Some(text) = self
                 .get_node(root_id)
@@ -3005,47 +3012,26 @@ impl BaseDocument {
                     if fragment.page_index != page {
                         continue;
                     }
-                    // The page image is one paper: a note's page-flow boxes count
-                    // every sheet before this one along the block axis.
-                    let (page_x, page_y) = if text.vertical_text.is_some() {
-                        (page as f32 * page_box.size.width, 0.0)
-                    } else {
-                        (0.0, page as f32 * page_box.size.height)
-                    };
-                    let base = (x + page_x, y + page_y);
-                    let margin = if text.vertical_text.is_some() {
-                        page_box.margin.top
-                    } else {
-                        page_box.margin.left
-                    };
-                    let second = if text.vertical_text.is_some() {
-                        (base.0, base.1 - margin)
-                    } else {
-                        (base.0 - margin, base.1)
-                    };
-                    for (probe_x, probe_y) in [base, second] {
-                        if let Some(hit) = self.margin_note_atomic_on_page(
-                            root_id,
-                            group,
-                            fragment,
-                            text.vertical_text.as_ref(),
-                            page_box,
-                            probe_x,
-                            probe_y,
-                        ) {
-                            return Some(hit);
-                        }
-                        if let Some(offset) = margin_note_offset(
-                            &group.layout,
-                            fragment.content_box,
-                            fragment.line_start,
-                            probe_x,
-                            probe_y,
-                            scale,
-                            text.vertical_text.as_ref(),
-                        ) {
-                            return Some((group.node_id, offset));
-                        }
+                    if let Some(hit) = self.margin_note_atomic_on_page(
+                        root_id,
+                        group,
+                        fragment,
+                        text.vertical_text.as_ref(),
+                        x,
+                        y,
+                    ) {
+                        return Some(hit);
+                    }
+                    if let Some(offset) = margin_note_offset(
+                        &group.layout,
+                        fragment.content_box,
+                        fragment.line_start,
+                        x,
+                        y,
+                        scale,
+                        text.vertical_text.as_ref(),
+                    ) {
+                        return Some((group.node_id, offset));
                     }
                 }
             }
@@ -3066,7 +3052,6 @@ impl BaseDocument {
         group: &crate::node::MarginNoteGroup,
         fragment: &crate::node::MarginNotePageFragment,
         vertical: Option<&crate::node::VerticalTextPaint>,
-        page_box: &crate::layout::fragmentation::PageBox,
         x: f32,
         y: f32,
     ) -> Option<(NodeId, usize)> {
@@ -3074,17 +3059,11 @@ impl BaseDocument {
         let root = self.get_node(root_id)?;
         let root_position = root.absolute_position(0.0, 0.0);
         let root_layout = root.final_layout();
-        // The note root's content origin in the page image's CSS pixels. Element
-        // boxes hang off this directly; `inline_dx`/`inline_dy` shift the note's
-        // text layout, not its element children.
-        let origin_x = page_box.margin.left
-            + root_position.x
-            + root_layout.border.left
-            + root_layout.padding.left;
-        let origin_y = page_box.margin.top
-            + root_position.y
-            + root_layout.border.top
-            + root_layout.padding.top;
+        // The note root's content origin in page-area pixels. Element boxes hang
+        // off this directly; `inline_dx`/`inline_dy` shift the note's text layout,
+        // not its element children.
+        let origin_x = root_position.x + root_layout.border.left + root_layout.padding.left;
+        let origin_y = root_position.y + root_layout.border.top + root_layout.padding.top;
         // The painter moves the note's continuous lines onto this page fragment;
         // the boxes move by the same block shift.
         let first = group.layout.get(fragment.line_start)?;
