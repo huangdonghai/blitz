@@ -2956,7 +2956,17 @@ impl LayoutPassState<'_> {
                 let mut output =
                     self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                 if let Some(token) = output.break_token {
-                    atomic_break_token.get_or_insert(token);
+                    // Only a box that genuinely continues into the next fragmentainer moves
+                    // the inline root's continuation: a table token, or an inline token that
+                    // consumed some of the box. A line-level token left at line 0 with
+                    // nothing consumed is the ordinary "move whole" signal and keeps the
+                    // inline root's own line logic.
+                    if token.kind == BreakTokenKind::Table
+                        || (token.kind == BreakTokenKind::Inline
+                            && token.consumed_block_size > 0.5)
+                    {
+                        atomic_break_token.get_or_insert(token);
+                    }
                 }
                 if auto_inline_size {
                     let refreshed = self.nodes[NodeId::from_u64(ibox.id)]
