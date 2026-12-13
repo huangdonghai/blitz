@@ -883,12 +883,18 @@ fn build_multicol_fragment_at(
     let stride = plan
         .page_stride
         .unwrap_or_else(|| plan.page_depth.unwrap_or(0.0));
-    // v2 reaches a vertical multi-column container only in a `vertical-lr` flow: a reversed
-    // one keeps the v1 page plan. Its block axis is physical x, so the page row it holds is
-    // moved back along x instead of y.
+    // A vertical container's block axis is physical x, so the page row this page holds is moved
+    // back along x instead of y. The rows of a `vertical-rl` flow are laid right to left: row
+    // zero sits at the grid's right edge and the rows after it step left, so the distance back to
+    // the page's content edge is counted from the grid's left end. (The page-row origins in
+    // [`super::multicol::LayoutPassState::flow_bands`] already start from `insets.bottom`.)
     let vertical = plan.axis == FlowAxis::X;
     let row_shift = if paged && !nested {
-        let shift = row as f32 * stride;
+        let shift = if vertical && plan.reversed {
+            (plan.page_rows as f32 - row as f32 - 1.0) * stride
+        } else {
+            row as f32 * stride
+        };
         if vertical {
             Point { x: shift, y: 0.0 }
         } else {
@@ -1039,11 +1045,22 @@ fn build_multicol_fragment_at(
             });
         }
 
+        // A reversed vertical flow enters the page at its right edge. The band's
+        // slice is already right-aligned inside its page row, but `translate` is measured
+        // against the whole row grid, so adding it would put the placement off the page; the
+        // painter right-aligns a `vertical-rl` fragment's first line to the page area anyway,
+        // and what the fragment needs is the page-local left edge of the band's content.
+        let reversed_vertical = vertical && plan.reversed && paged && !nested;
+        let content_span = (slice_end - band.start).max(0.0);
+        let band_block_left = band.origin.x - row_shift.x;
         let mut placement_offset = Point {
             x: offset.x + translate.x - row_shift.x,
             y: offset.y + translate.y - row_shift.y,
         };
-        if vertical {
+        if reversed_vertical {
+            placement_offset.x =
+                offset.x + band_block_left + (band_depth - content_span).max(0.0);
+        } else if vertical {
             placement_offset.x += first_line;
         } else {
             placement_offset.y += first_line;
@@ -1054,7 +1071,11 @@ fn build_multicol_fragment_at(
             placement_offset,
             if vertical {
                 Size {
-                    width: (band_depth - first_line).max(0.0),
+                    width: if reversed_vertical {
+                        content_span
+                    } else {
+                        (band_depth - first_line).max(0.0)
+                    },
                     height: band.cross,
                 }
             } else {
@@ -1099,6 +1120,12 @@ fn build_multicol_fragment_at(
                 x: offset.x + child_layout.location.x + translate.x - row_shift.x,
                 y: offset.y + child_layout.location.y + translate.y - row_shift.y,
             };
+            if reversed_vertical {
+                // The same page-local block start the band's own lines use; a reversed page
+                // row's `translate` is measured against the grid, not against the page.
+                child_offset.x =
+                    offset.x + band_block_left + (band_depth - content_span).max(0.0);
+            }
             // A nested multi-column container that outgrew its parent column built its rows
             // into the parent flow; this band holds exactly one of them. Hand the row down so
             // the container draws that row's box and content, not every row it has.
@@ -1141,7 +1168,11 @@ fn build_multicol_fragment_at(
                     continue;
                 };
                 if vertical {
-                    child_offset.x += first;
+                    // A reversed page row's first line is right-aligned by the painter, so
+                    // its flow offset must not be added to the page-local placement.
+                    if !reversed_vertical {
+                        child_offset.x += first;
+                    }
                 } else {
                     child_offset.y += first;
                 }

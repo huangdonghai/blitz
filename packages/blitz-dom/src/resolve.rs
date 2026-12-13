@@ -450,13 +450,10 @@ impl BaseDocument {
     /// Whether the v2 fragment builder cannot carry this flow yet.
     ///
     /// An orthogonal descendant's page names are not part of the outer page's name sequence,
-    /// so any document that mixes writing-mode families keeps the v1 page plan. A vertical
-    /// flow additionally falls back for a multi-column container, whose column sequence is
-    /// anchored on page rows. Plain block, text, table, flex and grid flows use v2.
+    /// so any document that mixes writing-mode families keeps the v1 page plan. Plain block,
+    /// text, table, flex, grid and multi-column flows use v2 in every writing mode.
     #[cfg(feature = "writing-mode")]
     fn has_v2_fallbacks(&self, flow_vertical: bool) -> bool {
-        use style::values::computed::length::NonNegativeLengthOrAuto;
-        use style::values::computed::ColumnCount;
         let root_id = self.root_element().id;
         for (id, node) in self.tree().iter() {
             let non_rendered = node.element_data().is_some_and(|element| {
@@ -477,27 +474,6 @@ impl BaseDocument {
             if node.element_data().is_some()
                 && node.writing_mode().is_vertical() != flow_vertical
             {
-                return true;
-            }
-            if !flow_vertical {
-                continue;
-            }
-            let Some(styles) = node.primary_styles() else {
-                continue;
-            };
-            // Flex and grid both cut along the algorithm's own block axis, which the
-            // fragment tree carries. A multi-column container cuts along the same axis, but
-            // its fragment tree branch places the page rows on the physical x axis only for a
-            // `vertical-lr` block direction; a reversed (`vertical-rl`) container still needs
-            // the v1 page plan.
-            let columns = matches!(
-                styles.clone_column_count(),
-                ColumnCount::Integer(number) if number.0 > 1
-            ) || matches!(
-                styles.clone_column_width(),
-                NonNegativeLengthOrAuto::LengthPercentage(_)
-            );
-            if columns && node.writing_mode().is_vertical_rl() {
                 return true;
             }
         }

@@ -614,10 +614,7 @@ impl LayoutPassState<'_> {
         // `current_row` and names the row the next page resumes at. The container is laid out
         // again for every page it reaches, so the flow above is measured once per page — the
         // bands are the same on every page, and only the row this fragment draws changes.
-        let page_fragments = page_context
-            && band_depth.is_some()
-            && page_rows > 0
-            && !vertical_rl;
+        let page_fragments = page_context && band_depth.is_some() && page_rows > 0;
         let current_row = if page_fragments {
             inputs
                 .break_token
