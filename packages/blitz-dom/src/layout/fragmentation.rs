@@ -1870,6 +1870,22 @@ fn avoids_inside(break_value: BreakWithin) -> bool {
     )
 }
 
+/// The block size a box's own style fixes, if it fixes one with a length.
+///
+/// A percentage depends on the containing block and `auto` on the content, so neither makes
+/// the box's block size definite; a length does.
+fn definite_block_size(styles: &ComputedValues) -> Option<f32> {
+    use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
+    use style::values::computed::Size as ComputedSize;
+    match styles.content_block_size() {
+        ComputedSize::LengthPercentage(value) => match value.0.unpack() {
+            UnpackedLengthPercentage::Length(length) => Some(length.px()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Does this box ask that each of its fragments be decorated as a box of its own?
 fn clones_decoration(styles: &ComputedValues) -> bool {
     use style::properties::generated::longhands::box_decoration_break::computed_value::T as BoxDecorationBreak;
@@ -2146,6 +2162,21 @@ impl<'a> Planner<'a> {
             // (`multicol-overflow-clip-auto-sized`), and a nested flow cannot be cut where the cut
             // is not being taken.
             if scroll_container || avoids_inside(styles.clone_break_inside()) || foreign_axis {
+                self.units.push(Unit::whole(outer_top, outer_bottom));
+            }
+            // A column sequence in a page row fills one column to the page's depth at a time,
+            // so a box whose own block size is definite is placed whole in the column it fits:
+            // `column-balancing-paged-001`'s 288px block is one 288px column of content, not
+            // two 144px halves. A continuous column sequence (the screen, or print outside a
+            // page) still balances the box across its columns, which is what
+            // `multicol-fill-balance-006` asks of a 200px block in two 100px columns, so this
+            // applies only to a v2 column pass (`self.multicol`).
+            if self.multicol
+                && in_flow_block
+                && !own_fragmentainer
+                && !foreign_axis
+                && definite_block_size(&styles).is_some()
+            {
                 self.units.push(Unit::whole(outer_top, outer_bottom));
             }
             // A column cuts its flow between the boxes it holds, but a table fragments by its
