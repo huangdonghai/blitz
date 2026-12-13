@@ -959,6 +959,154 @@ fn paint_order(doc: &BaseDocument, node_id: crate::NodeId, flex_or_grid: bool) -
         })
 }
 
+/// Whether `node` establishes a stacking context for the fragment tree.
+///
+/// [`Node::is_stacking_context_root`] is the v1 painter's predicate; the screen fragment tree
+/// also treats `perspective`, `contain`, `will-change`, `mix-blend-mode` and
+/// `backdrop-filter` as context roots, which is what the references expect. The printed page
+/// keeps its own predicate and paint order.
+fn fragment_stacking_context_root(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    flex_or_grid_item: bool,
+) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    if node.is_stacking_context_root(flex_or_grid_item) {
+        return true;
+    }
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    use style::values::computed::Perspective;
+    use style::values::specified::box_::{Contain, WillChangeBits};
+    let box_style = style.get_box();
+    if !matches!(box_style.perspective, Perspective::None) {
+        return true;
+    }
+    // Containment does not apply to internal table boxes other than a table cell, nor to
+    // internal ruby boxes (CSS Containment 1 §2), so it cannot make them stacking contexts.
+    let display = style.clone_display();
+    let internal_table_box = display.outside() == style::values::specified::box_::DisplayOutside::InternalTable
+        && display.inside() != style::values::specified::box_::DisplayInside::TableCell;
+    let internal_ruby_box = node
+        .element_data()
+        .is_some_and(|element| matches!(&*element.name.local, "rb" | "rbc" | "rt" | "rtc"));
+    if !internal_table_box
+        && !internal_ruby_box
+        && box_style.contain.intersects(Contain::LAYOUT | Contain::PAINT)
+    {
+        return true;
+    }
+    if box_style.will_change.bits.intersects(
+        WillChangeBits::STACKING_CONTEXT_UNCONDITIONAL
+            | WillChangeBits::TRANSFORM
+            | WillChangeBits::PERSPECTIVE
+            | WillChangeBits::CONTAIN
+            | WillChangeBits::OPACITY
+            | WillChangeBits::Z_INDEX
+            | WillChangeBits::FIXPOS_CB_NON_SVG
+            | WillChangeBits::BACKDROP_ROOT,
+    ) {
+        return true;
+    }
+    use style::computed_values::mix_blend_mode::T as MixBlendMode;
+    let effects = style.get_effects();
+    !effects.backdrop_filter.0.is_empty() || effects.mix_blend_mode != MixBlendMode::Normal
+}
+
+/// Arrange a screen page's fragments in the stacking order the v1 painter builds.
+///
+/// The fragment tree is built in layout order, but a stacking-context root with a z-index
+/// paints in the nearest ancestor stacking context's layer, not beside its layout siblings.
+/// Fragments are in document coordinates, so one can move to that ancestor's child list
+/// without changing its geometry. A clipped placement (a multi-column band) and the page root
+/// are context boundaries of their own: a box hoisted out of a band would escape the band's
+/// clip.
+fn arrange_page_stacking(doc: &BaseDocument, fragment: &mut Fragment) {
+    let leftover = arrange_stacking(doc, fragment, false, true);
+    debug_assert!(
+        leftover.is_empty(),
+        "the page root is a stacking context and receives every hoisted fragment"
+    );
+}
+
+/// Sort one fragment's children into stacking layers, returning the ones that belong to an
+/// ancestor stacking context.
+fn arrange_stacking(
+    doc: &BaseDocument,
+    fragment: &mut Fragment,
+    flex_or_grid_parent: bool,
+    page_root: bool,
+) -> Vec<Fragment> {
+    let children = std::mem::take(&mut fragment.children);
+    let flex_or_grid = matches!(
+        doc.nodes[fragment.node].taffy_display(),
+        Display::Flex | Display::Grid
+    );
+    let mut local = Vec::with_capacity(children.len());
+    let mut from_below = Vec::new();
+    for mut child in children {
+        from_below.extend(arrange_stacking(doc, &mut child, flex_or_grid, false));
+        local.push(child);
+    }
+
+    let boundary = page_root || fragment.flags.content_only || fragment.clip.is_some();
+    let is_context =
+        boundary || fragment_stacking_context_root(doc, fragment.node, flex_or_grid_parent);
+    let mut below = Vec::new();
+    let mut middle = Vec::new();
+    let mut above = Vec::new();
+    let mut bubble = Vec::new();
+    for child in local {
+        let z_index = doc.get_node(child.node).map_or(0, |node| node.z_index());
+        let hoistable = !child.flags.content_only
+            && child.clip.is_none()
+            && z_index != 0
+            && fragment_stacking_context_root(doc, child.node, flex_or_grid);
+        if hoistable {
+            if is_context {
+                if z_index < 0 {
+                    below.push((z_index, child));
+                } else {
+                    above.push((z_index, child));
+                }
+            } else {
+                bubble.push(child);
+            }
+        } else {
+            middle.push(child);
+        }
+    }
+
+    if is_context {
+        // A negative z-index box paints behind the context's content, a positive one above it.
+        for child in from_below {
+            let z_index = doc.get_node(child.node).map_or(0, |node| node.z_index());
+            if z_index < 0 {
+                below.push((z_index, child));
+            } else {
+                above.push((z_index, child));
+            }
+        }
+        below.sort_by_key(|(z_index, _)| *z_index);
+        above.sort_by_key(|(z_index, _)| *z_index);
+        middle.sort_by_key(|child| paint_order(doc, child.node, flex_or_grid));
+        let mut ordered = Vec::with_capacity(below.len() + middle.len() + above.len());
+        ordered.extend(below.into_iter().map(|(_, fragment)| fragment));
+        ordered.extend(middle);
+        ordered.extend(above.into_iter().map(|(_, fragment)| fragment));
+        fragment.children = ordered;
+        Vec::new()
+    } else {
+        middle.sort_by_key(|child| paint_order(doc, child.node, flex_or_grid));
+        fragment.children = middle;
+        bubble.extend(from_below);
+        bubble
+    }
+}
+
 /// The layout one fragment is built from: the physicalised (final) one for a vertical subtree,
 /// the unrounded one otherwise.
 fn fragment_layout(doc: &BaseDocument, node_id: crate::NodeId, physical: bool) -> taffy::Layout {
@@ -2586,7 +2734,7 @@ impl BaseDocument {
             width: AvailableSpace::Definite(viewport.width.to_f32_px()),
             height: AvailableSpace::Definite(viewport.height.to_f32_px()),
         };
-        let (layout, fragment) = {
+        let (layout, mut fragment) = {
             let mut state = LayoutPassState::new(self);
             #[cfg(feature = "writing-mode")]
             let vertical = {
@@ -2670,6 +2818,9 @@ impl BaseDocument {
             fragment.offset, layout.location,
             "the screen page fragment starts at the root's own position"
         );
+        // A z-indexed stacking context paints in the nearest ancestor context's layer, not in
+        // layout order; arrange the whole page once its fragments are all present.
+        arrange_page_stacking(self, &mut fragment);
         let mut tree = FragmentTree::new();
         tree.push_page(fragment);
         self.fragment_tree = Some(tree);
