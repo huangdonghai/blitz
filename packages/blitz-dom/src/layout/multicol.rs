@@ -33,8 +33,8 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use super::LayoutPassState;
 use super::fragmentation::{
-    Band, BreakPlan, CloneSpan, ColumnRule, Edge, FlowAxis, Rank, Unit, cut_bands, edges_of,
-    is_multicol,
+    Band, BreakPlan, CloneSpan, ColumnRule, Edge, FlowAxis, HeaderReservation, Rank, Unit,
+    cut_bands, cut_bands_with_headers, edges_of, is_multicol,
 };
 use super::resolve_calc_value;
 use crate::{dom_node_id, taffy_node_id};
@@ -444,7 +444,7 @@ impl LayoutPassState<'_> {
         } else {
             FlowAxis::Y
         };
-        let (edges, units, spans, extent) = edges_of(
+        let (edges, units, spans, headers, extent) = edges_of(
             &*self,
             dom_id,
             columns.width,
@@ -497,6 +497,7 @@ impl LayoutPassState<'_> {
             &edges,
             &units,
             &spans,
+            &headers,
             &columns,
             insets,
             definite,
@@ -535,6 +536,7 @@ impl LayoutPassState<'_> {
                 &edges,
                 &units,
                 &spans,
+                &headers,
                 &columns,
                 insets,
                 definite,
@@ -803,6 +805,7 @@ impl LayoutPassState<'_> {
         edges: &[Edge],
         units: &[Unit],
         spans: &[CloneSpan],
+        headers: &[HeaderReservation],
         columns: &Columns,
         insets: Rect<f32>,
         definite: Option<f32>,
@@ -820,6 +823,7 @@ impl LayoutPassState<'_> {
                 edges,
                 units,
                 spans,
+                headers,
                 columns,
                 insets,
                 content_width,
@@ -833,9 +837,16 @@ impl LayoutPassState<'_> {
         let column_limit = definite.or(page_depth);
         let height = match column_limit {
             Some(limit) if columns.sequential => limit,
-            Some(limit) => limit.min(balance(edges, units, spans, flow_end, columns.count)),
+            Some(limit) => limit.min(balance(
+                edges,
+                units,
+                spans,
+                headers,
+                flow_end,
+                columns.count,
+            )),
             None if columns.sequential => flow_height,
-            None => balance(edges, units, spans, flow_height, columns.count),
+            None => balance(edges, units, spans, headers, flow_height, columns.count),
         };
         // A table's wrapper begins at the flow's content edge, not at the
         // multicol box's outer edge. Starting at zero would otherwise take
@@ -843,7 +854,16 @@ impl LayoutPassState<'_> {
         // fragment before it.
         // `edges_of` reads the Taffy axes, where the block-start inset is always top.
         let flow_start = insets.top;
-        let cut = cut_bands(edges, units, spans, flow_start, height, columns.width, flow_end);
+        let cut = cut_bands_with_headers(
+            edges,
+            units,
+            spans,
+            flow_start,
+            height,
+            columns.width,
+            flow_end,
+            headers,
+        );
         // A paged container with no flow prints no page row at all: its auto block
         // size is empty, not a page area tall (`auto-fill-auto-size-001`).
         let page_rows = if page_depth.is_some() {
@@ -930,6 +950,7 @@ impl LayoutPassState<'_> {
         edges: &[Edge],
         units: &[Unit],
         spans: &[CloneSpan],
+        headers: &[HeaderReservation],
         columns: &Columns,
         insets: Rect<f32>,
         content_width: f32,
@@ -951,6 +972,7 @@ impl LayoutPassState<'_> {
                 edges,
                 units,
                 spans,
+                headers,
                 columns,
                 insets,
                 content_width,
@@ -1066,13 +1088,13 @@ impl LayoutPassState<'_> {
                 // Balancing: what the container has left, as `room` says above.
                 Some(_) => room
                     .unwrap_or(definite.unwrap_or(0.0))
-                    .min(balance(&inside, &whole, &clones, run_height, columns.count)),
+                    .min(balance(&inside, &whole, &clones, headers, run_height, columns.count)),
                 None if columns.sequential => match paged_depth {
                     Some(depth) => run_height.min(depth),
                     None => run_height,
                 },
                 None => {
-                    let balanced = balance(&inside, &whole, &clones, run_height, columns.count);
+                    let balanced = balance(&inside, &whole, &clones, headers, run_height, columns.count);
                     match paged_depth {
                         Some(depth) => balanced.min(depth),
                         None => balanced,
@@ -1082,7 +1104,7 @@ impl LayoutPassState<'_> {
             let count = columns.count.max(1);
             let row_step = page_stride.unwrap_or_else(|| page_depth.unwrap_or(0.0));
             let mut run_rows = 1u32;
-            for (index, mut band) in cut_bands(
+            for (index, mut band) in cut_bands_with_headers(
                 &inside,
                 &whole,
                 &clones,
@@ -1090,6 +1112,7 @@ impl LayoutPassState<'_> {
                 height,
                 columns.width,
                 run.end,
+                headers,
             )
             .into_iter()
             .enumerate()
@@ -1170,6 +1193,7 @@ impl LayoutPassState<'_> {
         edges: &[Edge],
         units: &[Unit],
         spans: &[CloneSpan],
+        headers: &[HeaderReservation],
         columns: &Columns,
         insets: Rect<f32>,
         content_width: f32,
@@ -1276,7 +1300,7 @@ impl LayoutPassState<'_> {
                 .filter(|span| span.end > run.start && span.start < run.end)
                 .copied()
                 .collect();
-            let balanced = balance(&inside, &whole, &clones, run_height, count);
+            let balanced = balance(&inside, &whole, &clones, headers, run_height, count);
             let remaining = (row_depth - row_fill).max(0.0);
             let new_row = row_fill > 0.5 && balanced > remaining + 0.5;
             let placement_row = if new_row { row + 1 } else { row };
@@ -1285,7 +1309,16 @@ impl LayoutPassState<'_> {
             // needs more is cut at the row depth and goes on in the next rows.
             let capacity = (row_depth - placement_fill).max(1.0);
             let extent = balanced.min(capacity);
-            let cut = cut_bands(&inside, &whole, &clones, run.start, extent, columns.width, run.end);
+            let cut = cut_bands_with_headers(
+                &inside,
+                &whole,
+                &clones,
+                run.start,
+                extent,
+                columns.width,
+                run.end,
+                headers,
+            );
             let cut_rows = if balanced <= capacity + 0.5 {
                 1
             } else {
@@ -1603,7 +1636,14 @@ fn style_block_size(styles: &ComputedValues, inputs: LayoutInput) -> Option<f32>
 ///
 /// The share is a floor as well as a starting point: no column is shorter than the tallest thing
 /// the flow cannot cut, which is what keeps a single line box from being balanced into slivers.
-fn balance(edges: &[Edge], units: &[Unit], spans: &[CloneSpan], flow_height: f32, count: usize) -> f32 {
+fn balance(
+    edges: &[Edge],
+    units: &[Unit],
+    spans: &[CloneSpan],
+    headers: &[HeaderReservation],
+    flow_height: f32,
+    count: usize,
+) -> f32 {
     let count = count.max(1);
     let tallest = units
         .iter()
@@ -1618,7 +1658,16 @@ fn balance(edges: &[Edge], units: &[Unit], spans: &[CloneSpan], flow_height: f32
         if candidate < shortest {
             continue;
         }
-        let bands = cut_bands(edges, units, spans, 0.0, candidate, 0.0, flow_height);
+        let bands = cut_bands_with_headers(
+            edges,
+            units,
+            spans,
+            0.0,
+            candidate,
+            0.0,
+            flow_height,
+            headers,
+        );
         if bands.len() > count {
             continue;
         }
@@ -1674,7 +1723,7 @@ mod tests {
             edge(52.0, Rank::Legal, false),
         ];
         let units = [line(0.0, 26.0), line(26.0, 52.0), line(52.0, 78.0)];
-        assert_eq!(balance(&edges, &units, &[], 78.0, 4), 52.0);
+        assert_eq!(balance(&edges, &units, &[], &[], 78.0, 4), 52.0);
     }
 
     /// The other half of the distinction, and the half that cost nine `css-multicol` pairs when it
@@ -1689,7 +1738,7 @@ mod tests {
             edge(52.0, Rank::Legal, false),
         ];
         let units = [line(0.0, 26.0), line(26.0, 52.0), line(52.0, 78.0)];
-        assert_eq!(balance(&edges, &units, &[], 78.0, 4), 26.0);
+        assert_eq!(balance(&edges, &units, &[], &[], 78.0, 4), 26.0);
     }
 
     /// The candidate that cannot fit the columns at all is not chosen just because it is legal:
@@ -1708,7 +1757,7 @@ mod tests {
             line(52.0, 78.0),
             line(78.0, 104.0),
         ];
-        assert_eq!(balance(&edges, &units, &[], 104.0, 2), 52.0);
+        assert_eq!(balance(&edges, &units, &[], &[], 104.0, 2), 52.0);
         // And the cut that the height asks for is really there, at each column's end.
         let bands = cut_bands(&edges, &units, &[], 0.0, 52.0, 0.0, 104.0);
         assert_eq!(bands.len(), 2);

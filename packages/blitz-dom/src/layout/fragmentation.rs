@@ -375,6 +375,17 @@ pub(crate) struct CloneSpan {
     pub(crate) insets: f32,
 }
 
+/// A repeated table header's room inside a fragmented table: a fragmentainer whose slice starts
+/// in `(start, end)` shows the header again at its top, so that much of its depth is not body.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeaderReservation {
+    /// The table's rows run from `start` to `end` in the flow.
+    pub(crate) start: f32,
+    pub(crate) end: f32,
+    /// How deep the repeated header rows are.
+    pub(crate) height: f32,
+}
+
 /// One fragmentainer: which slice of the flow it shows, and where that slice is placed.
 #[derive(Clone, Copy, Debug)]
 pub struct Band {
@@ -1922,6 +1933,9 @@ struct Planner<'a> {
     units: Vec<Unit>,
     /// The boxes that clone the decoration of their fragments (see [`CloneSpan`]).
     spans: Vec<CloneSpan>,
+    /// Tables whose header rows repeat in every fragmentainer they continue into, and the
+    /// room those rows need (see [`HeaderReservation`]).
+    headers: Vec<HeaderReservation>,
     /// Farthest any box reaches along the flow.
     extent: f32,
     /// The page name of the content walked so far; a change forces a break (CSS Page 3 §6.5).
@@ -2719,11 +2733,12 @@ impl<'a> Planner<'a> {
                 cells.push(cell);
             }
         }
+        let flow_coords = self.unrounded && self.multicol;
+        let mut table_range = (f32::INFINITY, f32::NEG_INFINITY);
         for (row_index, cells) in row_cells.into_iter().enumerate() {
             let mut lines = Vec::new();
             let mut row_start = f32::INFINITY;
             let mut row_end = f32::NEG_INFINITY;
-            let flow_coords = self.unrounded && self.multicol;
             let mut cell_tops = Vec::with_capacity(cells.len());
             for cell in cells.iter() {
                 let node = &self.doc.nodes[cell.node_id];
@@ -2748,6 +2763,8 @@ impl<'a> Planner<'a> {
             if !row_start.is_finite() || row_end <= row_start {
                 continue;
             }
+            table_range.0 = table_range.0.min(row_start);
+            table_range.1 = table_range.1.max(row_end);
 
             // CSS Tables 3 §6.1 keeps a row whole when no cell spans a later row
             // and the row is at most half the fragmentainer in both directions.
@@ -2826,6 +2843,31 @@ impl<'a> Planner<'a> {
                 self.units.push(Unit::splittable(cursor, row_end));
             }
             self.push(row_end, Rank::Legal, breakable);
+        }
+
+        // A band that starts inside this table repeats its header rows, so it has that much
+        // less room for body rows. Record where the table's rows run and how deep the repeated
+        // header is; the cut can then end such a band early by exactly that much.
+        if flow_coords && table_range.0.is_finite() && !table.repeat_header_rows.is_empty() {
+            let mut header_top = f32::INFINITY;
+            let mut header_bottom = f32::NEG_INFINITY;
+            for cell in &table.cells {
+                if !table.repeat_header_rows.contains(&cell.row) {
+                    continue;
+                }
+                let layout = self.doc.nodes[cell.node_id].unrounded_layout();
+                let top = table_top + layout.location.y;
+                header_top = header_top.min(top);
+                header_bottom = header_bottom.max(top + layout.size.height);
+            }
+            let height = (header_bottom - header_top).max(0.0);
+            if height > 0.0 {
+                self.headers.push(HeaderReservation {
+                    start: table_range.0,
+                    end: table_range.1,
+                    height,
+                });
+            }
         }
 
         // A table with only captions still has its own box between them. That
@@ -3018,6 +3060,26 @@ pub(crate) fn cut_bands(
     cross: f32,
     content_end: f32,
 ) -> ThinVec<Band> {
+    cut_bands_with_headers(edges, units, spans, start, extent, cross, content_end, &[])
+}
+
+/// [`cut_bands`], with the room a repeated table header takes from the fragmentainers that
+/// continue the table.
+///
+/// A fragmentainer whose slice begins inside one of `headers` shows the header rows again at its
+/// top, so its flow can only be `height` shorter than a free one; its band still reaches the
+/// fragmentainer's own far edge because the header is drawn inside that room, not after the cut.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cut_bands_with_headers(
+    edges: &[Edge],
+    units: &[Unit],
+    spans: &[CloneSpan],
+    start: f32,
+    extent: f32,
+    cross: f32,
+    content_end: f32,
+    headers: &[HeaderReservation],
+) -> ThinVec<Band> {
     let mut bands = ThinVec::new();
     // Each pass advances to at least the next recorded edge or whole unit, so
     // their count bounds the number of fragmentainers. Counting pages by
@@ -3065,7 +3127,22 @@ pub(crate) fn cut_bands(
     dangling_starts.dedup();
     let mut cursor = start;
     loop {
-        let limit = cursor + extent;
+        // A fragmentainer that begins inside a fragmented table has to find room for the
+        // header it repeats before any body row can use its depth.
+        let reserved = headers
+            .iter()
+            .filter(|header| cursor > header.start + 0.5 && cursor < header.end - 0.5)
+            .map(|header| header.height)
+            .fold(0.0, f32::max);
+        // A band must not stop where it starts; a reservation deeper than the fragmentainer
+        // still leaves the header's room to move through. Without a reservation the limit is
+        // the fragmentainer's own depth, including zero (an empty sequential container).
+        let limit = cursor
+            + if reserved > 0.0 {
+                (extent - reserved).max(1.0)
+            } else {
+                extent
+            };
         let mut forced = None;
         let mut legal = None;
         for edge in edges.iter() {
@@ -3130,7 +3207,13 @@ pub(crate) fn cut_bands(
         let last = cut >= content_end - 0.5 || bands.len() + 1 >= limit_pages;
         bands.push(Band {
             start: cursor,
-            end: if last { cursor + extent } else { cut },
+            // A band that reserved room for a repeated header draws the header inside its
+            // depth, so its clip reaches the fragmentainer's edge rather than the cut.
+            end: if last || reserved > 0.0 {
+                cursor + extent
+            } else {
+                cut
+            },
             origin: Point::ZERO,
             cross,
             depth: extent,
@@ -3191,7 +3274,13 @@ pub(crate) fn edges_of(
     fragmentainer_depth: Option<f32>,
     flex_items: bool,
     nested_boundaries: bool,
-) -> (Vec<Edge>, Vec<Unit>, Vec<CloneSpan>, f32) {
+) -> (
+    Vec<Edge>,
+    Vec<Unit>,
+    Vec<CloneSpan>,
+    Vec<HeaderReservation>,
+    f32,
+) {
     let mut planner = Planner {
         doc,
         unrounded: true,
@@ -3206,6 +3295,7 @@ pub(crate) fn edges_of(
         edges: Vec::new(),
         units: Vec::new(),
         spans: Vec::new(),
+        headers: Vec::new(),
         extent: 0.0,
         page: PageName::Auto,
         seen_content: false,
@@ -3216,7 +3306,13 @@ pub(crate) fn edges_of(
     planner.units.sort_by(|a, b| a.start.total_cmp(&b.start));
     planner.spans.sort_by(|a, b| a.start.total_cmp(&b.start));
     let end = planner.extent;
-    (planner.edges, planner.units, planner.spans, end)
+    (
+        planner.edges,
+        planner.units,
+        planner.spans,
+        planner.headers,
+        end,
+    )
 }
 
 #[cfg(test)]
@@ -3549,6 +3645,7 @@ fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
         edges: Vec::new(),
         units: Vec::new(),
         spans: Vec::new(),
+        headers: Vec::new(),
         extent: 0.0,
         page: root_page.clone(),
         seen_content: false,

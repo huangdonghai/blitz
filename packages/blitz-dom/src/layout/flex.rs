@@ -45,7 +45,7 @@ pub(crate) fn fragment_flex(
     // The v1 planner reads the flex subtree the same way it reads a block flow: forced breaks,
     // legal block and line edges, `widows`/`orphans`, `break-inside: avoid` and the rule that a
     // box too tall for a fragmentainer is cut. Its cut then becomes this fragment's end.
-    let (edges, units, spans, _extent) = edges_of(
+    let (edges, units, spans, _headers, _extent) = edges_of(
         doc,
         container,
         basis,
