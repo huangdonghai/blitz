@@ -508,6 +508,20 @@ impl BreakPlan {
         (near, near + span)
     }
 
+    /// The flow coordinate of a box's block-start edge, given the box's physical position along
+    /// the block axis and its physical block size.
+    ///
+    /// A vertical multi-column container's bands are laid in physical coordinates while its
+    /// contents' flow positions are counted along the logical block axis; `vertical-rl` counts
+    /// them from the far edge, so a physical position converts by mirroring against `measure`.
+    pub fn flow_block(&self, start: f32, size: f32) -> f32 {
+        match self.axis {
+            FlowAxis::Y => start,
+            FlowAxis::X if self.reversed => self.measure - (start + size),
+            FlowAxis::X => start,
+        }
+    }
+
     /// The canvas rectangle one band's content is clipped to: the fragmentainer's content box, cut
     /// short at the flow line where the next break was placed. Painting the whole page box would show
     /// the content that belongs to the following fragmentainer as well.

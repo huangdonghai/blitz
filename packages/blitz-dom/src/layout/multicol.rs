@@ -34,7 +34,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use super::LayoutPassState;
 use super::fragmentation::{
     Band, BreakPlan, CloneSpan, ColumnRule, Edge, FlowAxis, HeaderReservation, Rank, Unit,
-    cut_bands, cut_bands_with_headers, edges_of, is_multicol,
+    cut_bands_with_headers, edges_of, is_multicol,
 };
 use super::resolve_calc_value;
 use crate::{dom_node_id, taffy_node_id};
@@ -731,6 +731,11 @@ impl LayoutPassState<'_> {
             band_depth.filter(|_| !spanned)
         };
         let plan_page_rows = if plan_page_depth.is_some() { page_rows } else { 0 };
+        let reversed_depth = if vertical_rl {
+            row_content_depth(current_row).max(1.0)
+        } else {
+            0.0
+        };
         self.nodes[dom_id].break_plan = Some(Box::new(BreakPlan {
             axis,
             stride: columns.width + columns.gap,
@@ -742,16 +747,11 @@ impl LayoutPassState<'_> {
             } else {
                 0.0
             },
-            // The fragmentainer a reversed column is right-aligned inside is the page row when the
-            // container is paged, not the balanced height its content happened to fill: a column
-            // shorter than its page row still enters at the row's far edge, and taking the
-            // balanced height here slid every band sideways by the difference, so one band's
-            // content spilled into the next one's clip.
-            depth: if vertical_rl {
-                plan_page_depth.or(definite).unwrap_or(height)
-            } else {
-                0.0
-            },
+            // A reversed column is right-aligned inside the block depth its fragment actually
+            // holds: a page row is as deep as the content that reached it (a single row shorter
+            // than the page is as deep as its columns), and the container's box is exactly that
+            // deep, so the band origins are measured against the same depth as the box.
+            depth: reversed_depth,
             flow_end: if vertical_rl { flow_end } else { 0.0 },
             page_depth: plan_page_depth,
             page_stride: band_stride,

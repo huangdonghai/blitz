@@ -317,6 +317,7 @@ fn build_fragment(
         token,
         line_starts,
         None,
+        false,
     )
 }
 
@@ -338,8 +339,20 @@ fn build_fragment_in(
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
     window: Option<(f32, f32)>,
+    physical: bool,
 ) -> Fragment {
     let node = &doc.nodes[node_id];
+    // A vertical flow's fragment tree is read in physical page coordinates: the band plan is
+    // physical while Taffy's unrounded layouts are logical (the block axis is `y`), so a
+    // vertical subtree uses the physicalised `final_layout` instead. Horizontal flows keep the
+    // unrounded layouts, where the two spaces agree.
+    let layout_of = |id: crate::NodeId| -> taffy::Layout {
+        if physical {
+            *doc.nodes[id].final_layout()
+        } else {
+            *doc.nodes[id].unrounded_layout()
+        }
+    };
     // A multi-column container is one box whose flow was laid out continuously and cut into
     // columns afterwards. Its fragment carries the placement of each column (or spanning run)
     // of the row this page holds; the flow's own children are placed into those bands here.
@@ -353,6 +366,7 @@ fn build_fragment_in(
             incoming_token,
             token,
             line_starts,
+            physical,
         );
     }
     // Whether this page continues a fragment the previous page started. A box that merely
@@ -450,7 +464,7 @@ fn build_fragment_in(
                 if child.taffy_display() == Display::None || child.is_out_of_flow() {
                     continue;
                 }
-                let child_layout = child.unrounded_layout();
+                let child_layout = layout_of(child_id);
                 if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                     continue;
                 }
@@ -464,7 +478,7 @@ fn build_fragment_in(
                     x: offset.x + child_layout.location.x,
                     y: offset.y + child_layout.location.y,
                 };
-                let child_fragment = build_fragment(
+                let child_fragment = build_fragment_in(
                     doc,
                     child_id,
                     fragmentainer,
@@ -473,6 +487,8 @@ fn build_fragment_in(
                     None,
                     None,
                     line_starts,
+                    None,
+                    physical,
                 );
                 fragment.children.push(child_fragment);
             }
@@ -519,7 +535,7 @@ fn build_fragment_in(
             for cell in &table.cells {
                 let row = cell.row as usize;
                 if row < row_blocks.len() {
-                    let layout = doc.nodes[cell.node_id].unrounded_layout();
+                    let layout = layout_of(cell.node_id);
                     row_blocks[row] = row_blocks[row].min(block_of(&layout));
                 }
             }
@@ -540,7 +556,7 @@ fn build_fragment_in(
                 let mut bottom = f32::NEG_INFINITY;
                 for cell in &table.cells {
                     if table.repeat_header_rows.contains(&cell.row) {
-                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        let layout = layout_of(cell.node_id);
                         top = top.min(block_of(&layout));
                         bottom = bottom.max(block_of(&layout) + block_size_of(&layout));
                     }
@@ -555,8 +571,7 @@ fn build_fragment_in(
                     if !table.repeat_header_rows.contains(&cell.row) {
                         continue;
                     }
-                    let child = &doc.nodes[cell.node_id];
-                    let child_layout = child.unrounded_layout();
+                    let child_layout = layout_of(cell.node_id);
                     if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                         continue;
                     }
@@ -585,6 +600,7 @@ fn build_fragment_in(
                         None,
                         line_starts,
                         window,
+                        physical,
                     );
                     fragment.children.push(child_fragment);
                 }
@@ -594,8 +610,7 @@ fn build_fragment_in(
                 if (cell.row as usize) < start_row || (cell.row as usize) >= end_row {
                     continue;
                 }
-                let child = &doc.nodes[cell.node_id];
-                let child_layout = child.unrounded_layout();
+                let child_layout = layout_of(cell.node_id);
                 if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                     continue;
                 }
@@ -624,6 +639,7 @@ fn build_fragment_in(
                     None,
                     line_starts,
                     window,
+                    physical,
                 );
                 fragment.children.push(child_fragment);
             }
@@ -644,7 +660,7 @@ fn build_fragment_in(
             // block axis in every writing mode — physicalise mirrors those coordinates only
             // when the tree is read for painting. The token's cut is the same block offset,
             // so the whole window is measured along `y`.
-            let draw_layout = *node.unrounded_layout();
+            let draw_layout = layout_of(node_id);
             let block_start_inset = draw_layout.border.top + draw_layout.padding.top;
             let start = match incoming_token.filter(|token| flex_token(*token)) {
                 Some(token) => token.consumed_block_size,
@@ -661,7 +677,7 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = child.unrounded_layout();
+                    let child_layout = layout_of(child_id);
                     let extent = child_layout.location.y + child_layout.size.height;
                     max_extent = max_extent.max(extent);
                 }
@@ -685,7 +701,7 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = child.unrounded_layout();
+                    let child_layout = layout_of(child_id);
                     let block_size = child_layout.size.height;
                     if block_size <= 0.0 {
                         continue;
@@ -746,7 +762,7 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = child.unrounded_layout();
+                    let child_layout = layout_of(child_id);
                     let top = child_layout.location.y;
                     let bottom = top + child_layout.size.height;
                     // An item spanning rows belongs to every page a track it covers lands on;
@@ -778,6 +794,7 @@ fn build_fragment_in(
                         None,
                         line_starts,
                         window,
+                        physical,
                     );
                     fragment.children.push(child_fragment);
                 }
@@ -834,7 +851,7 @@ fn build_fragment_in(
         if child.taffy_display() == Display::None || child.is_out_of_flow() {
             continue;
         }
-        let child_layout = child.unrounded_layout();
+        let child_layout = layout_of(child_id);
         let child_offset = Point {
             x: offset.x + child_layout.location.x,
             y: offset.y + child_layout.location.y,
@@ -864,6 +881,7 @@ fn build_fragment_in(
             child_token,
             line_starts,
             window,
+            physical,
         );
         fragment.children.push(child_fragment);
     }
@@ -879,12 +897,12 @@ fn build_fragment_in(
         let hoisted = node.hoisted_children.borrow();
         for &child_id in hoisted.iter() {
             let child = &doc.nodes[child_id];
-            let child_layout = child.unrounded_layout();
+            let child_layout = layout_of(child_id);
             let child_offset = Point {
                 x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
                 y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
             };
-            let child_fragment = build_fragment(
+            let child_fragment = build_fragment_in(
                 doc,
                 child_id,
                 fragmentainer,
@@ -893,6 +911,8 @@ fn build_fragment_in(
                 None,
                 None,
                 line_starts,
+                None,
+                physical,
             );
             fragment.children.push(child_fragment);
         }
@@ -917,6 +937,7 @@ fn build_multicol_fragment(
     incoming_token: Option<BreakToken>,
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
+    physical: bool,
 ) -> Fragment {
     build_multicol_fragment_at(
         doc,
@@ -928,6 +949,7 @@ fn build_multicol_fragment(
         incoming_token,
         token,
         line_starts,
+        physical,
     )
 }
 
@@ -948,12 +970,32 @@ fn build_multicol_fragment_at(
     incoming_token: Option<BreakToken>,
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
+    physical: bool,
 ) -> Fragment {
     let node = &doc.nodes[node_id];
     let plan = node
         .break_plan
         .as_deref()
         .expect("a multi-column fragment is built from its plan");
+    let vertical = plan.axis == FlowAxis::X;
+    // A vertical container's band plan is in physical page coordinates, while the unrounded
+    // layouts are logical; read the physicalised geometry so the two agree. The caller's offset
+    // is already physical when it built the container in a physical subtree.
+    let physical_layout;
+    let offset = if vertical && !physical {
+        let (position, layout) = doc.physical_unrounded_geometry(node_id);
+        physical_layout = layout;
+        Point {
+            x: position.x,
+            y: position.y,
+        }
+    } else {
+        physical_layout = *layout;
+        offset
+    };
+    let layout = &physical_layout;
+    // Every descendant of a vertical container is read in the same physical space.
+    let child_physical = physical || vertical;
     // A paged container's plan cuts its flow into page rows; the page driver hands the row it
     // resumed at through the token, and the row's content belongs at the top of this page. A
     // container inside another column has rows stacked in the parent's flow instead: it draws
@@ -984,7 +1026,6 @@ fn build_multicol_fragment_at(
     // zero sits at the grid's right edge and the rows after it step left, so the distance back to
     // the page's content edge is counted from the grid's left end. (The page-row origins in
     // [`super::multicol::LayoutPassState::flow_bands`] already start from `insets.bottom`.)
-    let vertical = plan.axis == FlowAxis::X;
     let row_shift = if paged && !nested {
         let shift = if vertical && plan.reversed {
             (plan.page_rows as f32 - row as f32 - 1.0) * stride
@@ -1083,7 +1124,15 @@ fn build_multicol_fragment_at(
             .collect::<Vec<f32>>()
     });
     let line_count = line_starts_css.as_ref().map_or(0, Vec::len) as u32;
-    let insets_top = layout.border.top + layout.padding.top;
+    let insets_top = if vertical {
+        if plan.reversed {
+            layout.border.right + layout.padding.right
+        } else {
+            layout.border.left + layout.padding.left
+        }
+    } else {
+        layout.border.top + layout.padding.top
+    };
     let children: Vec<crate::NodeId> = node
         .layout_children
         .borrow()
@@ -1214,9 +1263,13 @@ fn build_multicol_fragment_at(
             if child.taffy_display() == Display::None || child.is_out_of_flow() {
                 continue;
             }
-            let child_layout = child.unrounded_layout();
-            let (top, bottom) = if vertical {
-                let top = child_layout.location.x;
+            let child_layout = if child_physical {
+                *doc.nodes[child_id].final_layout()
+            } else {
+                *child.unrounded_layout()
+            };
+            let (top, bottom) = if child_physical {
+                let top = plan.flow_block(child_layout.location.x, child_layout.size.width);
                 (top, top + child_layout.size.width)
             } else {
                 let top = child_layout.location.y;
@@ -1225,9 +1278,18 @@ fn build_multicol_fragment_at(
             if bottom <= band.start + 0.5 || top >= slice_end - 0.5 {
                 continue;
             }
-            let mut child_offset = Point {
-                x: offset.x + child_layout.location.x + translate.x - row_shift.x,
-                y: offset.y + child_layout.location.y + translate.y - row_shift.y,
+            let mut child_offset = if child_physical {
+                // A physical child's absolute page position, moved onto this band.
+                let (position, _) = doc.physical_unrounded_geometry(child_id);
+                Point {
+                    x: position.x + translate.x - row_shift.x,
+                    y: position.y + translate.y - row_shift.y,
+                }
+            } else {
+                Point {
+                    x: offset.x + child_layout.location.x + translate.x - row_shift.x,
+                    y: offset.y + child_layout.location.y + translate.y - row_shift.y,
+                }
             };
             if reversed_vertical {
                 // The same page-local block start the band's own lines use; a reversed page
@@ -1266,6 +1328,7 @@ fn build_multicol_fragment_at(
                     None,
                     None,
                     line_starts,
+                    child_physical,
                 ));
                 continue;
             }
@@ -1355,6 +1418,7 @@ fn build_multicol_fragment_at(
                         outgoing,
                         line_starts,
                         table_window,
+                        child_physical,
                     ));
                     continue;
                 }
@@ -1363,15 +1427,31 @@ fn build_multicol_fragment_at(
             // position it reaches, and the fragment starts at the first of them. Without this,
             // every band's copy of the box would claim every line of the text layout.
             if child.flags.is_inline_root() {
+                let (block_top, insets) = if child_physical {
+                    let top = plan.flow_block(child_layout.location.x, child_layout.size.width);
+                    let insets = if plan.reversed {
+                        child_layout.border.right + child_layout.padding.right
+                    } else {
+                        child_layout.border.left + child_layout.padding.left
+                    };
+                    (top, insets)
+                } else {
+                    (
+                        child_layout.location.y,
+                        child_layout.border.top + child_layout.padding.top,
+                    )
+                };
                 let Some((range, first)) =
-                    band_line_range(doc, child_id, &child_layout, band.start, slice_end, vertical)
+                    band_line_range(doc, child_id, block_top, insets, band.start, slice_end)
                 else {
                     continue;
                 };
-                if vertical {
-                    // A reversed page row's first line is right-aligned by the painter, so
-                    // its flow offset must not be added to the page-local placement.
-                    if !reversed_vertical {
+                if child_physical {
+                    // The block axis is physical x: `vertical-lr` grows right, `vertical-rl`
+                    // left, so the first line's offset moves the placement the other way.
+                    if plan.reversed {
+                        child_offset.x -= first;
+                    } else {
                         child_offset.x += first;
                     }
                 } else {
@@ -1397,6 +1477,7 @@ fn build_multicol_fragment_at(
                 None,
                 line_starts,
                 window,
+                child_physical,
             ));
         }
         if line_range.is_some() || !placement.children.is_empty() {
@@ -1414,12 +1495,24 @@ fn build_multicol_fragment_at(
         .collect();
     for child_id in hoisted {
         let child = &doc.nodes[child_id];
-        let child_layout = child.unrounded_layout();
-        let child_offset = Point {
-            x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
-            y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
+        let child_layout = if child_physical {
+            *doc.nodes[child_id].final_layout()
+        } else {
+            *child.unrounded_layout()
         };
-        fragment.children.push(build_fragment(
+        let child_offset = if child_physical {
+            let (position, _) = doc.physical_unrounded_geometry(child_id);
+            Point {
+                x: position.x,
+                y: position.y,
+            }
+        } else {
+            Point {
+                x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
+                y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
+            }
+        };
+        fragment.children.push(build_fragment_in(
             doc,
             child_id,
             fragmentainer,
@@ -1428,6 +1521,8 @@ fn build_multicol_fragment_at(
             None,
             None,
             line_starts,
+            None,
+            child_physical,
         ));
     }
 
@@ -1439,25 +1534,19 @@ fn build_multicol_fragment_at(
 fn band_line_range(
     doc: &BaseDocument,
     node_id: crate::NodeId,
-    layout: &taffy::Layout,
+    block_top: f32,
+    insets: f32,
     band_start: f32,
     band_end: f32,
-    vertical: bool,
 ) -> Option<(LineRange, f32)> {
     let text = doc.nodes[node_id]
         .element_data()?
         .inline_layout_data
         .as_ref()?;
     let scale = text.layout.scale();
-    let insets = layout.border.top + layout.padding.top;
     let starts = text.line_block_starts();
     let mut range: Option<LineRange> = None;
     let mut first = 0.0;
-    let block_top = if vertical {
-        layout.location.x
-    } else {
-        layout.location.y
-    };
     for (index, start) in starts.iter().enumerate() {
         let top = block_top + insets + start / scale;
         if top >= band_start - 0.5 && top < band_end - 0.5 {

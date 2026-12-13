@@ -460,10 +460,18 @@ impl LayoutPassState<'_> {
     /// rounding is applied to cumulative physical positions so adjacent boxes never gain gaps or
     /// overlaps.
     pub(crate) fn physicalise_and_round_layout(&mut self, root: NodeId, round: bool) {
-        let viewport = self.stylist.device().au_viewport_size();
-        let viewport = Size {
-            width: viewport.width.to_f32_px(),
-            height: viewport.height.to_f32_px(),
+        // A paged document's root is laid out against the page area, and a `vertical-rl` page
+        // mirrors its flow inside exactly that area; a screen document mirrors inside the
+        // viewport.
+        let viewport = match self.page_box.as_ref() {
+            Some(page) => page.area(),
+            None => {
+                let viewport = self.stylist.device().au_viewport_size();
+                Size {
+                    width: viewport.width.to_f32_px(),
+                    height: viewport.height.to_f32_px(),
+                }
+            }
         };
         let root_wm = self.layout_wm_of(dom_node_id(root));
         self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO, round);
@@ -675,10 +683,16 @@ impl BaseDocument {
         root_id: Option<crate::NodeId>,
     ) -> (crate::util::Point<f32>, WritingMode, Size<f32>) {
         let Some(placer_id) = node.containing_block().filter(|_| Some(node_id) != root_id) else {
-            let viewport = self.stylist.device().au_viewport_size();
-            let viewport = Size {
-                width: viewport.width.to_f32_px(),
-                height: viewport.height.to_f32_px(),
+            // The root's containing block is the page area in print and the viewport on screen.
+            let viewport = match self.page_box.as_ref() {
+                Some(page) => page.area(),
+                None => {
+                    let viewport = self.stylist.device().au_viewport_size();
+                    Size {
+                        width: viewport.width.to_f32_px(),
+                        height: viewport.height.to_f32_px(),
+                    }
+                }
             };
             let wm = root_id.map_or(WritingMode::empty(), |root| {
                 self.nodes[root].layout_data().writing_mode
