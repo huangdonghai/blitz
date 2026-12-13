@@ -2764,8 +2764,24 @@ impl<'a> Planner<'a> {
             let group_avoids = row_group
                 .and_then(|group| self.doc.nodes[group].primary_styles())
                 .is_some_and(|styles| avoids_inside(styles.clone_break_inside()));
+            // A column pass has no fragmentainer depth to test a row's size against, so a row
+            // the author asked to keep whole is recorded as a unit of its own: it is carried
+            // into the next column when it fits there, and cut where it stands when it does
+            // not, exactly as any other `break-inside: avoid` box.
+            let row_avoids = self.multicol
+                && (table
+                    .rows
+                    .get(row_index)
+                    .and_then(|row| self.doc.nodes[row.node_id].primary_styles())
+                    .is_some_and(|styles| avoids_inside(styles.clone_break_inside()))
+                    || cells.iter().any(|cell| {
+                        self.doc.nodes[cell.node_id]
+                            .primary_styles()
+                            .is_some_and(|styles| avoids_inside(styles.clone_break_inside()))
+                    }));
             let preserve = has_caption
                 || group_avoids
+                || row_avoids
                 || (!has_rowspan
                     && self.fragmentainer_depth.zip(self.fragmentainer_cross).is_some_and(
                         |(depth, cross)| {
