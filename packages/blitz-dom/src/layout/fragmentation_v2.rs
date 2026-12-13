@@ -1247,9 +1247,11 @@ fn build_multicol_fragment_at(
                     .page_stride
                     .unwrap_or_else(|| child_plan.page_depth.unwrap_or(0.0));
                 let child_rows = child_plan.page_rows.max(1) as u32;
-                let outer_top = child_layout.location.y - child_layout.margin.top;
+                // The rows are laid out from the container's border box: its top margin sits
+                // before them in the parent flow and must not be counted as room for a row.
+                let border_top = child_layout.location.y;
                 let row = if child_stride > 0.5 {
-                    (((band.start - outer_top) / child_stride).round().max(0.0) as u32)
+                    (((band.start - border_top) / child_stride).round().max(0.0) as u32)
                         .min(child_rows - 1)
                 } else {
                     0
@@ -1311,12 +1313,11 @@ fn build_multicol_fragment_at(
                             header_bottom.max(top + cell_layout.size.height);
                     }
                     let header_height = (header_bottom - header_top).max(0.0);
-                    // What is left of the band once the header has its room. The plan was cut
-                    // without knowing the header repeats, so the rows the header pushes past
-                    // the band's end are simply not drawn: reserving the height when the cut
-                    // is placed is the remaining step.
+                    // The band's own depth: a band whose cut reserved room for this header
+                    // reaches its fragmentainer's edge, so the header and the rows after it
+                    // both fit inside it.
                     let resumed_top = row_spans[start_row].0;
-                    let available = (slice_end - band.start).max(0.0) - header_height;
+                    let available = band_depth - header_height;
                     let mut end_row = start_row;
                     while end_row < flow_end_row {
                         if row_spans[end_row].1 - resumed_top > available + 0.5 {
@@ -1341,6 +1342,9 @@ fn build_multicol_fragment_at(
                     // band's top is where the container's content begins on the page.
                     table_offset.y = child_offset.y + (band.start - table_top);
                     let outgoing = (end_row < table.rows.len()).then(|| token(end_row));
+                    // The repeated header shifts the rows down, so the table's fragments reach
+                    // the band's own depth rather than the flow slice the column was cut at.
+                    let table_window = window.map(|(start, _)| (start, start + band_depth));
                     placement.children.push(build_fragment_in(
                         doc,
                         child_id,
@@ -1350,7 +1354,7 @@ fn build_multicol_fragment_at(
                         Some(token(start_row)),
                         outgoing,
                         line_starts,
-                        window,
+                        table_window,
                     ));
                     continue;
                 }
