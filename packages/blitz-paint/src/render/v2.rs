@@ -11,9 +11,12 @@ use blitz_dom::{BaseDocument, Fragment, LineRange, NodeId};
 use kurbo::{Affine, Rect, Vec2};
 use peniko::{Color, Fill};
 use style::properties::generated::longhands::box_decoration_break::computed_value::T as BoxDecorationBreak;
+use style::values::computed::{Contain, Overflow};
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use super::background;
 use crate::color::ToColorColor;
+use crate::filters::convert_filters;
 use crate::selection::SelectionPaint;
 use crate::text::{self, DrawTextContext};
 
@@ -127,6 +130,7 @@ pub(crate) fn paint_page(
         scale,
         page_clip,
         None,
+        None,
         &selection,
         &mut context,
     );
@@ -140,6 +144,142 @@ pub(crate) fn paint_page(
         sheet.margin.top,
         scale,
         page_clip,
+        &selection,
+        &mut context,
+    );
+    scene.pop_layer();
+}
+
+/// Paint a screen document's single page from its fragment tree.
+///
+/// A screen document has no paper and no page margin: the viewport is the fragmentainer, and
+/// its scroll offset decides which part of the page shows. `origin` is the surface position of
+/// the document's own origin (so it moves up and left as the document scrolls). The page's
+/// fragments are in document coordinates; the tree is a layout product and scrolling does not
+/// rebuild it.
+pub(crate) fn paint_screen_page(
+    scene: &mut impl PaintScene,
+    doc: &BaseDocument,
+    origin: Vec2,
+    scale: f64,
+    clip: Rect,
+) {
+    let Some(tree) = doc.fragment_tree() else {
+        return;
+    };
+    let Some(fragment) = tree.page(0) else {
+        return;
+    };
+    let viewport = doc.viewport();
+    let area_width = (viewport.window_size.0 as f64 / scale) as f32;
+    let area_height = (viewport.window_size.1 as f64 / scale) as f32;
+    let page_clip = Rect::new(
+        origin.x,
+        origin.y,
+        origin.x + f64::from(area_width) * scale,
+        origin.y + f64::from(area_height) * scale,
+    )
+    .intersect(clip);
+    if page_clip.area() <= 0.0 {
+        return;
+    }
+    // A document whose root has no principal box paints nothing, exactly as the printed page
+    // and the v1 screen painter leave the surface to its own background.
+    let root_hidden = doc
+        .get_node(doc.root_element().id)
+        .is_some_and(|node| node.taffy_display() == taffy::Display::None);
+    if root_hidden {
+        return;
+    }
+
+    // The root element's background, or the body's when the root has none, propagates to the
+    // document canvas. The v1 screen painter fills the window with it; a canvas without an
+    // `html` box of its own (a stylesheet sets only the body's) still paints the body's colour
+    // across the whole viewport.
+    let root = doc.root_element();
+    let background_color = {
+        use style::values::generics::color::GenericColor;
+        let html_color = root
+            .primary_styles()
+            .map(|styles| styles.clone_background_color())
+            .unwrap_or(GenericColor::TRANSPARENT_BLACK);
+        if html_color == GenericColor::TRANSPARENT_BLACK {
+            root.children
+                .iter()
+                .find_map(|id| {
+                    doc.get_node(*id)
+                        .filter(|node| {
+                            node.data
+                                .is_element_with_tag_name(&blitz_dom::local_name!("body"))
+                        })
+                        .and_then(|body| body.primary_styles())
+                        .map(|styles| {
+                            let current_color = styles.clone_color();
+                            styles
+                                .clone_background_color()
+                                .resolve_to_absolute(&current_color)
+                        })
+                })
+        } else {
+            let current_color = root
+                .primary_styles()
+                .expect("the root's background resolves only with a style")
+                .clone_color();
+            Some(html_color.resolve_to_absolute(&current_color))
+        }
+    };
+    if let Some(color) = background_color {
+        let color = color.as_srgb_color();
+        if color.components[3] > 0.0 {
+            let root_layout = root.final_layout();
+            let bg_width = f64::from(area_width.max(root_layout.size.width));
+            let bg_height = f64::from(area_height.max(root_layout.size.height));
+            let rect = Rect::new(
+                origin.x,
+                origin.y,
+                origin.x + bg_width * scale,
+                origin.y + bg_height * scale,
+            );
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
+        eprintln!("v2 paint screen: origin {origin:?} clip {page_clip:?}");
+    }
+    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_clip);
+    let selection = SelectionPaint::new(doc, clip, false);
+    let custom_widget_scenes = crate::CustomWidgetSceneMap::new();
+    let painter = super::BlitzDomPainter::new(
+        doc,
+        scale,
+        page_clip.width().max(1.0) as u32,
+        page_clip.height().max(1.0) as u32,
+        0.0,
+        0.0,
+        &custom_widget_scenes,
+        false,
+    );
+    let mut context = DrawTextContext::default();
+    draw_fragment(
+        scene,
+        doc,
+        &painter,
+        fragment,
+        Affine::translate(origin),
+        Vec2::ZERO,
+        origin,
+        0.0,
+        0.0,
+        area_width,
+        scale,
+        page_clip,
+        None,
+        Some(Vec2::new(
+            doc.viewport_scroll().x,
+            doc.viewport_scroll().y,
+        )),
         &selection,
         &mut context,
     );
@@ -264,6 +404,12 @@ fn draw_margin_notes(
 }
 
 /// Draw a fragment and its children.
+///
+/// `screen_scroll` is the viewport scroll offset in CSS pixels when the page is a screen
+/// document's viewport page. It pins `position: fixed` boxes to the viewport and enables the
+/// viewport behaviours a continuous flow has but a printed page does not: per-box overflow
+/// clipping, opacity/filter groups and `visibility`. A printed page passes `None`, which keeps
+/// its output the fragment tree's own geometry.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn draw_fragment(
@@ -280,32 +426,68 @@ fn draw_fragment(
     scale: f64,
     clip: Rect,
     inherited_clip: Option<Rect>,
+    screen_scroll: Option<Vec2>,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
+    let screen = screen_scroll.is_some();
+    let node = doc.get_node(fragment.node);
+    if screen {
+        // A hidden box paints nothing, and neither does its subtree (`visibility` overrides
+        // inside the subtree are not modelled by the v1 painter either).
+        if node
+            .and_then(|node| node.primary_styles())
+            .is_some_and(|styles| {
+                use style::properties::generated::longhands::visibility::computed_value::T as Visibility;
+                styles.get_inherited_box().visibility != Visibility::Visible
+            })
+        {
+            return;
+        }
+        // A fully transparent group has nothing to composite.
+        if node
+            .and_then(|node| node.primary_styles())
+            .is_some_and(|styles| styles.get_effects().opacity == 0.0)
+        {
+            return;
+        }
+    }
     // `parent_frame` is the transform at the parent's border-box origin, so the child
     // contributes only its offset from that origin. A CSS transform on this box is
     // composed the way the v1 painter composes it, and its subtree moves with it.
-    let css = doc
-        .get_node(fragment.node)
+    let css = node
         .and_then(|node| node.transform().as_deref().copied())
         .unwrap_or_default();
-    let delta = Vec2::new(
+    let mut delta = Vec2::new(
         (f64::from(fragment.offset.x) - parent_offset.x) * scale,
         (f64::from(fragment.offset.y) - parent_offset.y) * scale,
     );
+    // A fixed box whose containing block is the viewport stays where the scroll puts the
+    // viewport, not where the document put the box: the page transform carries the scroll, so
+    // add it back for this subtree. A fixed box inside a transformed ancestor scrolls with it.
+    if let Some(scroll) = screen_scroll.filter(|_| is_viewport_fixed(doc, fragment.node)) {
+        delta.x += scroll.x * scale;
+        delta.y += scroll.y * scale;
+    }
     let frame = parent_frame * Affine::translate(delta) * css;
     // A multi-column container's placements are clipped to their band: the band's rectangle is
     // page-local, like the fragment's own offset, so it moves onto the paper with the page.
     let mut band_clip = inherited_clip;
     let mut pushed_clip = false;
     if let Some(own) = fragment.clip {
-        let own = Rect::new(
+        let mut own = Rect::new(
             f64::from(own.left),
             f64::from(own.top),
             f64::from(own.right),
             f64::from(own.bottom),
         );
+        // A screen band clips its contents, but a box the band did not cut draws its outline and
+        // shadow outside its own edge; the v1 band painter widened each such child's clip by its
+        // decoration. The fragment tree stores one clip per placement, so the placement's clip
+        // takes the widest bleed of the children that are whole at each flow edge.
+        if screen {
+            own = widen_band_clip(doc, fragment, own, scale);
+        }
         let clipped = band_clip.map_or(own, |inherited| inherited.intersect(own));
         if clipped.area() > 0.0 {
             let device = Rect::new(
@@ -319,49 +501,369 @@ fn draw_fragment(
         }
         band_clip = Some(clipped);
     }
-    if !fragment.flags.content_only {
-        draw_box(scene, doc, painter, fragment, frame, scale, clip);
+
+    // A screen box's rendered group, in the order the v1 painter layers it: CSS `clip`
+    // (outermost, it cuts the outline too), the outline and outer shadow, the clip-path, the
+    // mask isolation layer, then the opacity/filter group around the content. A printed
+    // fragment is one piece of a box that may continue on another page and keeps the page clip.
+    let mut css_clip_layer = false;
+    let mut clip_path_layer = false;
+    let mut mask_layer = false;
+    let mut effect_layer = false;
+    let mut overflow_layer = false;
+    let mut clipped_away = false;
+    let screen_cx = if screen && !fragment.flags.content_only {
+        node.and_then(|node| {
+            let element = node.element_data()?;
+            let styles = node.primary_styles()?;
+            let style_arc = (*styles).clone();
+            Some(super::ElementCx {
+                context: painter,
+                frame: super::create_css_rect(
+                    &style_arc,
+                    &painted_layout(doc, fragment.node),
+                    scale,
+                ),
+                style: style_arc,
+                scale,
+                node,
+                element,
+                transform: frame,
+                clip_rect: clip,
+                page_content_clip: None,
+                band_applied: false,
+                frag: None,
+                #[cfg(feature = "svg")]
+                svg: match element.image_data() {
+                    Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
+                    _ => None,
+                },
+                text_input: element.text_input_data(),
+                list_item: element.list_item_data.as_deref(),
+                devtools: doc.devtools(),
+                custom_widget_scene: None,
+            })
+        })
+    } else {
+        None
+    };
+    if let Some(cx) = &screen_cx {
+        let css_clip = cx.css_clip_rect();
+        if css_clip.is_some_and(|rect| rect.is_zero_area()) {
+            clipped_away = true;
+        } else if let Some(rect) = css_clip {
+            css_clip_layer = painter.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                1.0,
+                frame,
+                &rect,
+                None,
+                None,
+            );
+        }
+        if !clipped_away {
+            cx.draw_outline(scene);
+            cx.draw_outset_box_shadow(scene);
+            if let Some(mut shape) = cx.clip_path_shape() {
+                shape.apply_affine(Affine::scale(scale));
+                clip_path_layer = painter.layer_manager.maybe_push_layer(
+                    scene,
+                    true,
+                    1.0,
+                    frame,
+                    &shape,
+                    None,
+                    None,
+                );
+            }
+            mask_layer = cx.maybe_push_css_mask_layer(scene);
+        }
     }
-    if let Some(lines) = fragment.lines {
-        draw_lines(
-            scene,
-            doc,
-            painter,
-            fragment.node,
-            lines,
-            fragment.offset.x + page_area_x,
-            page_area_x,
-            page_area_width,
-            frame,
-            paper_origin,
-            scale,
-            clip,
-            selection,
-            context,
-        );
+    // A screen box is an opacity/filter/backdrop-filter group: the box and its whole subtree
+    // composite together.
+    if let Some(styles) = node
+        .and_then(|node| node.primary_styles())
+        .filter(|_| screen && !clipped_away && !fragment.flags.content_only)
+    {
+        let effects = styles.get_effects();
+        let opacity = effects.opacity;
+        let filter = convert_filters(&effects.filter.0).map(std::sync::Arc::new);
+        let backdrop_filter = convert_filters(&effects.backdrop_filter.0).map(std::sync::Arc::new);
+        if opacity < 1.0 || filter.is_some() || backdrop_filter.is_some() {
+            let mut shape = Rect::new(
+                0.0,
+                0.0,
+                f64::from(fragment.size.width) * scale,
+                f64::from(fragment.size.height) * scale,
+            );
+            if let Some(filter) = filter.as_ref() {
+                let expansion = filter.expansion_rect();
+                shape = Rect::new(
+                    shape.x0 + expansion.x0,
+                    shape.y0 + expansion.y0,
+                    shape.x1 + expansion.x1,
+                    shape.y1 + expansion.y1,
+                );
+            }
+            effect_layer = painter.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                opacity,
+                frame,
+                &shape,
+                filter,
+                backdrop_filter,
+            );
+        }
     }
-    for child in &fragment.children {
-        draw_fragment(
-            scene,
-            doc,
-            painter,
-            child,
-            frame,
-            Vec2::new(f64::from(fragment.offset.x), f64::from(fragment.offset.y)),
-            paper_origin,
-            page_area_x,
-            page_area_y,
-            page_area_width,
-            scale,
-            clip,
-            band_clip,
-            selection,
-            context,
+
+    if !clipped_away && !fragment.flags.content_only {
+        draw_box(scene, doc, painter, fragment, frame, scale, clip, screen);
+    }
+
+    // Content inside a scroll container moves with the container's scroll offset; the box's
+    // own background and border do not.
+    let (scroll_x, scroll_y) = node
+        .map(|node| (node.scroll_offset().x, node.scroll_offset().y))
+        .unwrap_or((0.0, 0.0));
+    let content_frame = if scroll_x != 0.0 || scroll_y != 0.0 {
+        frame * Affine::translate((-scroll_x * scale, -scroll_y * scale))
+    } else {
+        frame
+    };
+
+    // A screen box that clips its overflow narrows its descendants' clip to its padding box.
+    // The v1 painter draws the same scrollport; the printed path keeps the page clip because a
+    // fragment's own cut is the page's.
+    let mut child_clip = clip;
+    if screen && !clipped_away && clips_overflow(doc, fragment.node) {
+        let layout = painted_layout(doc, fragment.node);
+        let padding_box = Rect::new(
+            f64::from(layout.border.left) * scale,
+            f64::from(layout.border.top) * scale,
+            (f64::from(fragment.size.width) - f64::from(layout.border.right)) * scale,
+            (f64::from(fragment.size.height) - f64::from(layout.border.bottom)) * scale,
         );
+        let device = frame.transform_rect_bbox(padding_box);
+        let clipped = child_clip.intersect(device);
+        if clipped.area() > 0.0 {
+            // The v1 painter clips a scrollport to its padding box path, so rounded corners
+            // cut the content; the rectangle is only the cull region.
+            let text_input = node
+                .and_then(|node| node.element_data())
+                .and_then(|element| element.text_input_data())
+                .is_some();
+            if let Some(cx) = &screen_cx {
+                let shape = if text_input {
+                    cx.frame.content_box_path()
+                } else {
+                    cx.frame.padding_box_path()
+                };
+                scene.push_clip_layer(Fill::NonZero, frame, &shape);
+            } else {
+                scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clipped);
+            }
+            overflow_layer = true;
+        }
+        child_clip = clipped;
+    }
+
+    if !clipped_away {
+        if let Some(lines) = fragment.lines {
+            // The surface position of the page's origin, the frame the v1 painter gives a note
+            // group's own boxes. A printed page draws its paginated notes in a page-wide pass
+            // instead; a screen note hangs off the lines of its inline root and is drawn here.
+            let initial = screen_scroll
+                .map(|scroll| paper_origin + Vec2::new(scroll.x * scale, scroll.y * scale));
+            draw_lines(
+                scene,
+                doc,
+                painter,
+                fragment.node,
+                lines,
+                fragment.offset.x + page_area_x,
+                page_area_x,
+                page_area_width,
+                content_frame,
+                paper_origin,
+                scale,
+                child_clip,
+                initial,
+                selection,
+                context,
+            );
+        }
+        for child in &fragment.children {
+            draw_fragment(
+                scene,
+                doc,
+                painter,
+                child,
+                content_frame,
+                Vec2::new(f64::from(fragment.offset.x), f64::from(fragment.offset.y)),
+                paper_origin,
+                page_area_x,
+                page_area_y,
+                page_area_width,
+                scale,
+                child_clip,
+                band_clip,
+                screen_scroll,
+                selection,
+                context,
+            );
+        }
+    }
+    if overflow_layer {
+        scene.pop_layer();
+    }
+    // Overlay scrollbars are drawn unscrolled above the clipped content, inside the box's
+    // effect group, exactly as the v1 painter draws them.
+    #[cfg(feature = "scrollbars")]
+    if !clipped_away && !fragment.flags.content_only {
+        if let Some(cx) = &screen_cx {
+            cx.draw_scrollbars(scene);
+        }
+    }
+    if effect_layer {
+        scene.pop_layer();
+    }
+    if let Some(cx) = &screen_cx {
+        cx.maybe_pop_css_mask_layer(scene, mask_layer);
+    }
+    if clip_path_layer {
+        scene.pop_layer();
+    }
+    if css_clip_layer {
+        scene.pop_layer();
     }
     if pushed_clip {
         scene.pop_layer();
     }
+}
+
+/// Widen a screen band's clip by the decoration its whole children draw outside their boxes.
+///
+/// The band does not cut a child along the cross axis, so every child's bleed reaches past the
+/// band there; along the flow, only a child whose box does not cross that band edge keeps its
+/// decoration (a cut edge is `box-decoration-break: slice` and draws nothing). One clip serves
+/// the whole placement, so each edge takes the widest bleed that applies to it.
+fn widen_band_clip(
+    doc: &BaseDocument,
+    fragment: &Fragment,
+    clip: Rect,
+    scale: f64,
+) -> Rect {
+    let Some(node) = doc.get_node(fragment.node) else {
+        return clip;
+    };
+    #[cfg(feature = "writing-mode")]
+    let flow_vertical = node.writing_mode().is_vertical();
+    #[cfg(not(feature = "writing-mode"))]
+    let flow_vertical = false;
+    let mut cross_low = 0.0f64;
+    let mut cross_high = 0.0f64;
+    let mut start_bleed = 0.0f64;
+    let mut end_bleed = 0.0f64;
+    for child in &fragment.children {
+        let Some(child_node) = doc.get_node(child.node) else {
+            continue;
+        };
+        let bleed = super::decoration_bleed(child_node);
+        let (x0, y0) = (bleed.x0 * scale, bleed.y0 * scale);
+        let (x1, y1) = (bleed.x1 * scale, bleed.y1 * scale);
+        if flow_vertical {
+            cross_low = cross_low.max(y0);
+            cross_high = cross_high.max(y1);
+            let start = f64::from(child.offset.x);
+            let end = f64::from(child.offset.x + child.size.width);
+            if start >= clip.x0 - 0.5 {
+                start_bleed = start_bleed.max(x0);
+            }
+            if end <= clip.x1 + 0.5 {
+                end_bleed = end_bleed.max(x1);
+            }
+        } else {
+            cross_low = cross_low.max(x0);
+            cross_high = cross_high.max(x1);
+            let start = f64::from(child.offset.y);
+            let end = f64::from(child.offset.y + child.size.height);
+            if start >= clip.y0 - 0.5 {
+                start_bleed = start_bleed.max(y0);
+            }
+            if end <= clip.y1 + 0.5 {
+                end_bleed = end_bleed.max(y1);
+            }
+        }
+    }
+    if flow_vertical {
+        Rect::new(
+            clip.x0 - start_bleed,
+            clip.y0 - cross_low,
+            clip.x1 + end_bleed,
+            clip.y1 + cross_high,
+        )
+    } else {
+        Rect::new(
+            clip.x0 - cross_low,
+            clip.y0 - start_bleed,
+            clip.x1 + cross_high,
+            clip.y1 + end_bleed,
+        )
+    }
+}
+
+/// Whether `node` is a `position: fixed` box positioned against the viewport (its containing
+/// block is the root element, not a transformed or otherwise positioned ancestor).
+fn is_viewport_fixed(doc: &BaseDocument, node_id: NodeId) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    node.taffy_position() == taffy::Position::Fixed
+        && node.containing_block().is_some_and(|containing_block| {
+            doc.get_node(containing_block)
+                .is_some_and(|containing_block| containing_block.containing_block().is_none())
+        })
+}
+
+/// Whether a screen box establishes a scrollport that clips its contents.
+fn clips_overflow(doc: &BaseDocument, node_id: NodeId) -> bool {
+    if doc
+        .try_root_element()
+        .is_some_and(|root| root.id == node_id)
+    {
+        return false;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let Some(styles) = node.primary_styles() else {
+        return false;
+    };
+    let element = node.element_data();
+    let is_image = element
+        .and_then(|element| element.raster_image_data())
+        .is_some();
+    let is_sub_doc = element
+        .and_then(|element| element.sub_doc_data())
+        .is_some();
+    let is_text_input = element
+        .and_then(|element| element.text_input_data())
+        .is_some();
+    let display = styles.clone_display();
+    let contain_paint = styles.get_box().clone_contain().contains(Contain::PAINT) && {
+        let internal_table_box = display.outside() == DisplayOutside::InternalTable
+            && display.inside() != DisplayInside::TableCell;
+        !display.is_inline_flow() && !internal_table_box
+    };
+    let overflow = styles.get_box();
+    is_image
+        || is_sub_doc
+        || is_text_input
+        || contain_paint
+        || !matches!(overflow.overflow_x, Overflow::Visible)
+        || !matches!(overflow.overflow_y, Overflow::Visible)
 }
 
 
@@ -379,6 +881,7 @@ fn draw_box(
     frame: Affine,
     scale: f64,
     clip: Rect,
+    screen: bool,
 ) {
     let Some(node) = doc.get_node(fragment.node) else {
         return;
@@ -391,7 +894,7 @@ fn draw_box(
     };
     let style_arc = (*styles).clone();
 
-    let mut layout = *node.unrounded_layout();
+    let mut layout = painted_layout(doc, fragment.node);
     layout.size = fragment.size;
     if styles.get_border().box_decoration_break != BoxDecorationBreak::Clone {
         if !fragment.flags.is_first {
@@ -427,6 +930,10 @@ fn draw_box(
     };
 
     let css_frame = super::create_css_rect(&style_arc, &layout, scale);
+    // A screen document's box is painted with the v1 painter's full box pipeline: an atomic
+    // inline, a replaced element, a form control and a list item all carry painting of their
+    // own that a page's fragment pass does not draw elsewhere. A printed fragment still only
+    // draws the pieces the printed path was built for, so its output stays put.
     let cx = super::ElementCx {
         context: painter,
         frame: css_frame,
@@ -440,16 +947,36 @@ fn draw_box(
         band_applied: false,
         frag: None,
         #[cfg(feature = "svg")]
-        svg: None,
-        text_input: None,
-        list_item: None,
+        svg: if screen {
+            match element.image_data() {
+                Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
+                _ => None,
+            }
+        } else {
+            None
+        },
+        text_input: screen.then(|| element.text_input_data()).flatten(),
+        list_item: screen
+            .then(|| element.list_item_data.as_deref())
+            .flatten(),
         devtools: doc.devtools(),
         custom_widget_scene: None,
     };
-    // A CSS mask applies to the element's rendered group, so the box's own paint is drawn
-    // through the same isolation layer the v1 painter uses.
-    let mask_layer = cx.maybe_push_css_mask_layer(scene);
+    // A CSS mask applies to the element's rendered group. A screen fragment's group is pushed
+    // by `draw_fragment` around the box and its subtree; a printed fragment masks its own box.
+    let mask_layer = if screen {
+        false
+    } else {
+        cx.maybe_push_css_mask_layer(scene)
+    };
     cx.draw_background(scene);
+    if screen {
+        // Table parts and shadows that the v1 painter draws with the box's background group.
+        cx.draw_table_caption_backgrounds(scene);
+        cx.draw_inset_box_shadow(scene);
+        cx.draw_table_row_backgrounds(scene);
+        cx.draw_table_borders(scene);
+    }
     cx.draw_border(scene);
     if let Some((width, colour)) = column_rules {
         let half = width / 2.0;
@@ -471,7 +998,33 @@ fn draw_box(
     cx.draw_image(scene);
     #[cfg(feature = "svg")]
     cx.draw_svg(scene);
+    if screen {
+        let content_position = kurbo::Point::new(
+            f64::from(layout.border.left + layout.padding.left),
+            f64::from(layout.border.top + layout.padding.top),
+        );
+        cx.draw_sub_document(scene);
+        cx.draw_input(scene);
+        cx.draw_text_input_text(scene, content_position);
+        cx.draw_marker(scene, content_position, false);
+    }
     cx.maybe_pop_css_mask_layer(scene, mask_layer);
+}
+
+/// The layout a fragment's box is painted from.
+///
+/// A screen document's fragment tree is built from the rounded final layouts, which are what the
+/// v1 screen painter drew; paint must read the same space. A printed page's fragments come from
+/// the unrounded layouts, where logical axes agree with the physical ones.
+fn painted_layout(doc: &BaseDocument, node_id: NodeId) -> taffy::Layout {
+    let Some(node) = doc.get_node(node_id) else {
+        return taffy::Layout::default();
+    };
+    if doc.page_box_size().is_none() {
+        *node.final_layout()
+    } else {
+        *node.unrounded_layout()
+    }
 }
 
 /// Paint the lines of one inline-root fragment.
@@ -489,6 +1042,7 @@ fn draw_lines(
     paper_origin: Vec2,
     scale: f64,
     clip: Rect,
+    screen_initial: Option<Vec2>,
     selection: &SelectionPaint,
     context: &mut DrawTextContext,
 ) {
@@ -505,7 +1059,7 @@ fn draw_lines(
         return;
     };
 
-    let layout = node.unrounded_layout();
+    let layout = painted_layout(doc, node_id);
     // The frame is at the fragment's border-box origin; text hangs off its content box.
     let content_frame = frame
         * Affine::translate((
@@ -523,8 +1077,12 @@ fn draw_lines(
     // axis there instead, and the page shows a slice of its block axis right-aligned to
     // the page area, so the slice's depth is what the page area has left of the root's
     // content edge.
+    // A `vertical-rl` page shows a slice of the block axis right-aligned to the page area; a
+    // screen flow was mirrored inside the viewport when it was laid out, so its fragment's own
+    // content edge is already where the text hangs.
     #[cfg(feature = "writing-mode")]
-    let vertical_slice = vertical.is_some_and(|vertical| vertical.block_axis_starts_at_right);
+    let vertical_slice = screen_initial.is_none()
+        && vertical.is_some_and(|vertical| vertical.block_axis_starts_at_right);
     #[cfg(not(feature = "writing-mode"))]
     let vertical_slice = false;
     let content_block_width = if vertical_slice {
@@ -563,7 +1121,7 @@ fn draw_lines(
     let transform = match vertical.as_ref() {
         #[cfg(feature = "writing-mode")]
         Some(vertical) => {
-            let x = if vertical.block_axis_starts_at_right {
+            let x = if vertical_slice {
                 f64::from(content_block_width) * scale + first_line_top
                     - f64::from(vertical.block_extent)
             } else {
@@ -701,7 +1259,36 @@ fn draw_lines(
         }
     }
 
-    // Margin notes cannot be drawn from the fragment alone: a note continues through
-    // pages on which the inline root that owns it has no line at all, so a page-wide
-    // pass (`draw_margin_notes`) paints them from the note roots instead.
+    // A screen document's margin notes are never paginated, so each group is drawn against
+    // the inline root that anchors it, exactly as the v1 painter does. (A printed page cannot
+    // draw them this way: a note continues through pages on which its root has no line at
+    // all, so the page-wide `draw_margin_notes` pass paints those from the note roots.)
+    if let Some(initial) = screen_initial
+        && !text_layout.margin_note_groups.is_empty()
+    {
+        let page_transform = Affine::translate(initial) * Affine::scale(scale);
+        for group in &text_layout.margin_note_groups {
+            if !group.page_fragments.is_empty() {
+                continue;
+            }
+            let note_transform = content_frame
+                * Affine::translate((
+                    f64::from(group.inline_dx) * scale,
+                    f64::from(group.inline_dy) * scale,
+                ));
+            text::stroke_margin_note_group(
+                scene,
+                group,
+                None,
+                doc,
+                note_transform,
+                page_transform,
+                scale,
+                node_id,
+                clip,
+                selection,
+                context,
+            );
+        }
+    }
 }

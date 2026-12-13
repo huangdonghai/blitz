@@ -145,6 +145,19 @@ fn paint_region(
             }
             return SelectionGeometry::default();
         }
+        // A screen document's viewport is its single page. The fragments are in document
+        // coordinates, so the widget's scroll offset moves them under the surface; scrolling
+        // does not relayout or rebuild the tree.
+        if page.is_none() {
+            let surface = peniko::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+            let scroll = doc.viewport_scroll();
+            let origin = peniko::kurbo::Vec2::new(
+                -scroll.x * scale - offset.0,
+                -scroll.y * scale - offset.1,
+            );
+            crate::render::v2::paint_screen_page(scene, doc, origin, scale, surface);
+            return SelectionGeometry::default();
+        }
     }
 
     // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
