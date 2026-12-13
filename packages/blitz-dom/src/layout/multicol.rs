@@ -1,26 +1,31 @@
 //! Multi-column layout: a container that fragments its content into columns.
 //!
-//! The columns are one fragmentainer sequence, so the container's flow is laid out twice over.
-//! First it is laid out as a *single* column one column-width wide, which is the only width its
-//! text and blocks can be measured at — a paragraph wrapped at the container's full width would
-//! not fit the column it is later cut into. Then the flow is cut at legal break points, and
-//! [`fragmentation`](super::fragmentation) places each slice beside the last.
+//! The columns are fragmentainers in a sequence of their own. The container's flow is measured
+//! once at one column's width — the only width its text and blocks can be measured at, because
+//! a paragraph wrapped at the container's full width would not fit the column it is cut into —
+//! and from that measure the column depth is chosen (`column-fill: balance` asks for the
+//! shortest depth that still holds the content in the number of columns asked for). In a
+//! fragmented context the flow is then laid out once per column: each pass receives a
+//! [`taffy::FragmentainerKind::Column`] fragmentainer of that depth and resumes from the
+//! previous column's break token, and the column's placement is built from the layouts the
+//! pass committed (see `fragmentation_v2::build_column_placement`).
 //!
-//! How tall a column has to be is what the container's box reports to its parent, so the
-//! balancing happens here, during layout: `column-fill: balance` asks for the shortest column
-//! that still holds the content in the number of columns asked for, and that height is the
-//! container's used height.
+//! A container that still cuts one continuous flow into bands keeps the older model: its flow
+//! is laid out once with a very large `Column` fragmentainer, and
+//! [`fragmentation`](super::fragmentation) cuts it at legal break points into the bands the
+//! fragment tree or the v1 painter draws. That path remains for screen documents, vertical
+//! writing modes, and containers that hold a spanning child.
 //!
-//! In a page sequence ([`taffy::FragmentainerKind::Page`]) the container is fragmented one page
-//! row per page: the flow is cut into rows as deep as the page area, and each page lays the
-//! container out again and returns a [`taffy::BreakTokenKind::Column`] token naming the next
-//! row. Inside another column ([`taffy::FragmentainerKind::Column`]) there is no page row of its
-//! own: its runs stack continuously in the parent column and are cut with it.
+//! In a page sequence ([`taffy::FragmentainerKind::Page`]) a per-column container fills one page
+//! row per page invocation (at most `column-count` columns) and returns the flow's own break
+//! token; the driver pages on it. Inside another column sequence
+//! ([`taffy::FragmentainerKind::Column`]) the container fills one parent column per invocation
+//! and continues its own columns in the next parent column.
 
 use taffy::{
     AvailableSpace, BlockContext, BreakBetween, BreakToken, BreakTokenKind, CoreStyle as _,
     Fragmentainer, FragmentainerKind, LayoutInput, LayoutOutput, NodeId, Rect, ResolveOrZero as _,
-    Size, compute_block_layout,
+    RunMode, Size, compute_block_layout,
 };
 use thin_vec::ThinVec;
 
@@ -36,6 +41,7 @@ use super::fragmentation::{
     Band, BreakPlan, CloneSpan, ColumnRule, Edge, FlowAxis, HeaderReservation, Rank, Unit,
     cut_bands_with_headers, edges_of, is_multicol,
 };
+use super::fragmentation_v2::{ColumnLayout, build_column_placement};
 use super::resolve_calc_value;
 use crate::{dom_node_id, taffy_node_id};
 use crate::node::SpecialElementData;
@@ -351,11 +357,12 @@ impl LayoutPassState<'_> {
             columns.width = (content_width - columns.gap * (used as f32 - 1.0)) / used as f32;
             columns.count = used;
         }
-        // The container's flow is laid out once, continuously: the bands below cut it into
-        // columns afterwards, so the flow must not stop at a fragmentainer edge. It still carries
-        // the fragmentainer sequence it belongs to, because a multi-column container nested in
-        // this flow has to know whether it is inside a column sequence (its runs stack in the
-        // parent column) or a page sequence (it is fragmented into page rows of its own).
+        // The container's flow is laid out once, continuously, at one column's width: this
+        // measure decides the column depth and is the flow the band path cuts. (The per-column
+        // path lays the flow out again, once per column, further down.) The flow must not stop
+        // at a fragmentainer edge. It still carries the fragmentainer sequence it belongs to,
+        // because a multi-column container nested in this flow has to know whether it is inside
+        // a column sequence or a page sequence.
         let flow_fragmentainer = inputs.fragmentainer.map(|parent| Fragmentainer {
             index: parent.index,
             kind: FragmentainerKind::Column,
@@ -655,7 +662,7 @@ impl LayoutPassState<'_> {
                 })
             }
         };
-        let (output_block_depth, output_height, break_token) = if page_fragments {
+        let (mut output_block_depth, mut output_height, mut break_token) = if page_fragments {
             let content = row_content_depth(current_row);
             let top = if current_row == 0 { insets.top } else { 0.0 };
             let bottom = if current_row == last_row { insets.bottom } else { 0.0 };
@@ -721,6 +728,72 @@ impl LayoutPassState<'_> {
             return self.compute_multicol_layout(node_id, inputs, block_ctx, Some(used));
         }
 
+        // A multi-column container in a fragmented context fills real fragmentainers: each
+        // column is laid out on its own, resuming from the previous column's break token, and
+        // the fragment tree places the layouts each pass committed. A container that spans its
+        // columns, or a vertical flow, still cuts one continuous flow into bands.
+        let real_fragmentainer = inputs.fragmentainer.is_some_and(|fragmentainer| {
+            fragmentainer.block_size <= fragmentainer.full_block_size + 0.5
+        });
+        // A nested container that still cuts one continuous flow into bands cannot hand its
+        // rows to us as fragmentainers, so a parent that fragments column by column would
+        // lose them (a band-based container reports all of its rows' height and no token).
+        let banded_descendant = self.subtree_has_banded_multicol(dom_id);
+        let per_column = inputs.run_mode == RunMode::PerformLayout
+            && real_fragmentainer
+            && !vertical
+            && !spanned
+            && !banded_descendant;
+        if per_column {
+            let depth = height.max(1.0);
+            let page_index = inputs.fragmentainer.map_or(0, |fragmentainer| fragmentainer.index);
+            let (column_layout, content_end, outgoing) = self.lay_out_column_fragments(
+                dom_id,
+                node_id,
+                inputs,
+                inline_root,
+                column_inline_size,
+                outer,
+                &columns,
+                insets,
+                depth,
+                page_index,
+            );
+            // A `Column` token this container produced itself only moved the container whole
+            // into the next parent column; the flow has not started yet.
+            let continued = inputs.break_token.is_some_and(|token| {
+                !(token.kind == BreakTokenKind::Column && token.node == node_id)
+            });
+            let last = outgoing.is_none();
+            let row_depth = if last {
+                // The last fragment is as deep as the content that reached it.
+                definite.unwrap_or(content_end)
+            } else if column_context {
+                // Inside a parent column, each row of columns claims one whole parent column.
+                band_stride.unwrap_or(depth)
+            } else {
+                // A page row is as deep as its columns.
+                depth
+            };
+            output_block_depth = row_depth;
+            output_height = row_depth
+                + if continued { 0.0 } else { insets.top }
+                + if last { insets.bottom } else { 0.0 };
+            break_token = outgoing;
+            #[cfg(debug_assertions)]
+            if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
+                eprintln!(
+                    "  per-column: {} columns of depth {:.1} at page index {page_index}, content end {content_end:.1}, continues {}",
+                    column_layout.placements.len(),
+                    depth,
+                    outgoing.is_some(),
+                );
+            }
+            *self.nodes[dom_id].column_layout.borrow_mut() = Some(Box::new(column_layout));
+        } else {
+            *self.nodes[dom_id].column_layout.borrow_mut() = None;
+        }
+
         // A paged container laid its columns out one page row per sheet; the rows, and so the
         // sheets, start at the container's own block-start content edge. The v2 page driver
         // fragments by the row grid; the v1 page plan anchors its own pages on the container's
@@ -781,13 +854,178 @@ impl LayoutPassState<'_> {
                 height: output_height,
             },
             break_token,
-            consumed_block_size: if page_fragments {
+            consumed_block_size: if per_column || page_fragments {
                 output_block_depth
             } else {
                 flow.consumed_block_size
             },
             ..flow
         }
+    }
+
+    /// Lay the container's flow out one column at a time.
+    ///
+    /// Each pass fills one column of `depth` from the previous column's break token, and the
+    /// column's placement is built from the layouts the pass committed, before the next pass
+    /// overwrites them. One invocation lays out at most one row (`columns.count` columns): a
+    /// page fragment is one page row, and a container inside a parent column sequence stacks
+    /// its rows in the parent's columns. `content_end` is the deepest content any column
+    /// reached below the container's block-start content edge, and the token is where the flow
+    /// continues after the last column (`None` when the flow ended inside the row).
+    #[allow(clippy::too_many_arguments)]
+    fn lay_out_column_fragments(
+        &mut self,
+        dom_id: crate::NodeId,
+        node_id: NodeId,
+        inputs: LayoutInput,
+        inline_root: bool,
+        column_inline_size: f32,
+        outer: Option<f32>,
+        columns: &Columns,
+        insets: Rect<f32>,
+        depth: f32,
+        page_index: u32,
+    ) -> (ColumnLayout, f32, Option<BreakToken>) {
+        let count = columns.count.max(1);
+        let stride = columns.width + columns.gap;
+        let node_taffy = node_id;
+        let line_token = |token: BreakToken| {
+            token.kind == BreakTokenKind::Inline && token.node == node_taffy
+        };
+        let mut layout = ColumnLayout::default();
+        // A `Column` token this container produced itself only asked its parent to move the
+        // container whole; there is no progress to resume.
+        let mut token = inputs.break_token.filter(|token| {
+            !(token.kind == BreakTokenKind::Column && token.node == node_taffy)
+        });
+        let mut content_end: f32 = 0.0;
+        for index in 0..count {
+            let fragmentainer = Fragmentainer {
+                // The page the container is being laid out for; a fragment's `fragmentainer`
+                // is the page index, not the index of the column inside it.
+                index: page_index,
+                kind: FragmentainerKind::Column,
+                block_offset: index as f32 * depth,
+                block_size: depth,
+                full_block_size: depth,
+                // Every column starts fresh: a forced break in front of its first child was
+                // already honoured when the previous column stopped there.
+                is_first: true,
+                is_last: false,
+            };
+            let pass = LayoutInput {
+                run_mode: RunMode::PerformLayout,
+                known_dimensions: Size {
+                    width: Some(column_inline_size),
+                    height: outer,
+                },
+                available_space: Size {
+                    width: AvailableSpace::Definite(column_inline_size),
+                    height: match outer {
+                        Some(height) => AvailableSpace::Definite(height),
+                        None => AvailableSpace::MaxContent,
+                    },
+                },
+                fragmentainer: Some(fragmentainer),
+                break_token: token,
+                ..inputs
+            };
+            let out = if inline_root {
+                self.compute_inline_layout(dom_id, pass, None)
+            } else {
+                compute_block_layout(self, node_id, pass, None)
+            };
+            let next = out.break_token;
+            // What this column holds below the container's content edge. A block pass pays both
+            // content insets every time; an inline root pays the top one only when its text
+            // starts here and the bottom one only when it ends here.
+            let (start_line, end_line, line_count) = if inline_root {
+                let line_count = self.nodes[dom_id]
+                    .element_data()
+                    .and_then(|element| element.inline_layout_data.as_ref())
+                    .map_or(0, |text| text.layout.len() as u32);
+                let start = token.filter(|token| line_token(*token)).map_or(0, |token| token.line_index);
+                let end = next
+                    .filter(|token| line_token(*token))
+                    .map_or(line_count, |token| token.line_index);
+                (start, end, line_count)
+            } else {
+                (0, 0, 0)
+            };
+            let top_paid = if inline_root {
+                if start_line == 0 { insets.top } else { 0.0 }
+            } else {
+                insets.top
+            };
+            let bottom_paid = if inline_root {
+                if end_line >= line_count { insets.bottom } else { 0.0 }
+            } else {
+                insets.bottom
+            };
+            content_end =
+                content_end.max((out.consumed_block_size - top_paid - bottom_paid).max(0.0));
+            // The container's own inline content: the atomic boxes laid on the lines this
+            // column holds. Their positions are measured from the whole text layout, so the
+            // window only keeps the lines between the column's first line and its depth.
+            let line_window = if inline_root {
+                self.nodes[dom_id]
+                    .element_data()
+                    .and_then(|element| element.inline_layout_data.as_ref())
+                    .map(|text| {
+                        let scale = text.layout.scale();
+                        let first = text
+                            .line_block_starts()
+                            .get(start_line as usize)
+                            .copied()
+                            .unwrap_or(0.0)
+                            / scale;
+                        let top = insets.top + first;
+                        (top, top + depth)
+                    })
+            } else {
+                None
+            };
+            let slot = index as f32 * stride;
+            let offset = taffy::Point { x: slot, y: 0.0 };
+            let clip = Rect {
+                left: insets.left + slot,
+                top: insets.top,
+                right: insets.left + slot + columns.width,
+                bottom: insets.top + depth,
+            };
+            layout.placements.push(build_column_placement(
+                &*self,
+                dom_id,
+                page_index,
+                offset,
+                Size {
+                    width: columns.width,
+                    height: depth,
+                },
+                clip,
+                token,
+                next,
+                line_window,
+            ));
+            token = next;
+            if token.is_none() {
+                break;
+            }
+        }
+        // The rules are a property of the column box, not of the content that reached it: a
+        // declared column with nothing in it still has a gutter to its left.
+        if count > 1 && columns.gap > 0.0 {
+            for slot in 1..count {
+                let right = insets.left + slot as f32 * stride;
+                layout.rules.push(Rect {
+                    left: right - columns.gap,
+                    top: insets.top,
+                    right,
+                    bottom: insets.top + depth,
+                });
+            }
+        }
+        (layout, content_end, token)
     }
 
     /// Cut the container's flow into the bands one column sequence fills.
@@ -1380,6 +1618,23 @@ impl LayoutPassState<'_> {
             0.0
         };
         (bands, height, rules, page_rows)
+    }
+
+    /// Whether some multi-column container below `id` still builds its fragments from a band
+    /// plan: one that holds a spanning child, or whose columns run along a vertical block axis.
+    /// Such a container cannot be fragmented column by column by a parent, so the parent keeps
+    /// the band path too (see [`Self::compute_multicol_layout`]).
+    fn subtree_has_banded_multicol(&self, id: crate::NodeId) -> bool {
+        let node = &self.nodes[id];
+        if node.is_multicol_box()
+            && (self.holds_spanner(id) || node.writing_mode().is_vertical())
+        {
+            return true;
+        }
+        let children = node.layout_children.borrow();
+        children
+            .as_ref()
+            .is_some_and(|children| children.iter().any(|&child| self.subtree_has_banded_multicol(child)))
     }
 
     /// Whether one of the container's own children spans every column.

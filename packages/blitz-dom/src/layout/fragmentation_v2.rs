@@ -353,21 +353,37 @@ fn build_fragment_in(
             *doc.nodes[id].unrounded_layout()
         }
     };
-    // A multi-column container is one box whose flow was laid out continuously and cut into
-    // columns afterwards. Its fragment carries the placement of each column (or spanning run)
-    // of the row this page holds; the flow's own children are placed into those bands here.
-    if node.is_multicol_box() && node.break_plan.is_some() {
-        return build_multicol_fragment(
-            doc,
-            node_id,
-            fragmentainer,
-            offset,
-            layout,
-            incoming_token,
-            token,
-            line_starts,
-            physical,
-        );
+    // A multi-column container fragments its flow into real fragmentainers: each column was
+    // laid out on its own, and its placement is already built and saved. The box itself is
+    // painted once, with the saved columns placed and clipped like pages.
+    if node.is_multicol_box() {
+        if let Some(columns) = node.column_layout.borrow().as_deref() {
+            return build_stored_multicol_fragment(
+                doc,
+                node_id,
+                fragmentainer,
+                offset,
+                layout,
+                incoming_token,
+                token,
+                columns,
+            );
+        }
+        // A container whose columns are not laid out one fragmentainer at a time — screen,
+        // vertical writing modes, spanning content — is still cut from one continuous flow.
+        if node.break_plan.is_some() {
+            return build_multicol_fragment(
+                doc,
+                node_id,
+                fragmentainer,
+                offset,
+                layout,
+                incoming_token,
+                token,
+                line_starts,
+                physical,
+            );
+        }
     }
     // Whether this page continues a fragment the previous page started. A box that merely
     // produces a token for the next page is still first on this one.
@@ -1526,6 +1542,289 @@ fn build_multicol_fragment_at(
         ));
     }
 
+    fragment
+}
+
+/// One multi-column container's columns, built while each column's layout was current.
+///
+/// A column is a fragmentainer of its own: its layout pass resumes from the previous column's
+/// break token and commits column-local positions, so the fragment tree cannot be read off the
+/// final tree state after the last pass. Each placement here is built at the end of its pass, in
+/// the container's border-box coordinates; [`ColumnLayout::translate`] moves them onto the page.
+#[derive(Clone, Debug, Default)]
+pub struct ColumnLayout {
+    /// One content-only placement per column, in flow order.
+    pub placements: Vec<Fragment>,
+    /// The column rules of the columns, in the container's border-box coordinates.
+    pub rules: Vec<Rect<f32>>,
+}
+
+impl ColumnLayout {
+    /// Move every placement and rule by `offset`, onto the page (or into the parent column)
+    /// the container itself was placed in.
+    pub fn translate(&self, offset: Point<f32>) -> Self {
+        let mut moved = self.clone();
+        for placement in &mut moved.placements {
+            translate_fragment_in_place(placement, offset);
+        }
+        for rule in &mut moved.rules {
+            rule.left += offset.x;
+            rule.right += offset.x;
+            rule.top += offset.y;
+            rule.bottom += offset.y;
+        }
+        moved
+    }
+}
+
+/// Add `offset` to a fragment's and its subtree's positions and clips.
+fn translate_fragment_in_place(fragment: &mut Fragment, offset: Point<f32>) {
+    fragment.offset.x += offset.x;
+    fragment.offset.y += offset.y;
+    if let Some(clip) = fragment.clip.as_mut() {
+        clip.left += offset.x;
+        clip.right += offset.x;
+        clip.top += offset.y;
+        clip.bottom += offset.y;
+    }
+    for child in &mut fragment.children {
+        translate_fragment_in_place(child, offset);
+    }
+}
+
+/// Build one column's placement from the layouts its layout pass just committed.
+///
+/// The pass was run on a fragmentainer of its own, so every box in the container's flow holds
+/// its position within this column. The tokens say which children the column holds: the incoming
+/// token names the child (or line) the previous column stopped at, and the outgoing one names
+/// where this column stopped. `offset`, `size` and `clip` are in the container's border-box
+/// coordinates: the column's own position, the depth it covers, and the rectangle it shows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_column_placement(
+    doc: &BaseDocument,
+    container: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    size: Size<f32>,
+    clip: Rect<f32>,
+    incoming: Option<BreakToken>,
+    outgoing: Option<BreakToken>,
+    line_window: Option<(f32, f32)>,
+) -> Fragment {
+    let node = &doc.nodes[container];
+    let container_taffy = taffy_node_id(container);
+    let mut placement = Fragment::new(container, fragmentainer, offset, size);
+    placement.flags.content_only = true;
+    placement.clip = Some(clip);
+
+    let text = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref());
+    let line_count = text.map_or(0, |text| text.layout.len() as u32);
+    let line_token =
+        |token: BreakToken| token.kind == BreakTokenKind::Inline && token.node == container_taffy;
+
+    // The container holds lines of its own: the fragmentainer cut the text at a line boundary,
+    // and the tokens carry that boundary as a line index.
+    if node.flags.is_inline_root() {
+        let start = incoming.filter(|token| line_token(*token)).map_or(0, |token| token.line_index);
+        let end = outgoing
+            .filter(|token| line_token(*token))
+            .map_or(line_count, |token| token.line_index)
+            .min(line_count);
+        if start < end {
+            placement.lines = Some(LineRange { start, end });
+            placement.flags.is_first = start == 0;
+            placement.flags.is_last = end >= line_count;
+            if let Some(text) = text {
+                placement.margin_anchors = text.margin_anchors.clone();
+            }
+        }
+        // Atomic inline boxes on this column's lines are box fragments of their own.
+        if let Some((window_start, window_end)) = line_window {
+            let children = node.layout_children.borrow();
+            if let Some(children) = children.as_ref() {
+                for &child_id in children.iter() {
+                    let child = &doc.nodes[child_id];
+                    if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                        continue;
+                    }
+                    let child_layout = *child.unrounded_layout();
+                    if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                        continue;
+                    }
+                    let top = offset.y + child_layout.location.y;
+                    if top + child_layout.size.height <= window_start + 0.5
+                        || top >= window_end - 0.5
+                    {
+                        continue;
+                    }
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: top,
+                    };
+                    placement.children.push(build_fragment_in(
+                        doc,
+                        child_id,
+                        fragmentainer,
+                        child_offset,
+                        &child_layout,
+                        None,
+                        None,
+                        &HashMap::new(),
+                        None,
+                        false,
+                    ));
+                }
+            }
+        }
+        return placement;
+    }
+
+    // The lines of an inline root this column continues are named by its own token, whose line
+    // index the builder maps to the first line of the fragment.
+    let mut line_starts = HashMap::new();
+    if let Some(token) = incoming
+        && token.kind == BreakTokenKind::Inline
+    {
+        line_starts.insert(dom_node_id(token.node), token.line_index);
+    }
+
+    let children = node.layout_children.borrow();
+    let Some(children) = children.as_ref() else {
+        return placement;
+    };
+    // Children before the incoming token's resume point were placed in an earlier column; the
+    // outgoing token's child is the last one this column holds.
+    let start_index = match incoming {
+        Some(token) if token.node == container_taffy => token.child_index as usize,
+        Some(token) => children
+            .iter()
+            .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
+            .unwrap_or(0),
+        None => 0,
+    };
+    let mut child_token_index = None;
+    let cut = match outgoing {
+        None => children.len(),
+        Some(token) if token.node == container_taffy => token.child_index as usize,
+        Some(token) => match children
+            .iter()
+            .position(|&child| is_dom_ancestor(doc, child, dom_node_id(token.node)))
+        {
+            Some(index) => {
+                child_token_index = Some(index);
+                index + 1
+            }
+            None => children.len(),
+        },
+    };
+    for (index, &child_id) in children
+        .iter()
+        .enumerate()
+        .skip(start_index)
+        .take(cut.saturating_sub(start_index))
+    {
+        let child = &doc.nodes[child_id];
+        if child.taffy_display() == Display::None || child.is_out_of_flow() {
+            continue;
+        }
+        let child_layout = *child.unrounded_layout();
+        let child_offset = Point {
+            x: offset.x + child_layout.location.x,
+            y: offset.y + child_layout.location.y,
+        };
+        let child_token = if child_token_index == Some(index) {
+            outgoing
+        } else {
+            None
+        };
+        let child_fragment = build_fragment_in(
+            doc,
+            child_id,
+            fragmentainer,
+            child_offset,
+            &child_layout,
+            incoming,
+            child_token,
+            &line_starts,
+            None,
+            false,
+        );
+        placement.children.push(child_fragment);
+    }
+    placement
+}
+
+/// A multi-column container's box fragment, with the columns its layout pass saved.
+///
+/// The box itself is painted once — its background, border and column rules — and each saved
+/// column is a content-only placement clipped to its own rectangle, exactly like a page.
+fn build_stored_multicol_fragment(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    offset: Point<f32>,
+    layout: &taffy::Layout,
+    incoming_token: Option<BreakToken>,
+    token: Option<BreakToken>,
+    columns: &ColumnLayout,
+) -> Fragment {
+    let node = &doc.nodes[node_id];
+    let mut fragment = Fragment {
+        node: node_id,
+        fragmentainer,
+        offset,
+        size: layout.size,
+        flags: FragmentFlags::default(),
+        lines: None,
+        page_name: None,
+        break_token: token.filter(|token| token.node == taffy_node_id(node_id)),
+        clip: None,
+        column_rules: Vec::new(),
+        children: Vec::new(),
+        margin_anchors: Vec::new(),
+    };
+    fragment.flags.is_first = !incoming_token
+        .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+    fragment.flags.is_last =
+        !token.is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
+    for rule in &columns.rules {
+        fragment.column_rules.push(Rect {
+            left: offset.x + rule.left,
+            top: offset.y + rule.top,
+            right: offset.x + rule.right,
+            bottom: offset.y + rule.bottom,
+        });
+    }
+    for placement in &columns.placements {
+        let mut placement = placement.clone();
+        translate_fragment_in_place(&mut placement, offset);
+        fragment.children.push(placement);
+    }
+    // Out-of-flow boxes positioned against the container as a whole are placed once, where
+    // layout put them, not once per column.
+    let hoisted: Vec<crate::NodeId> = node.hoisted_children.borrow().iter().copied().collect();
+    for child_id in hoisted {
+        let child = &doc.nodes[child_id];
+        let child_layout = *child.unrounded_layout();
+        let child_offset = Point {
+            x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
+            y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
+        };
+        fragment.children.push(build_fragment_in(
+            doc,
+            child_id,
+            fragmentainer,
+            child_offset,
+            &child_layout,
+            None,
+            None,
+            &HashMap::new(),
+            None,
+            false,
+        ));
+    }
     fragment
 }
 

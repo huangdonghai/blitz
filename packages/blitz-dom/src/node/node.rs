@@ -119,6 +119,11 @@ pub struct Node {
     /// container), where its content is cut and where each piece is painted. `None` for every
     /// other box, and for a flow that fits one fragmentainer.
     pub break_plan: Option<Box<crate::layout::fragmentation::BreakPlan>>,
+    /// A multi-column container's columns, each built from its own layout pass while that
+    /// pass's layouts were still in the tree. `Some` means the columns are real
+    /// fragmentainers and the fragment tree places them directly; `None` means the container
+    /// still uses its [`Self::break_plan`] (screen, vertical writing modes, spanning content).
+    pub column_layout: RefCell<Option<Box<crate::layout::fragmentation_v2::ColumnLayout>>>,
     /// The hoisted entries this node's subtree pushed into the enclosing
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
@@ -420,6 +425,7 @@ impl Node {
             paint_children: RefCell::new(None),
             stacking_context: None,
             break_plan: None,
+            column_layout: RefCell::new(None),
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
             flags: NodeFlags::empty(),

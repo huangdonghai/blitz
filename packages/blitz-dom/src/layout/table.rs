@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use std::{ops::Range, sync::Arc};
 use style::logical_geometry::WritingMode;
+use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 
 use atomic_refcell::AtomicRefCell;
@@ -512,7 +513,14 @@ pub(crate) fn build_table_context(
         }
         current = node.parent;
     }
+    // The extra height gave the v1 band plan room to repeat a header in every column the table
+    // reached. A v2 page fragments the table through its break tokens (`fragment_table`) or
+    // through the band cut's header reservation, both of which take the header's depth off
+    // each continuation already, so the padding only lengthened the box: it pushed the last
+    // body row of a column past the page and onto a later one.
     let repeat_extra_height = if repeat_header_rows.is_empty() && repeat_footer_rows.is_empty() {
+        0.0
+    } else if doc.fragmentation_v2() && *doc.media_type() == MediaType::print() {
         0.0
     } else {
         fragment_count.saturating_sub(1) as f32
