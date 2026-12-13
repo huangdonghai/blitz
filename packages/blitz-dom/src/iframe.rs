@@ -74,6 +74,7 @@ impl BaseDocument {
             abort_signal: Some(abort_signal),
             subdocument_depth: self.subdocument_depth + 1,
             fragmentation_v2: self.fragmentation_v2,
+            fragmentation_v2_screen: self.fragmentation_v2_screen,
         }
     }
 

@@ -413,6 +413,8 @@ fn build_fragment_in(
     // An inline root holds lines, not boxes. Its full text layout is on the node; the fragment
     // records which lines of that layout belong to this page.
     if node.flags.is_inline_root() {
+        // The box's own origin, before a band window shifts the fragment to its first line.
+        let box_offset = offset;
         if let Some(text) = node
             .element_data()
             .and_then(|element| element.inline_layout_data.as_ref())
@@ -484,10 +486,13 @@ fn build_fragment_in(
                 if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
                     continue;
                 }
-                // Only an atomic box that continues past the fragmentainer is a separate
-                // fragment of its own; a box that fits is already painted by the line and a
-                // child fragment would draw it twice.
-                if child_layout.size.height <= page_area_height + 0.5 {
+                // A printed page's line painter draws an atomic box that fits the page itself;
+                // only one that continues past the fragmentainer becomes a fragment of its own.
+                // A screen page has no fragmentainer (its area is unbounded above), and there
+                // the box's background, border and content are painted from its own fragment.
+                if page_area_height.is_finite()
+                    && child_layout.size.height <= page_area_height + 0.5
+                {
                     continue;
                 }
                 let child_offset = Point {
@@ -508,6 +513,20 @@ fn build_fragment_in(
                 );
                 fragment.children.push(child_fragment);
             }
+        }
+        // A positioned inline root (an inline-block, say) can be the containing block of its
+        // own absolute descendants; they are part of its paint subtree like any box's. A
+        // printed page keeps its established output for now: the box may be split across
+        // pages, and a hoisted box must not be painted on each of its fragments.
+        if doc.page_box_size().is_none() {
+            attach_hoisted_out_of_flow(
+                doc,
+                node_id,
+                &mut fragment,
+                box_offset,
+                line_starts,
+                physical,
+            );
         }
         return fragment;
     }
@@ -659,6 +678,9 @@ fn build_fragment_in(
                 );
                 fragment.children.push(child_fragment);
             }
+            if doc.page_box_size().is_none() {
+                attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
+            }
             return fragment;
         }
     }
@@ -745,6 +767,9 @@ fn build_fragment_in(
                     fragment.children.push(child_fragment);
                 }
             }
+            if doc.page_box_size().is_none() {
+                attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
+            }
             return fragment;
         }
     }
@@ -815,6 +840,9 @@ fn build_fragment_in(
                     fragment.children.push(child_fragment);
                 }
             }
+            if doc.page_box_size().is_none() {
+                attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
+            }
             return fragment;
         }
     }
@@ -823,6 +851,9 @@ fn build_fragment_in(
     let Some(children) = children.as_ref() else {
         fragment.flags.is_first = true;
         fragment.flags.is_last = true;
+        if doc.page_box_size().is_none() {
+            attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
+        }
         return fragment;
     };
     // Children before the incoming token's resume point were placed in an earlier
@@ -902,39 +933,114 @@ fn build_fragment_in(
         fragment.children.push(child_fragment);
     }
 
-    // Out-of-flow boxes whose containing block is this fragment. The root's are attached by the
-    // driver against the page's initial containing block, so skip it here. A contained box's
-    // layout is relative to this box's padding box.
-    let is_root = node
-        .parent
-        .and_then(|parent| doc.get_node(parent))
-        .is_some_and(|parent| parent.element_data().is_none());
-    if !is_root {
-        let hoisted = node.hoisted_children.borrow();
-        for &child_id in hoisted.iter() {
-            let child = &doc.nodes[child_id];
-            let child_layout = layout_of(child_id);
-            let child_offset = Point {
-                x: offset.x + layout.border.left + layout.padding.left + child_layout.location.x,
-                y: offset.y + layout.border.top + layout.padding.top + child_layout.location.y,
-            };
-            let child_fragment = build_fragment_in(
-                doc,
-                child_id,
-                fragmentainer,
-                child_offset,
-                &child_layout,
-                None,
-                None,
-                line_starts,
-                None,
-                physical,
-            );
-            fragment.children.push(child_fragment);
-        }
+    // A screen page paints in the v1 painter's order: a box's children are static content,
+    // then floats, then positioned boxes (CSS 2.1 Appendix E step 8), and a `z-index: -1` box
+    // paints before the content it stands behind. The fragment list is the paint order, so
+    // paint and hit testing stack the page the way the reader sees it.
+    let screen = doc.page_box_size().is_none();
+    if screen {
+        let flex_or_grid = matches!(node.taffy_display(), Display::Flex | Display::Grid);
+        fragment
+            .children
+            .sort_by_key(|child| paint_order(doc, child.node, flex_or_grid));
     }
 
+    attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
+
     fragment
+}
+
+/// The paint sort key of one child, in the order the v1 painter uses (see
+/// [`crate::layout::paint_tree::node_to_paint_order`]).
+fn paint_order(doc: &BaseDocument, node_id: crate::NodeId, flex_or_grid: bool) -> (i32, i32) {
+    doc.get_node(node_id)
+        .map_or((0, 0), |node| {
+            crate::layout::paint_tree::node_to_paint_order(node, flex_or_grid)
+        })
+}
+
+/// The layout one fragment is built from: the physicalised (final) one for a vertical subtree,
+/// the unrounded one otherwise.
+fn fragment_layout(doc: &BaseDocument, node_id: crate::NodeId, physical: bool) -> taffy::Layout {
+    if physical {
+        *doc.nodes[node_id].final_layout()
+    } else {
+        *doc.nodes[node_id].unrounded_layout()
+    }
+}
+
+/// Attach the out-of-flow boxes whose containing block is `node_id`, in paint order.
+///
+/// They belong to every container kind — an inline root or an atomic inline box can be the
+/// containing block of an absolute descendant — and the root's own are attached by the driver.
+/// A screen page paints a negative z-index box behind the container's content and every other
+/// out-of-flow box above it; the printed page keeps the layout order.
+fn attach_hoisted_out_of_flow(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragment: &mut Fragment,
+    offset: Point<f32>,
+    line_starts: &HashMap<crate::NodeId, u32>,
+    physical: bool,
+) {
+    // The document's own root gets its out-of-flow boxes from the driver, against the page's
+    // initial containing block.
+    if doc
+        .try_root_element()
+        .is_some_and(|root| root.id == node_id)
+    {
+        return;
+    }
+    let screen = doc.page_box_size().is_none();
+    let hoisted = doc.nodes[node_id].hoisted_children.borrow();
+    if hoisted.is_empty() {
+        return;
+    }
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    for &child_id in hoisted.iter() {
+        let child_layout = fragment_layout(doc, child_id, physical);
+        // An out-of-flow layout's `location` is relative to the containing block's border box:
+        // its inset-resolution area already starts at the padding-box edge.
+        let child_offset = Point {
+            x: offset.x + child_layout.location.x,
+            y: offset.y + child_layout.location.y,
+        };
+        let child_fragment = build_fragment_in(
+            doc,
+            child_id,
+            fragment.fragmentainer,
+            child_offset,
+            &child_layout,
+            None,
+            None,
+            line_starts,
+            None,
+            physical,
+        );
+        if screen {
+            let z_index = doc.nodes[child_id].z_index();
+            if z_index < 0 {
+                below.push((z_index, child_fragment));
+            } else {
+                above.push((z_index, child_fragment));
+            }
+        } else {
+            above.push((0, child_fragment));
+        }
+    }
+    if screen {
+        below.sort_by_key(|(z_index, _)| *z_index);
+        above.sort_by_key(|(z_index, _)| *z_index);
+        let mut merged: Vec<Fragment> = below.into_iter().map(|(_, fragment)| fragment).collect();
+        merged.append(&mut fragment.children);
+        merged.extend(above.into_iter().map(|(_, fragment)| fragment));
+        fragment.children = merged;
+    } else {
+        fragment
+            .children
+            .extend(above.into_iter().map(|(_, fragment)| fragment));
+    }
 }
 
 /// Build a multi-column container's fragment from its break plan.
@@ -1983,6 +2089,63 @@ fn attach_root_out_of_flow_fragments(
     }
 }
 
+/// Attach a screen document's root out-of-flow boxes to its single page fragment.
+///
+/// The continuous layout positions these boxes relative to the root's border box (the initial
+/// containing block is anchored at the root's own location), so the root's offset has to be
+/// added back to land in document coordinates. A vertical flow reads the physicalised layouts,
+/// exactly like the in-flow subtree.
+fn attach_screen_out_of_flow(
+    doc: &BaseDocument,
+    root: crate::NodeId,
+    fragment: &mut Fragment,
+    line_starts: &HashMap<crate::NodeId, u32>,
+    physical: bool,
+) {
+    let hoisted = doc.nodes[root].hoisted_children.borrow();
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    for &child_id in hoisted.iter() {
+        let child = &doc.nodes[child_id];
+        let layout = if physical {
+            *child.final_layout()
+        } else {
+            *child.unrounded_layout()
+        };
+        let offset = Point {
+            x: fragment.offset.x + layout.location.x,
+            y: fragment.offset.y + layout.location.y,
+        };
+        let mut child_fragment = build_fragment_in(
+            doc,
+            child_id,
+            fragment.fragmentainer,
+            offset,
+            &layout,
+            None,
+            None,
+            line_starts,
+            None,
+            physical,
+        );
+        child_fragment.flags.is_first = true;
+        child_fragment.flags.is_last = true;
+        // A negative z-index box paints behind the page's content, every other one above it.
+        let z_index = doc.nodes[child_id].z_index();
+        if z_index < 0 {
+            below.push((z_index, child_fragment));
+        } else {
+            above.push((z_index, child_fragment));
+        }
+    }
+    below.sort_by_key(|(z_index, _)| *z_index);
+    above.sort_by_key(|(z_index, _)| *z_index);
+    let mut merged: Vec<Fragment> = below.into_iter().map(|(_, fragment)| fragment).collect();
+    merged.append(&mut fragment.children);
+    merged.extend(above.into_iter().map(|(_, fragment)| fragment));
+    fragment.children = merged;
+}
+
 /// Move a fragment and its subtree up by `dy`, placing it in `page`.
 fn shift_fragment(fragment: &mut Fragment, dy: f32, page: u32) {
     fragment.offset.y += dy;
@@ -2397,6 +2560,121 @@ impl BaseDocument {
         }
         self.resolve_named_page_backgrounds(&page_names);
         self.fragment_tree = Some(tree);
+        self.nodes[root].break_plan = None;
+    }
+
+    /// Lay a screen document's continuous flow out once and record it as a single Page fragment.
+    ///
+    /// A screen document does not fragment: it keeps every box where the continuous layout put
+    /// it and scrolls the viewport over the result, so this pass is the v1 screen layout with a
+    /// fragment tree recorded on top. The page is fragmentainer zero and its fragments are in
+    /// document coordinates; the viewport and its scroll offset only enter when the page is
+    /// painted or hit tested. Multi-column containers still cut their own flow into column
+    /// bands (they have no page fragmentainer), and the band builder records those placements in
+    /// the same tree the printed path uses.
+    ///
+    /// A vertical flow's block axis is physical x, so its fragments are built from the
+    /// physicalised layouts; a horizontal flow keeps the unrounded (logical) ones, which agree
+    /// with the physical space.
+    pub(crate) fn resolve_screen_fragmentation_v2(&mut self) {
+        self.fragment_tree = None;
+        let root = self.root_element().id;
+        let root_taffy = taffy_node_id(root);
+        let round_layout = self.round_layout;
+        let viewport = self.stylist.device().au_viewport_size();
+        let mut available_space = Size {
+            width: AvailableSpace::Definite(viewport.width.to_f32_px()),
+            height: AvailableSpace::Definite(viewport.height.to_f32_px()),
+        };
+        let (layout, fragment) = {
+            let mut state = LayoutPassState::new(self);
+            #[cfg(feature = "writing-mode")]
+            let vertical = {
+                state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_taffy));
+                state.layout_wm.is_vertical()
+            };
+            #[cfg(not(feature = "writing-mode"))]
+            let vertical = false;
+            #[cfg(feature = "writing-mode")]
+            if vertical {
+                // Taffy lays a vertical flow out in logical axes; the available space is
+                // transposed so the viewport's physical height is the flow's block depth.
+                available_space = available_space.transpose();
+            }
+            taffy::compute_root_layout(&mut state, root_taffy, available_space);
+            #[cfg(feature = "writing-mode")]
+            state.physicalise_and_round_layout(root_taffy, round_layout);
+            #[cfg(not(feature = "writing-mode"))]
+            if round_layout {
+                taffy::round_layout(&mut state, root_taffy);
+            } else {
+                state.copy_unrounded_layout(root_taffy);
+            }
+            // The v1 screen painter draws the rounded final layouts. A screen fragment tree
+            // must describe the same geometry, or every fractional edge (a 1px outline, a
+            // column rule) lands on a different pixel. Lend the final layouts to
+            // `unrounded_layout` for the walk — the multicol band builder reads that space for
+            // a horizontal flow — and put the originals back afterwards so CSSOM geometry and
+            // damage still see the unrounded values.
+            let mut swapped: Vec<(crate::NodeId, taffy::Layout)> = Vec::new();
+            if !vertical {
+                let ids: Vec<crate::NodeId> = state
+                    .tree()
+                    .iter()
+                    .filter(|(_, node)| {
+                        matches!(
+                            node.data,
+                            crate::NodeData::Element(_)
+                                | crate::NodeData::AnonymousBlock(_)
+                                | crate::NodeData::Document(_)
+                        )
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+                for id in ids {
+                    let final_layout = *state.nodes[id].final_layout();
+                    let unrounded = *state.nodes[id].unrounded_layout();
+                    if unrounded != final_layout {
+                        *state.nodes[id].unrounded_layout_mut() = final_layout;
+                        swapped.push((id, unrounded));
+                    }
+                }
+            }
+            let layout = if vertical {
+                *state.nodes[root].final_layout()
+            } else {
+                *state.nodes[root].unrounded_layout()
+            };
+            let line_starts = HashMap::new();
+            let mut fragment = build_fragment_in(
+                &state,
+                root,
+                0,
+                layout.location,
+                &layout,
+                None,
+                None,
+                &line_starts,
+                None,
+                vertical,
+            );
+            fragment.flags.is_first = true;
+            fragment.flags.is_last = true;
+            attach_screen_out_of_flow(&state, root, &mut fragment, &line_starts, vertical);
+            for (id, unrounded) in swapped {
+                *state.nodes[id].unrounded_layout_mut() = unrounded;
+            }
+            (layout, fragment)
+        };
+        debug_assert_eq!(
+            fragment.offset, layout.location,
+            "the screen page fragment starts at the root's own position"
+        );
+        let mut tree = FragmentTree::new();
+        tree.push_page(fragment);
+        self.fragment_tree = Some(tree);
+        // The root's own break plan described the v1 page sequence; the tree now carries the
+        // placements paint and hit testing read.
         self.nodes[root].break_plan = None;
     }
 }

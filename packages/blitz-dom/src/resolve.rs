@@ -482,10 +482,13 @@ impl BaseDocument {
 
     pub fn resolve_layout(&mut self) {
         // The v2 path fills one fragmentainer at a time and builds a fragment tree, rather than
-        // laying the flow out once and cutting it afterwards. Vertical flows now carry the
-        // logical block axis; containers whose v2 branches still assume a horizontal axis take
-        // the v1 path for the whole document.
-        if self.fragmentation_v2 && self.page_box.is_some() {
+        // laying the flow out once and cutting it afterwards. A printed document runs one page
+        // per fragmentainer; a screen document keeps its continuous flow and records it as a
+        // single page, which paint and hit testing read (behind its own flag until its output
+        // matches the v1 screen painter). Vertical flows now carry the logical block axis;
+        // containers whose v2 branches still assume a horizontal axis take the v1 path for the
+        // whole document.
+        if self.fragmentation_v2 && (self.page_box.is_some() || self.fragmentation_v2_screen) {
             #[cfg(feature = "writing-mode")]
             let vertical = {
                 // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root
@@ -525,7 +528,11 @@ impl BaseDocument {
             #[cfg(not(feature = "writing-mode"))]
             let allow_v2 = true;
             if allow_v2 {
-                self.resolve_paged_fragmentation_v2();
+                if self.page_box.is_some() {
+                    self.resolve_paged_fragmentation_v2();
+                } else {
+                    self.resolve_screen_fragmentation_v2();
+                }
                 return;
             }
         }

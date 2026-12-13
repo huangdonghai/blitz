@@ -79,6 +79,12 @@ pub struct DocumentConfig {
     /// stay byte-for-byte unchanged while the v2 driver is built. In paged media this flag will
     /// eventually select the fragment-tree layout.
     pub fragmentation_v2: bool,
+    /// Whether a screen document also builds a fragment tree and paints from it.
+    ///
+    /// This is Phase 4 of the v2 work. It is off by default while the fragment painter is
+    /// brought up to the v1 screen painter's output: screen pairs in the conformance corpus
+    /// have to match v1 before the old path can be removed.
+    pub fragmentation_v2_screen: bool,
 }
 
 impl Default for DocumentConfig {
@@ -99,6 +105,7 @@ impl Default for DocumentConfig {
             abort_signal: None,
             subdocument_depth: 0,
             fragmentation_v2: false,
+            fragmentation_v2_screen: false,
         }
     }
 }

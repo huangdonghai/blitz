@@ -277,6 +277,8 @@ pub struct BaseDocument {
     /// Whether layout fills fragmentainers and produces a fragment tree (v2), rather than
     /// laying the flow out once and cutting it afterwards (v1).
     pub(crate) fragmentation_v2: bool,
+    /// Whether a screen document builds a fragment tree and paints from it (Phase 4).
+    pub(crate) fragmentation_v2_screen: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -523,6 +525,7 @@ impl BaseDocument {
             incremental_layout: config.incremental.unwrap_or(true),
             round_layout: config.round_layout,
             fragmentation_v2: config.fragmentation_v2,
+            fragmentation_v2_screen: config.fragmentation_v2_screen,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -2029,6 +2032,19 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
+        // A screen document's fragment tree is the geometry paint shows. The continuous
+        // layout is its source, but only the fragments know which multi-column placement and
+        // which scrollport the pointer actually sees.
+        if self.page_box.is_none() && self.fragment_tree.is_some() {
+            if let Some(hit) = self.hit_screen_fragments(x, y) {
+                // The pointer may be over an overlay scrollbar thumb; the ordinary walk
+                // resolves it with the same coordinate handling and discards the hit.
+                let mut scrollbar = None;
+                self.root_element()
+                    .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
+                return (hit, scrollbar);
+            }
+        }
         // A fragmented page has its own geometry. The continuous layout tree holds only the
         // last page, so hit testing an active page reads that page's fragments; points in the
         // paper margins hit nothing and cannot start a selection. `set_hover_to` goes through
@@ -2049,6 +2065,144 @@ impl BaseDocument {
             .root_element()
             .hit_inner(x, y, self.viewport().scale_f64(), &mut scrollbar);
         (hit, scrollbar)
+    }
+
+    /// Hit test a screen document's single page in document coordinates.
+    ///
+    /// The pointer arrives as a document point (the widget adds the viewport scroll to the
+    /// client position), and the page's fragments are in the same space. Only the scrolled
+    /// viewport answers; a point over no box falls back to the root element, whose background
+    /// covers the window.
+    fn hit_screen_fragments(&self, x: f32, y: f32) -> Option<Option<HitResult>> {
+        let tree = self.fragment_tree.as_ref()?;
+        let viewport = self.viewport();
+        let scale = viewport.scale_f64();
+        let area = taffy::Size {
+            width: (viewport.window_size.0 as f64 / scale) as f32,
+            height: (viewport.window_size.1 as f64 / scale) as f32,
+        };
+        let scroll = self.viewport_scroll();
+        let (area_x, area_y) = (scroll.x as f32, scroll.y as f32);
+        if x < area_x || y < area_y || x > area_x + area.width || y > area_y + area.height {
+            return Some(None);
+        }
+
+        /// Walk the page's fragments, pruning by the multi-column clips and the scrollports
+        /// the pointer has to look through. Children are tested first so the innermost painted
+        /// box answers, and a box that does not take pointer events is transparent to its
+        /// ancestors.
+        /// The overlap of two rectangles, or `None` when they do not meet.
+        fn intersect(a: taffy::Rect<f32>, b: taffy::Rect<f32>) -> Option<taffy::Rect<f32>> {
+            let rect = taffy::Rect {
+                left: a.left.max(b.left),
+                top: a.top.max(b.top),
+                right: a.right.min(b.right),
+                bottom: a.bottom.min(b.bottom),
+            };
+            (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+        }
+
+        fn fragment_at<'a>(
+            doc: &BaseDocument,
+            fragment: &'a crate::Fragment,
+            clip: Option<taffy::Rect<f32>>,
+            x: f32,
+            y: f32,
+        ) -> Option<&'a crate::Fragment> {
+            use style::computed_values::pointer_events::T as PointerEvents;
+            use style::computed_values::visibility::T as Visibility;
+
+            let mut clip = clip;
+            if let Some(own) = fragment.clip {
+                clip = Some(match clip {
+                    None => own,
+                    Some(inherited) => intersect(inherited, own)?,
+                });
+            }
+            if let Some(clip) = clip
+                && (x < clip.left || y < clip.top || x > clip.right || y > clip.bottom)
+            {
+                return None;
+            }
+            let mut child_clip = clip;
+            let node = doc.get_node(fragment.node);
+            if let Some(node) = node
+                && !doc
+                    .try_root_element()
+                    .is_some_and(|root| root.id == node.id)
+                && let Some(styles) = node.primary_styles()
+            {
+                use style::values::computed::Overflow;
+                let overflow = styles.get_box();
+                if !matches!(overflow.overflow_x, Overflow::Visible)
+                    || !matches!(overflow.overflow_y, Overflow::Visible)
+                {
+                    let layout = node.final_layout();
+                    let padding_box = taffy::Rect {
+                        left: fragment.offset.x + layout.border.left,
+                        top: fragment.offset.y + layout.border.top,
+                        right: fragment.offset.x + fragment.size.width - layout.border.right,
+                        bottom: fragment.offset.y + fragment.size.height - layout.border.bottom,
+                    };
+                    child_clip = Some(match child_clip {
+                        None => padding_box,
+                        Some(inherited) => intersect(inherited, padding_box)?,
+                    });
+                }
+            }
+            for child in &fragment.children {
+                if let Some(hit) = fragment_at(doc, child, child_clip, x, y) {
+                    return Some(hit);
+                }
+            }
+            if x < fragment.offset.x
+                || y < fragment.offset.y
+                || x > fragment.offset.x + fragment.size.width
+                || y > fragment.offset.y + fragment.size.height
+            {
+                return None;
+            }
+            if let Some(node) = node
+                && let Some(styles) = node.primary_styles()
+            {
+                if matches!(
+                    styles.clone_visibility(),
+                    Visibility::Hidden | Visibility::Collapse
+                ) || styles.clone_pointer_events() == PointerEvents::None
+                {
+                    return None;
+                }
+            }
+            Some(fragment)
+        }
+
+        // Text — body lines and the notes attached to them — comes from the page's fragments.
+        if let Some((node_id, text_offset)) = self.find_text_position_on_screen(x, y) {
+            return Some(Some(HitResult {
+                node_id,
+                is_text: true,
+                text_offset: Some(text_offset),
+                x,
+                y,
+            }));
+        }
+        let Some(fragment) = tree.page(0).and_then(|page| fragment_at(self, page, None, x, y))
+        else {
+            return Some(Some(HitResult {
+                node_id: self.root_element().id,
+                is_text: false,
+                text_offset: None,
+                x,
+                y,
+            }));
+        };
+        Some(Some(HitResult {
+            node_id: fragment.node,
+            is_text: false,
+            text_offset: None,
+            x,
+            y,
+        }))
     }
 
     /// Hit test inside the active page's fragment tree.
@@ -2368,6 +2522,20 @@ impl BaseDocument {
             return;
         }
         self.fragmentation_v2 = enabled;
+        self.mark_all_damaged();
+    }
+
+    /// Whether a screen document builds a fragment tree and paints from it (Phase 4).
+    pub fn fragmentation_v2_screen(&self) -> bool {
+        self.fragmentation_v2_screen
+    }
+
+    /// Enable or disable the screen fragment tree. Requires [`Self::fragmentation_v2`].
+    pub fn set_fragmentation_v2_screen(&mut self, enabled: bool) {
+        if self.fragmentation_v2_screen == enabled {
+            return;
+        }
+        self.fragmentation_v2_screen = enabled;
         self.mark_all_damaged();
     }
 
@@ -2853,9 +3021,13 @@ impl BaseDocument {
         // reads the active page's fragments instead, so a point in the margin or on a line that
         // belongs to another page cannot select text that is not drawn here.
         if self.fragment_tree.is_some() {
-            // A fragment-tree document is always read one page at a time; before any
-            // page has been selected, the reader is on the first one.
-            return self.find_text_position_on_page(self.active_page.unwrap_or(0), x, y);
+            if self.page_box.is_some() {
+                // A fragment-tree document is always read one page at a time; before any
+                // page has been selected, the reader is on the first one.
+                return self.find_text_position_on_page(self.active_page.unwrap_or(0), x, y);
+            }
+            // A screen document's single page is in document coordinates.
+            return self.find_text_position_on_screen(x, y);
         }
         let hit = self.hit(x, y)?;
         if let Some(offset) = hit.text_offset {
@@ -2900,102 +3072,28 @@ impl BaseDocument {
             return None;
         }
 
-        fn find_in_fragment(
-            doc: &BaseDocument,
-            fragment: &crate::Fragment,
-            area: taffy::Size<f32>,
-            x: f32,
-            y: f32,
-        ) -> Option<(NodeId, usize)> {
-            // A placement is only on screen inside its band; the lines it holds where another
-            // column shows them belong to that column's placement.
-            if let Some(clip) = fragment.clip
-                && (x < clip.left || y < clip.top || x > clip.right || y > clip.bottom)
-            {
-                return None;
-            }
-            if let Some(lines) = fragment.lines {
-                let inside = x >= fragment.offset.x - 1.0
-                    && x <= fragment.offset.x + fragment.size.width + 1.0
-                    && y >= fragment.offset.y - 1.0
-                    && y <= fragment.offset.y + fragment.size.height + 1.0;
-                if inside {
-                    if let Some(node) = doc.get_node(fragment.node) {
-                        if let Some(text) = node
-                            .element_data()
-                            .and_then(|element| element.inline_layout_data.as_ref())
-                        {
-                            let layout = node.unrounded_layout();
-                            let content_x = fragment.offset.x + layout.border.left + layout.padding.left;
-                            let content_y = fragment.offset.y + layout.border.top + layout.padding.top;
-                            let scale = text.layout.scale();
-                            let first_top = if text.interline.is_some() {
-                                text.line_block_starts()
-                                    .get(lines.start as usize)
-                                    .copied()
-                                    .unwrap_or(0.0)
-                                    / scale
-                            } else {
-                                text.layout.get(lines.start as usize).map_or(0.0, |line| {
-                                    line.metrics().block_min_coord / scale
-                                })
-                            };
-                            // A fragment's lines are the layout's global ones: shift the point
-                            // by the first line's block offset. A vertical flow's block axis is
-                            // physical x (mirrored for `vertical-rl`) and its extent is the
-                            // inline root's full text block extent, not the fragment's.
-                            let (point_x, point_y) = match text.vertical_text {
-                                Some(vertical) => {
-                                    let local_x = x - content_x;
-                                    // A `vertical-rl` page shows a slice of the block
-                                    // axis right-aligned to the page area, so the depth
-                                    // left of the root's content edge is the page
-                                    // area's, not the layout's inline extent.
-                                    let content_width = (area.width - content_x).max(0.0);
-                                    if vertical.block_axis_starts_at_right {
-                                        (
-                                            vertical.block_extent - first_top - content_width
-                                                + local_x,
-                                            y - content_y,
-                                        )
-                                    } else {
-                                        (first_top + local_x, y - content_y)
-                                    }
-                                }
-                                None => (x - content_x, y - content_y + first_top),
-                            };
-                            // Inline and interline notes are separate layouts, so the
-                            // paragraph's own hit test cannot see them; the same
-                            // content-relative point reads their boxes first, as the
-                            // continuous path does.
-                            if let Some(hit) = text.note_text_position_at_point(
-                                point_x,
-                                point_y,
-                                lines.start as usize..lines.end as usize,
-                            ) {
-                                return Some(hit);
-                            }
-                            if let Some(offset) = node.text_offset_at_point_in_lines(
-                                point_x,
-                                point_y,
-                                lines.start as usize,
-                                lines.end as usize,
-                            ) {
-                                return Some((fragment.node, offset));
-                            }
-                        }
-                    }
-                }
-            }
-            for child in &fragment.children {
-                if let Some(hit) = find_in_fragment(doc, child, area, x, y) {
-                    return Some(hit);
-                }
-            }
-            None
-        }
+        find_text_in_fragment(self, tree.page(page)?, area, 0.0, x, y)
+    }
 
-        find_in_fragment(self, tree.page(page)?, area, x, y)
+    /// Find a text position at a document-space point in a screen document's single page.
+    ///
+    /// The page's fragments are in document coordinates and the pointer arrives in the same
+    /// space (the widget adds the viewport scroll to the client position). Only the scrolled
+    /// viewport is selectable: content outside it is not drawn, so it must not answer.
+    pub(crate) fn find_text_position_on_screen(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        let tree = self.fragment_tree.as_ref()?;
+        let viewport = self.viewport();
+        let scale = viewport.scale_f64();
+        let area = taffy::Size {
+            width: (viewport.window_size.0 as f64 / scale) as f32,
+            height: (viewport.window_size.1 as f64 / scale) as f32,
+        };
+        let scroll = self.viewport_scroll();
+        let (area_x, area_y) = (scroll.x as f32, scroll.y as f32);
+        if x < area_x || y < area_y || x > area_x + area.width || y > area_y + area.height {
+            return None;
+        }
+        find_text_in_fragment(self, tree.page(0)?, area, area_x, x, y)
     }
 
     /// Hit test the margin notes paginated onto `page`.
@@ -3743,6 +3841,112 @@ impl BoundingRect {
             height: (self.y + self.height).max(other.y + other.height) - y,
         }
     }
+}
+
+/// Find the text position under a point inside one page's fragment subtree.
+///
+/// `area` is the fragmentainer's size and `area_x` the document coordinate its inline start
+/// stands for: zero for a page-local fragment, the viewport scroll offset for a screen
+/// document, whose fragments are in document coordinates.
+fn find_text_in_fragment(
+    doc: &BaseDocument,
+    fragment: &crate::Fragment,
+    area: taffy::Size<f32>,
+    area_x: f32,
+    x: f32,
+    y: f32,
+) -> Option<(NodeId, usize)> {
+    // A placement is only on screen inside its band; the lines it holds where another
+    // column shows them belong to that column's placement.
+    if let Some(clip) = fragment.clip
+        && (x < clip.left || y < clip.top || x > clip.right || y > clip.bottom)
+    {
+        return None;
+    }
+    if let Some(lines) = fragment.lines {
+        let inside = x >= fragment.offset.x - 1.0
+            && x <= fragment.offset.x + fragment.size.width + 1.0
+            && y >= fragment.offset.y - 1.0
+            && y <= fragment.offset.y + fragment.size.height + 1.0;
+        if inside {
+            if let Some(node) = doc.get_node(fragment.node) {
+                if let Some(text) = node
+                    .element_data()
+                    .and_then(|element| element.inline_layout_data.as_ref())
+                {
+                    // A screen document's fragments were built from the rounded final
+                    // layouts; read the same space for the content edge.
+                    let layout = if doc.page_box.is_none() {
+                        *node.final_layout()
+                    } else {
+                        *node.unrounded_layout()
+                    };
+                    let content_x = fragment.offset.x + layout.border.left + layout.padding.left;
+                    let content_y = fragment.offset.y + layout.border.top + layout.padding.top;
+                    let scale = text.layout.scale();
+                    let first_top = if text.interline.is_some() {
+                        text.line_block_starts()
+                            .get(lines.start as usize)
+                            .copied()
+                            .unwrap_or(0.0)
+                            / scale
+                    } else {
+                        text.layout.get(lines.start as usize).map_or(0.0, |line| {
+                            line.metrics().block_min_coord / scale
+                        })
+                    };
+                    // A fragment's lines are the layout's global ones: shift the point
+                    // by the first line's block offset. A vertical flow's block axis is
+                    // physical x (mirrored for `vertical-rl`) and its extent is the
+                    // inline root's full text block extent, not the fragment's.
+                    let (point_x, point_y) = match text.vertical_text {
+                        Some(vertical) => {
+                            let local_x = x - content_x;
+                            // A `vertical-rl` page shows a slice of the block
+                            // axis right-aligned to the page area, so the depth
+                            // left of the root's content edge is the page
+                            // area's, not the layout's inline extent.
+                            let content_width = (area.width - (content_x - area_x)).max(0.0);
+                            if vertical.block_axis_starts_at_right {
+                                (
+                                    vertical.block_extent - first_top - content_width + local_x,
+                                    y - content_y,
+                                )
+                            } else {
+                                (first_top + local_x, y - content_y)
+                            }
+                        }
+                        None => (x - content_x, y - content_y + first_top),
+                    };
+                    // Inline and interline notes are separate layouts, so the
+                    // paragraph's own hit test cannot see them; the same
+                    // content-relative point reads their boxes first, as the
+                    // continuous path does.
+                    if let Some(hit) = text.note_text_position_at_point(
+                        point_x,
+                        point_y,
+                        lines.start as usize..lines.end as usize,
+                    ) {
+                        return Some(hit);
+                    }
+                    if let Some(offset) = node.text_offset_at_point_in_lines(
+                        point_x,
+                        point_y,
+                        lines.start as usize,
+                        lines.end as usize,
+                    ) {
+                        return Some((fragment.node, offset));
+                    }
+                }
+            }
+        }
+    }
+    for child in &fragment.children {
+        if let Some(hit) = find_text_in_fragment(doc, child, area, area_x, x, y) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// Snap a CSSOM geometry value to a 1/64px grid (the precision of Blink's `LayoutUnit`).
