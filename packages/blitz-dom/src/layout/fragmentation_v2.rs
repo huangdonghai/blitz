@@ -307,6 +307,38 @@ fn build_fragment(
     token: Option<BreakToken>,
     line_starts: &HashMap<crate::NodeId, u32>,
 ) -> Fragment {
+    build_fragment_in(
+        doc,
+        node_id,
+        fragmentainer,
+        offset,
+        layout,
+        incoming_token,
+        token,
+        line_starts,
+        None,
+    )
+}
+
+/// [`build_fragment`], confined to the slice of the page a multi-column band holds.
+///
+/// The band gives the subtree a page-local block window `(start, end)`: an inline root keeps
+/// only the lines whose block position falls inside it, and a box keeps only the children that
+/// reach into it. The window travels down unchanged because every descendant's offset is
+/// already absolute on the page, so one rectangle describes the whole subtree. A flow without a
+/// window builds every descendant it has.
+#[allow(clippy::too_many_arguments)]
+fn build_fragment_in(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    mut offset: Point<f32>,
+    layout: &taffy::Layout,
+    incoming_token: Option<BreakToken>,
+    token: Option<BreakToken>,
+    line_starts: &HashMap<crate::NodeId, u32>,
+    window: Option<(f32, f32)>,
+) -> Fragment {
     let node = &doc.nodes[node_id];
     // A multi-column container is one box whose flow was laid out continuously and cut into
     // columns afterwards. Its fragment carries the placement of each column (or spanning run)
@@ -341,6 +373,12 @@ fn build_fragment(
         children: Vec::new(),
         margin_anchors: Vec::new(),
     };
+    // Whether a page-local block range reaches the band window. A box outside it belongs to
+    // another column (or another page row) and is not built here.
+    let reaches = |top: f32, bottom: f32| match window {
+        Some((start, end)) => bottom > start + 0.5 && top < end - 0.5,
+        None => true,
+    };
 
     // An inline root holds lines, not boxes. Its full text layout is on the node; the fragment
     // records which lines of that layout belong to this page.
@@ -350,8 +388,8 @@ fn build_fragment(
             .and_then(|element| element.inline_layout_data.as_ref())
         {
             let line_count = text.layout.len() as u32;
-            let start = line_starts.get(&node_id).copied().unwrap_or(0);
-            let end = match token {
+            let mut start = line_starts.get(&node_id).copied().unwrap_or(0);
+            let mut end = match token {
                 Some(token)
                     if token.kind == BreakTokenKind::Inline
                         && token.node == taffy_node_id(node_id) =>
@@ -360,6 +398,38 @@ fn build_fragment(
                 }
                 _ => line_count,
             };
+            // A band keeps only the lines whose page-local block top falls inside its window:
+            // the same rule the container's own inline root follows, applied to a paragraph the
+            // band reaches through a wrapper. The fragment then starts at its first kept line,
+            // which is how the painter draws a windowed line range.
+            if let Some((window_start, window_end)) = window {
+                let scale = text.layout.scale();
+                let base = offset.y + layout.border.top + layout.padding.top;
+                let mut kept: Option<(u32, u32)> = None;
+                let mut first_line = 0.0;
+                for (index, block_start) in text.line_block_starts().into_iter().enumerate() {
+                    let top = base + block_start / scale;
+                    if top >= window_start - 0.5 && top < window_end - 0.5 {
+                        match kept.as_mut() {
+                            Some(kept) => kept.1 = index as u32 + 1,
+                            None => {
+                                first_line = block_start / scale;
+                                kept = Some((index as u32, index as u32 + 1));
+                            }
+                        }
+                    }
+                }
+                let Some((first, last)) = kept else {
+                    // No line of this root reaches the band: the placement holds no text, and
+                    // none of its atomic children can be on the page either.
+                    fragment.lines = None;
+                    return fragment;
+                };
+                start = first;
+                end = last;
+                offset.y += first_line;
+                fragment.offset.y += first_line;
+            }
             fragment.lines = Some(LineRange { start, end });
             fragment.flags.is_first = start == 0;
             fragment.flags.is_last = end >= line_count;
@@ -501,7 +571,11 @@ fn build_fragment(
                             y: offset.y + child_layout.location.y - header_top,
                         }
                     };
-                    let child_fragment = build_fragment(
+                    let block = if vertical { child_offset.x } else { child_offset.y };
+                    if !reaches(block, block + block_size_of(&child_layout)) {
+                        continue;
+                    }
+                    let child_fragment = build_fragment_in(
                         doc,
                         cell.node_id,
                         fragmentainer,
@@ -510,6 +584,7 @@ fn build_fragment(
                         None,
                         None,
                         line_starts,
+                        window,
                     );
                     fragment.children.push(child_fragment);
                 }
@@ -535,7 +610,11 @@ fn build_fragment(
                         y: offset.y + child_layout.location.y - shift + header_height,
                     }
                 };
-                let child_fragment = build_fragment(
+                let block = if vertical { child_offset.x } else { child_offset.y };
+                if !reaches(block, block + block_size_of(&child_layout)) {
+                    continue;
+                }
+                let child_fragment = build_fragment_in(
                     doc,
                     cell.node_id,
                     fragmentainer,
@@ -544,6 +623,7 @@ fn build_fragment(
                     None,
                     None,
                     line_starts,
+                    window,
                 );
                 fragment.children.push(child_fragment);
             }
@@ -684,7 +764,11 @@ fn build_fragment(
                         x: offset.x + child_layout.location.x,
                         y: offset.y + child_layout.location.y - shift,
                     };
-                    let child_fragment = build_fragment(
+                    let block = offset.y + child_layout.location.y - shift;
+                    if !reaches(block, block + child_layout.size.height) {
+                        continue;
+                    }
+                    let child_fragment = build_fragment_in(
                         doc,
                         child_id,
                         fragmentainer,
@@ -693,6 +777,7 @@ fn build_fragment(
                         None,
                         None,
                         line_starts,
+                        window,
                     );
                     fragment.children.push(child_fragment);
                 }
@@ -754,12 +839,22 @@ fn build_fragment(
             x: offset.x + child_layout.location.x,
             y: offset.y + child_layout.location.y,
         };
+        // A child that lies wholly above or below the band belongs to another column; the band
+        // placement's clip would hide it, and building it only multiplies the fragments (and
+        // the line ranges selection sees).
+        let reach = child_layout
+            .size
+            .height
+            .max(child_layout.scrollable_overflow_rect.bottom);
+        if !reaches(child_offset.y, child_offset.y + reach) {
+            continue;
+        }
         let child_token = if child_token_index == Some(index) {
             token
         } else {
             None
         };
-        let child_fragment = build_fragment(
+        let child_fragment = build_fragment_in(
             doc,
             child_id,
             fragmentainer,
@@ -768,6 +863,7 @@ fn build_fragment(
             incoming_token,
             child_token,
             line_starts,
+            window,
         );
         fragment.children.push(child_fragment);
     }
@@ -1053,6 +1149,19 @@ fn build_multicol_fragment_at(
         let reversed_vertical = vertical && plan.reversed && paged && !nested;
         let content_span = (slice_end - band.start).max(0.0);
         let band_block_left = band.origin.x - row_shift.x;
+        // The page-local block slice this band shows. Every descendant's offset is already
+        // absolute on the page, so the one window describes the whole subtree: nested
+        // paragraphs keep only this column's lines and nested boxes only the children that
+        // reach into it. A vertical flow's fragment coordinates are not the physical block
+        // axis the bands are laid on, so it keeps building the whole subtree.
+        let window = if vertical {
+            None
+        } else {
+            // `translate` maps the slice's start onto the band's row origin, so the mapped
+            // page position of `band.start` is the row origin itself.
+            let start = offset.y + band.origin.y - row_shift.y;
+            Some((start, start + content_span))
+        };
         let mut placement_offset = Point {
             x: offset.x + translate.x - row_shift.x,
             y: offset.y + translate.y - row_shift.y,
@@ -1158,6 +1267,94 @@ fn build_multicol_fragment_at(
                 ));
                 continue;
             }
+            // A table that began before this band is a continuation: its repeated header rows
+            // are placed at the band's top and its body rows start below them, as they do on a
+            // later page. The band is this column's fragmentainer, so hand the table branch the
+            // same token it would take from the page driver.
+            if !vertical
+                && !child.writing_mode().is_vertical()
+                && child.flags.is_table_root()
+                && let Some(crate::node::SpecialElementData::TableRoot(table)) =
+                    child.element_data().map(|element| &element.special_data)
+                && !table.repeat_header_rows.is_empty()
+            {
+                let table_top = child_layout.location.y;
+                let mut row_spans =
+                    vec![(f32::INFINITY, f32::NEG_INFINITY); table.rows.len()];
+                for cell in &table.cells {
+                    let cell_layout = doc.nodes[cell.node_id].unrounded_layout();
+                    let top = table_top + cell_layout.location.y;
+                    if let Some(span) = row_spans.get_mut(cell.row as usize) {
+                        span.0 = span.0.min(top);
+                        span.1 = span.1.max(top + cell_layout.size.height);
+                    }
+                }
+                let start_row = row_spans
+                    .iter()
+                    .position(|(_, end)| end.is_finite() && *end > band.start + 0.5)
+                    .unwrap_or(row_spans.len());
+                let flow_end_row = row_spans
+                    .iter()
+                    .position(|(start, _)| start.is_finite() && *start >= slice_end - 0.5)
+                    .unwrap_or(row_spans.len());
+                if start_row > 0 && start_row < flow_end_row {
+                    let mut header_top = f32::INFINITY;
+                    let mut header_bottom = f32::NEG_INFINITY;
+                    for cell in &table.cells {
+                        if !table.repeat_header_rows.contains(&cell.row) {
+                            continue;
+                        }
+                        let cell_layout = doc.nodes[cell.node_id].unrounded_layout();
+                        let top = table_top + cell_layout.location.y;
+                        header_top = header_top.min(top);
+                        header_bottom =
+                            header_bottom.max(top + cell_layout.size.height);
+                    }
+                    let header_height = (header_bottom - header_top).max(0.0);
+                    // What is left of the band once the header has its room. The plan was cut
+                    // without knowing the header repeats, so the rows the header pushes past
+                    // the band's end are simply not drawn: reserving the height when the cut
+                    // is placed is the remaining step.
+                    let resumed_top = row_spans[start_row].0;
+                    let available = (slice_end - band.start).max(0.0) - header_height;
+                    let mut end_row = start_row;
+                    while end_row < flow_end_row {
+                        if row_spans[end_row].1 - resumed_top > available + 0.5 {
+                            break;
+                        }
+                        end_row += 1;
+                    }
+                    let end_row = end_row.max(start_row + 1).min(flow_end_row);
+                    let table_taffy = taffy_node_id(child_id);
+                    let token = |index: usize| BreakToken {
+                        kind: BreakTokenKind::Table,
+                        node: table_taffy,
+                        child_index: index as u32,
+                        line_index: 0,
+                        text_offset: 0,
+                        consumed_block_size: row_spans[index].0 - table_top,
+                        forced_break: BreakBetween::Auto,
+                        page_name: None,
+                    };
+                    let mut table_offset = child_offset;
+                    // The table branch shifts the resumed row to the fragment's top: this
+                    // band's top is where the container's content begins on the page.
+                    table_offset.y = child_offset.y + (band.start - table_top);
+                    let outgoing = (end_row < table.rows.len()).then(|| token(end_row));
+                    placement.children.push(build_fragment_in(
+                        doc,
+                        child_id,
+                        fragmentainer,
+                        table_offset,
+                        &child_layout,
+                        Some(token(start_row)),
+                        outgoing,
+                        line_starts,
+                        window,
+                    ));
+                    continue;
+                }
+            }
             // An inline root holds lines, not boxes: the band keeps only the lines whose flow
             // position it reaches, and the fragment starts at the first of them. Without this,
             // every band's copy of the box would claim every line of the text layout.
@@ -1186,7 +1383,7 @@ fn build_multicol_fragment_at(
                 ));
                 continue;
             }
-            placement.children.push(build_fragment(
+            placement.children.push(build_fragment_in(
                 doc,
                 child_id,
                 fragmentainer,
@@ -1195,6 +1392,7 @@ fn build_multicol_fragment_at(
                 None,
                 None,
                 line_starts,
+                window,
             ));
         }
         if line_range.is_some() || !placement.children.is_empty() {
