@@ -15,6 +15,39 @@ use taffy::{BreakBetween, BreakToken, BreakTokenKind, Fragmentainer};
 use crate::BaseDocument;
 use crate::layout::fragmentation::{FlowAxis, cut_bands, edges_of};
 
+/// Whether the flex subtree asks for a forced break anywhere inside it.
+///
+/// A single-line row container is otherwise monolithic, but a forced break inside one of
+/// its items still has to be honoured: the planner cuts the container at that break, and the
+/// fragment tree keeps the item's part on each page.
+pub(crate) fn subtree_has_forced_break(doc: &BaseDocument, node_id: crate::NodeId) -> bool {
+    let node = &doc.nodes[node_id];
+    let forced = node.primary_styles().is_some_and(|styles| {
+        use style::values::computed::BreakBetween as StyleBreakBetween;
+        let is_forced = |value: StyleBreakBetween| {
+            matches!(
+                value,
+                StyleBreakBetween::Always
+                    | StyleBreakBetween::Page
+                    | StyleBreakBetween::Left
+                    | StyleBreakBetween::Right
+                    | StyleBreakBetween::Column
+                    | StyleBreakBetween::Region
+            )
+        };
+        is_forced(styles.clone_break_before()) || is_forced(styles.clone_break_after())
+    });
+    if forced {
+        return true;
+    }
+    let children = node.layout_children.borrow();
+    children.as_ref().is_some_and(|children| {
+        children
+            .iter()
+            .any(|&child| subtree_has_forced_break(doc, child))
+    })
+}
+
 /// Cut a laid-out flex container at the break a block flow would choose.
 pub(crate) fn fragment_flex(
     doc: &BaseDocument,

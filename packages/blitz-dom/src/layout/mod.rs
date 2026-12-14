@@ -656,14 +656,22 @@ impl LayoutPassState<'_> {
                     Display::FlowRoot => compute_block_layout(self, node_id, inputs, None),
                     Display::Flex => {
                         #[cfg(feature = "writing-mode")]
+                        let column_flex = node.is_column_flex_container();
+                        // A column flex container breaks between its items and a wrapping one
+                        // between its flex lines. A non-wrapping row is one band as tall as its
+                        // tallest item: it stays whole, unless a forced break inside it asks
+                        // for a page, which the planner still has to honour.
+                        let fragments_between_items = node.flex_fragments_between_items()
+                            || crate::layout::flex::subtree_has_forced_break(
+                                &*self,
+                                dom_node_id(node_id),
+                            );
+                        #[cfg(feature = "writing-mode")]
                         {
-                            self.current_align_axis_is_inline = node.is_column_flex_container();
+                            self.current_align_axis_is_inline = column_flex;
                         }
                         let mut output = compute_flexbox_layout(self, node_id, inputs);
-                        // A column flex container fragments between its items. Row and
-                        // wrapping containers need the flex line as the atomic unit and keep
-                        // the monolithic path for now.
-                        if inputs.run_mode == RunMode::PerformLayout {
+                        if inputs.run_mode == RunMode::PerformLayout && fragments_between_items {
                             if let Some(fragmentainer) = inputs.fragmentainer {
                                 if let Some((height, token)) = crate::layout::flex::fragment_flex(
                                     self,

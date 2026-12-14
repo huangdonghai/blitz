@@ -1196,6 +1196,25 @@ impl Node {
         })
     }
 
+    /// Whether a flex container fragments between its items.
+    ///
+    /// A column flex container breaks between its items; a wrapping row breaks between its
+    /// flex lines, which are the atomic unit. A single-line row container has no fragmentable
+    /// content of its own — the line cannot be split — so it is placed whole like a leaf and
+    /// overflows the fragmentainer.
+    pub(crate) fn flex_fragments_between_items(&self) -> bool {
+        use style::computed_values::flex_wrap::T as FlexWrap;
+        self.primary_styles().is_some_and(|s| {
+            matches!(
+                s.get_position().flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            ) || s
+                .get_position()
+                .flex_wrap
+                .intersects(FlexWrap::WRAP | FlexWrap::WRAP_REVERSE)
+        })
+    }
+
     /// The node's computed `writing-mode` (horizontal-tb for nodes without styles)
     #[cfg(feature = "writing-mode")]
     pub fn writing_mode(&self) -> stylo_taffy::WritingMode {
