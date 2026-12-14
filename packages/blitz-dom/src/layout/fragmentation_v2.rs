@@ -715,8 +715,15 @@ fn build_fragment_in(
             // The flex algorithm lays its items out in the container's axes, where `y` is the
             // block axis in every writing mode — physicalise mirrors those coordinates only
             // when the tree is read for painting. The token's cut is the same block offset,
-            // so the whole window is measured along `y`.
-            let draw_layout = layout_of(node_id);
+            // so the window is measured along `y` in the logical layouts; a vertical physical
+            // fragment then mirrors each item's physical position and shift along x.
+            let vertical_physical = physical && node.writing_mode().is_vertical();
+            let reversed = node.writing_mode().is_vertical_rl();
+            let draw_layout = if vertical_physical {
+                *node.unrounded_layout()
+            } else {
+                layout_of(node_id)
+            };
             let block_start_inset = draw_layout.border.top + draw_layout.padding.top;
             let start = match incoming_token.filter(|token| flex_token(*token)) {
                 Some(token) => token.consumed_block_size,
@@ -733,7 +740,11 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = layout_of(child_id);
+                    let child_layout = if vertical_physical {
+                        *child.unrounded_layout()
+                    } else {
+                        layout_of(child_id)
+                    };
                     let extent = child_layout.location.y + child_layout.size.height;
                     max_extent = max_extent.max(extent);
                 }
@@ -757,20 +768,39 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = layout_of(child_id);
-                    let block_size = child_layout.size.height;
+                    let slice_layout = if vertical_physical {
+                        *child.unrounded_layout()
+                    } else {
+                        layout_of(child_id)
+                    };
+                    let block_size = slice_layout.size.height;
                     if block_size <= 0.0 {
                         continue;
                     }
-                    let block_start = child_layout.location.y;
+                    let block_start = slice_layout.location.y;
                     if block_start + block_size <= content_start + 0.5
                         || block_start >= end - 0.5
                     {
                         continue;
                     }
-                    let child_offset = Point {
-                        x: offset.x + child_layout.location.x,
-                        y: offset.y + child_layout.location.y - paint_shift,
+                    let (child_layout, child_offset) = if vertical_physical {
+                        let physical_child = *child.final_layout();
+                        let shift = if reversed { paint_shift } else { -paint_shift };
+                        (
+                            physical_child,
+                            Point {
+                                x: offset.x + physical_child.location.x + shift,
+                                y: offset.y + physical_child.location.y,
+                            },
+                        )
+                    } else {
+                        (
+                            slice_layout,
+                            Point {
+                                x: offset.x + slice_layout.location.x,
+                                y: offset.y + slice_layout.location.y - paint_shift,
+                            },
+                        )
                     };
                     let window = (content_start - block_start, end - block_start);
                     let child_fragment = build_fragment_windowed(
@@ -781,6 +811,7 @@ fn build_fragment_in(
                         &child_layout,
                         window,
                         line_starts,
+                        physical,
                     );
                     fragment.children.push(child_fragment);
                 }
@@ -814,6 +845,8 @@ fn build_fragment_in(
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
 
+            let vertical_physical = physical && node.writing_mode().is_vertical();
+            let reversed = node.writing_mode().is_vertical_rl();
             let children = node.layout_children.borrow();
             if let Some(children) = children.as_ref() {
                 for &child_id in children.iter() {
@@ -821,9 +854,13 @@ fn build_fragment_in(
                     if child.taffy_display() == Display::None || child.is_out_of_flow() {
                         continue;
                     }
-                    let child_layout = layout_of(child_id);
-                    let top = child_layout.location.y;
-                    let bottom = top + child_layout.size.height;
+                    let slice_layout = if vertical_physical {
+                        *child.unrounded_layout()
+                    } else {
+                        layout_of(child_id)
+                    };
+                    let top = slice_layout.location.y;
+                    let bottom = top + slice_layout.size.height;
                     // An item spanning rows belongs to every page a track it covers lands on;
                     // the page clip shows its slice.
                     let in_page = rows.iter().enumerate().any(|(row, (row_top, row_bottom))| {
@@ -835,12 +872,27 @@ fn build_fragment_in(
                     if !in_page {
                         continue;
                     }
-                    let child_offset = Point {
-                        x: offset.x + child_layout.location.x,
-                        y: offset.y + child_layout.location.y - shift,
+                    let (child_layout, child_offset) = if vertical_physical {
+                        let physical_child = *child.final_layout();
+                        let block_shift = if reversed { shift } else { -shift };
+                        (
+                            physical_child,
+                            Point {
+                                x: offset.x + physical_child.location.x + block_shift,
+                                y: offset.y + physical_child.location.y,
+                            },
+                        )
+                    } else {
+                        (
+                            slice_layout,
+                            Point {
+                                x: offset.x + slice_layout.location.x,
+                                y: offset.y + slice_layout.location.y - shift,
+                            },
+                        )
                     };
-                    let block = offset.y + child_layout.location.y - shift;
-                    if !reaches(block, block + child_layout.size.height) {
+                    let block = offset.y + slice_layout.location.y - shift;
+                    if !reaches(block, block + slice_layout.size.height) {
                         continue;
                     }
                     let child_fragment = build_fragment_in(
@@ -2323,11 +2375,12 @@ fn attach_screen_out_of_flow(
 }
 
 /// Move a fragment and its subtree up by `dy`, placing it in `page`.
-fn shift_fragment(fragment: &mut Fragment, dy: f32, page: u32) {
+fn shift_fragment(fragment: &mut Fragment, dx: f32, dy: f32, page: u32) {
+    fragment.offset.x += dx;
     fragment.offset.y += dy;
     fragment.fragmentainer = page;
     for child in &mut fragment.children {
-        shift_fragment(child, dy, page);
+        shift_fragment(child, dx, dy, page);
     }
 }
 
@@ -2345,12 +2398,13 @@ fn build_fragment_windowed(
     layout: &taffy::Layout,
     window: (f32, f32),
     line_starts: &HashMap<crate::NodeId, u32>,
+    physical: bool,
 ) -> Fragment {
     let node = &doc.nodes[node_id];
     if node.flags.is_inline_root() {
         // Line-level windows inside an inline root need the inline fragment machinery; build
         // the whole layout for now, as the monolithic path does.
-        return build_fragment(
+        return build_fragment_in(
             doc,
             node_id,
             fragmentainer,
@@ -2359,9 +2413,12 @@ fn build_fragment_windowed(
             None,
             None,
             line_starts,
+            None,
+            physical,
         );
     }
 
+    let vertical_physical = physical && node.writing_mode().is_vertical();
     let mut fragment = Fragment {
         node: node_id,
         fragmentainer,
@@ -2376,8 +2433,13 @@ fn build_fragment_windowed(
         children: Vec::new(),
         margin_anchors: Vec::new(),
     };
+    let block_size = if vertical_physical {
+        node.unrounded_layout().size.height
+    } else {
+        layout.size.height
+    };
     fragment.flags.is_first = window.0 <= 0.5;
-    fragment.flags.is_last = window.1 >= layout.size.height - 0.5;
+    fragment.flags.is_last = window.1 >= block_size - 0.5;
 
     let children = node.layout_children.borrow();
     let Some(children) = children.as_ref() else {
@@ -2388,25 +2450,30 @@ fn build_fragment_windowed(
         if child.taffy_display() == Display::None || child.is_out_of_flow() {
             continue;
         }
-        let child_layout = child.unrounded_layout();
+        let logical_child = *child.unrounded_layout();
         // The window is the flex container's block window, and every box below it is laid
         // out in the same axes: `y` is the block axis in every writing mode. A zero-height
         // wrapper around a float has no size of its own but still paints the float, so the
         // overflow reaches into the window too.
-        let top = child_layout.location.y;
-        let size = child_layout
+        let top = logical_child.location.y;
+        let size = logical_child
             .size
             .height
-            .max(child_layout.scrollable_overflow_rect.bottom);
+            .max(logical_child.scrollable_overflow_rect.bottom);
         let bottom = top + size;
         if bottom <= window.0 + 0.5 || top >= window.1 - 0.5 {
             continue;
         }
+        let child_layout = if physical {
+            *child.final_layout()
+        } else {
+            logical_child
+        };
         let child_offset = Point {
             x: offset.x + child_layout.location.x,
             y: offset.y + child_layout.location.y,
         };
-        let child_fragment = build_fragment(
+        let child_fragment = build_fragment_in(
             doc,
             child_id,
             fragmentainer,
@@ -2415,6 +2482,8 @@ fn build_fragment_windowed(
             None,
             None,
             line_starts,
+            None,
+            physical,
         );
         fragment.children.push(child_fragment);
     }
@@ -2579,8 +2648,12 @@ impl BaseDocument {
             // physicalise step.
             #[cfg(feature = "writing-mode")]
             state.physicalise_and_round_layout(root_taffy, round_layout);
-            let layout = state.nodes[root].unrounded_layout().clone();
-            let mut fragment = build_fragment(
+            let layout = if vertical_flow {
+                *state.nodes[root].final_layout()
+            } else {
+                *state.nodes[root].unrounded_layout()
+            };
+            let mut fragment = build_fragment_in(
                 &state,
                 root,
                 page_index as u32,
@@ -2589,6 +2662,8 @@ impl BaseDocument {
                 token,
                 next_token,
                 &line_starts,
+                None,
+                vertical_flow,
             );
             fragment.flags.is_first = content_page == 0;
             // The page prints under the name its first content asks for; the running
@@ -2605,11 +2680,7 @@ impl BaseDocument {
             // root's margin box: a trailing child margin must not claim an out-of-flow box whose
             // static position sits on the page-name break.
             let root_layout = *state.nodes[root].unrounded_layout();
-            let content_start = if vertical_flow {
-                root_layout.location.x
-            } else {
-                root_layout.location.y
-            };
+            let content_start = root_layout.location.y;
             let content_end = {
                 let mut content_end = content_start;
                 let root_children = state.nodes[root].layout_children.borrow();
@@ -2622,11 +2693,8 @@ impl BaseDocument {
                             continue;
                         }
                         let child_layout = child_node.unrounded_layout();
-                        content_end = content_end.max(if vertical_flow {
-                            child_layout.location.x + child_layout.size.width
-                        } else {
-                            child_layout.location.y + child_layout.size.height
-                        });
+                        content_end =
+                            content_end.max(child_layout.location.y + child_layout.size.height);
                     }
                 }
                 content_end
@@ -2642,11 +2710,7 @@ impl BaseDocument {
                         return true;
                     }
                     let node_layout = *state.nodes[dom_node_id(*node)].unrounded_layout();
-                    let static_start = if vertical_flow {
-                        node_layout.location.x
-                    } else {
-                        node_layout.location.y
-                    };
+                    let static_start = node_layout.location.y;
                     static_start < content_end - 0.5
                 })
                 .collect();
@@ -2725,11 +2789,12 @@ impl BaseDocument {
                 extra += 1;
                 match base.clone() {
                     Some(mut fragment) => {
-                        shift_fragment(
-                            &mut fragment,
-                            -(extra as f32 * block_depth),
-                            page_index as u32,
-                        );
+                        let shift = -(extra as f32 * block_depth);
+                        if vertical_flow {
+                            shift_fragment(&mut fragment, shift, 0.0, page_index as u32);
+                        } else {
+                            shift_fragment(&mut fragment, 0.0, shift, page_index as u32);
+                        }
                         // Only the last continuation holds the content's own end edge;
                         // the sheets before it are cut and pay no end decoration.
                         let last = extra + 1

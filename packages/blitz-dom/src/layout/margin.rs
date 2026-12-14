@@ -813,7 +813,10 @@ fn fragment_tree_note_flow(doc: &BaseDocument) -> Option<(BreakPlan, NoteFlow)> 
                 // The painter places a fragment's first line at its content edge: the
                 // content box's block start for a horizontal flow, the block-start edge
                 // of the content box for a vertical one.
-                let layout = node.unrounded_layout();
+                let layout = match axis {
+                    FlowAxis::X => *node.final_layout(),
+                    FlowAxis::Y => *node.unrounded_layout(),
+                };
                 let block_start = match axis {
                     FlowAxis::Y => {
                         fragment.offset.y + layout.border.top + layout.padding.top

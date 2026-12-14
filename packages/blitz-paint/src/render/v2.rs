@@ -172,14 +172,9 @@ pub(crate) fn paint_screen_page(
     };
     let viewport = doc.viewport();
     let area_width = (viewport.window_size.0 as f64 / scale) as f32;
-    let area_height = (viewport.window_size.1 as f64 / scale) as f32;
-    let page_clip = Rect::new(
-        origin.x,
-        origin.y,
-        origin.x + f64::from(area_width) * scale,
-        origin.y + f64::from(area_height) * scale,
-    )
-    .intersect(clip);
+    // `origin` moves with the scroll offset, so it is the document origin on the surface,
+    // not the viewport's corner: the visible viewport is the region the caller clipped to.
+    let page_clip = clip;
     if page_clip.area() <= 0.0 {
         return;
     }
@@ -231,16 +226,9 @@ pub(crate) fn paint_screen_page(
     if let Some(color) = background_color {
         let color = color.as_srgb_color();
         if color.components[3] > 0.0 {
-            let root_layout = root.final_layout();
-            let bg_width = f64::from(area_width.max(root_layout.size.width));
-            let bg_height = f64::from(area_height.max(root_layout.size.height));
-            let rect = Rect::new(
-                origin.x,
-                origin.y,
-                origin.x + bg_width * scale,
-                origin.y + bg_height * scale,
-            );
-            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &rect);
+            // The canvas paints the viewport, wherever the scroll has moved the document
+            // origin: `clip` is the visible viewport region on the surface.
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &clip);
         }
     }
 
@@ -708,8 +696,7 @@ fn draw_fragment(
                 fragment.node,
                 lines,
                 fragment.offset.x + page_area_x,
-                page_area_x,
-                page_area_width,
+                fragment.size.width,
                 content_frame,
                 paper_origin,
                 scale,
@@ -1086,7 +1073,11 @@ fn painted_layout(doc: &BaseDocument, node_id: NodeId) -> taffy::Layout {
     let Some(node) = doc.get_node(node_id) else {
         return taffy::Layout::default();
     };
-    if doc.page_box_size().is_none() {
+    #[cfg(feature = "writing-mode")]
+    let vertical = node.writing_mode().is_vertical();
+    #[cfg(not(feature = "writing-mode"))]
+    let vertical = false;
+    if doc.page_box_size().is_none() || vertical {
         *node.final_layout()
     } else {
         *node.unrounded_layout()
@@ -1102,8 +1093,7 @@ fn draw_lines(
     node_id: NodeId,
     lines: LineRange,
     fragment_x: f32,
-    page_area_left: f32,
-    page_area_width: f32,
+    fragment_width: f32,
     frame: Affine,
     paper_origin: Vec2,
     scale: f64,
@@ -1138,31 +1128,15 @@ fn draw_lines(
     #[cfg(not(feature = "writing-mode"))]
     let vertical = None;
 
-    // How wide the fragment's content box is along the block axis. For a horizontal flow
-    // that is the inline root's own layout width. A `vertical-rl` root measures its inline
-    // axis there instead, and the page shows a slice of its block axis right-aligned to
-    // the page area, so the slice's depth is what the page area has left of the root's
-    // content edge.
-    // A `vertical-rl` page shows a slice of the block axis right-aligned to the page area; a
-    // screen flow was mirrored inside the viewport when it was laid out, so its fragment's own
-    // content edge is already where the text hangs.
-    #[cfg(feature = "writing-mode")]
-    let vertical_slice = screen_initial.is_none()
-        && vertical.is_some_and(|vertical| vertical.block_axis_starts_at_right);
-    #[cfg(not(feature = "writing-mode"))]
-    let vertical_slice = false;
-    let content_block_width = if vertical_slice {
-        (page_area_width
-            - (fragment_x - page_area_left + layout.border.left + layout.padding.left))
-            .max(0.0)
-    } else {
-        (layout.size.width
-            - layout.border.left
-            - layout.border.right
-            - layout.padding.left
-            - layout.padding.right)
-            .max(0.0)
-    };
+    // How wide the fragment's content box is along the block axis. A vertical flow's
+    // fragment box holds the slice of its block axis that printed on this page, while
+    // Parley's block coordinates still run across the whole inline root.
+    let content_block_width = (fragment_width
+        - layout.border.left
+        - layout.border.right
+        - layout.padding.left
+        - layout.padding.right)
+        .max(0.0);
 
     // The fragment's content box starts at its first line's block-start. Parley places later
     // lines relative to the layout origin, so shift the origin back by the first line's own
@@ -1196,7 +1170,10 @@ fn draw_lines(
     let transform = match vertical.as_ref() {
         #[cfg(feature = "writing-mode")]
         Some(vertical) => {
-            let x = if vertical_slice {
+            let x = if vertical.block_axis_starts_at_right {
+                // Glyph block positions are measured from the layout's block-start edge at
+                // `block_extent`; place that edge so the slice starting at `first_line_top`
+                // fills the fragment's content box from its right edge leftwards.
                 block_offset + f64::from(content_block_width) * scale + first_line_top
                     - f64::from(vertical.block_extent)
             } else {
@@ -1218,11 +1195,19 @@ fn draw_lines(
     let cull_rect = if transform.determinant().abs() < f64::EPSILON {
         Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)
     } else {
+        // A printed page starts at its paper origin and paints down and right from there.
+        // A screen page's document origin moves with the scroll offset, while the surface
+        // (and its clip) always starts at the surface origin.
+        let cull_origin = if screen_initial.is_some() {
+            Vec2::ZERO
+        } else {
+            paper_origin
+        };
         transform.inverse().transform_rect_bbox(Rect::new(
-            paper_origin.x,
-            paper_origin.y,
-            paper_origin.x + 1.0e9,
-            paper_origin.y + 1.0e9,
+            cull_origin.x,
+            cull_origin.y,
+            cull_origin.x + 1.0e9,
+            cull_origin.y + 1.0e9,
         ))
     };
 
