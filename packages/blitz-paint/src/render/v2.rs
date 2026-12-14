@@ -1172,20 +1172,25 @@ fn draw_lines(
     // The fragment's first line sits at its content box's block start; Parley measured every
     // line from the layout origin, so shift the origin back by that first line's offset. A
     // `vertical-rl` fragment right-aligns the slice inside the page area.
+    // A block container's `align-content` (a table cell's `vertical-align`) moves its lines
+    // inside the content box; the inline layout stores that shift in `block_offset`, and the
+    // v1 painter adds it to the line origin. The fragment tree records the same line range, so
+    // the shift moves the lines with it.
+    let block_offset = f64::from(text_layout.block_offset) * scale;
     let transform = match vertical.as_ref() {
         #[cfg(feature = "writing-mode")]
         Some(vertical) => {
             let x = if vertical_slice {
-                f64::from(content_block_width) * scale + first_line_top
+                block_offset + f64::from(content_block_width) * scale + first_line_top
                     - f64::from(vertical.block_extent)
             } else {
-                -first_line_top
+                block_offset - first_line_top
             };
             content_frame * Affine::translate((x, 0.0))
         }
         #[cfg(not(feature = "writing-mode"))]
         Some(_) => unreachable!(),
-        None => content_frame * Affine::translate((0.0, -first_line_top)),
+        None => content_frame * Affine::translate((0.0, block_offset - first_line_top)),
     };
     #[cfg(debug_assertions)]
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
