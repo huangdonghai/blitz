@@ -279,6 +279,7 @@ fn available_margin_band(
     side: MarginNoteSide,
     start_margin: f32,
     end_margin: f32,
+    block_start: Option<f32>,
 ) -> Option<Rect> {
     let physical = side_physical(wm, side);
     let page_outer = page_side(page, physical);
@@ -338,9 +339,98 @@ fn available_margin_band(
         edge = inside;
         found = true;
     }
-
     if !found {
         return None;
+    }
+    // The ancestor walk measures margins along the anchor's chain, while the band spans the
+    // page block axis. An in-flow text fragment closer to the page edge would sit under the
+    // note, so bound the band by the inline root fragments in the region the note can reach:
+    // from the declaration line's block-start toward the block-end.
+    if let Some(tree) = doc.fragment_tree.as_ref() {
+        let paged = doc.page_box.is_some();
+        #[cfg(feature = "writing-mode")]
+        let (vertical, reversed) = if wm.is_vertical_rl() {
+            (true, true)
+        } else if wm.is_vertical_lr() {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        #[cfg(not(feature = "writing-mode"))]
+        let (vertical, reversed) = (false, false);
+        let reachable = |fragment: &crate::layout::fragmentation_v2::Fragment| {
+            match block_start {
+                _ if paged => true,
+                None => true,
+                Some(start) if vertical && reversed => fragment.offset.x <= start + 0.01,
+                Some(start) if vertical => {
+                    fragment.offset.x + fragment.size.width >= start - 0.01
+                }
+                Some(start) => fragment.offset.y + fragment.size.height >= start - 0.01,
+            }
+        };
+        fn clamp(
+            doc: &BaseDocument,
+            fragment: &crate::layout::fragmentation_v2::Fragment,
+            physical: PhysicalSide,
+            page_outer: f32,
+            edge: &mut f32,
+            paged: bool,
+            reachable: &impl Fn(&crate::layout::fragmentation_v2::Fragment) -> bool,
+        ) {
+            let mut margin_note = false;
+            let mut ancestor = Some(fragment.node);
+            while let Some(id) = ancestor {
+                let node = &doc.nodes[id];
+                margin_note |= node.primary_styles().is_some_and(|style| {
+                    style.clone__hutu_note_placement()
+                        == stylo_to_parley::stylo::HutuNotePlacement::Margin
+                });
+                ancestor = node.parent;
+            }
+            let margin = if paged {
+                doc.nodes[fragment.node].final_layout().margin
+            } else {
+                doc.physical_unrounded_geometry(fragment.node).1.margin
+            };
+            let side_margin = match physical {
+                PhysicalSide::Left => margin.left,
+                PhysicalSide::Right => margin.right,
+                PhysicalSide::Top => margin.top,
+                PhysicalSide::Bottom => margin.bottom,
+            };
+            if fragment.lines.is_some()
+                && !doc.nodes[fragment.node].is_out_of_flow()
+                && !margin_note
+                && side_margin >= -0.01
+                && reachable(fragment)
+            {
+                let side = match physical {
+                    PhysicalSide::Left => fragment.offset.x,
+                    PhysicalSide::Right => fragment.offset.x + fragment.size.width,
+                    PhysicalSide::Top => fragment.offset.y,
+                    PhysicalSide::Bottom => fragment.offset.y + fragment.size.height,
+                };
+                match physical {
+                    PhysicalSide::Left | PhysicalSide::Top => {
+                        if side > page_outer + 0.01 {
+                            *edge = edge.min(side);
+                        }
+                    }
+                    PhysicalSide::Right | PhysicalSide::Bottom => {
+                        if side < page_outer - 0.01 {
+                            *edge = edge.max(side);
+                        }
+                    }
+                }
+            }
+            for child in &fragment.children {
+                clamp(doc, child, physical, page_outer, edge, paged, reachable);
+            }
+        }
+        for page in tree.pages() {
+            clamp(doc, page, physical, page_outer, &mut edge, paged, &reachable);
+        }
     }
     let thickness = (edge - page_outer).abs();
     if thickness <= 0.01 {
@@ -1052,25 +1142,55 @@ pub(crate) fn place_margin_note_groups(
             continue;
         };
         let side = resolve_side(note_style.clone__hutu_note_side(), start_margin, end_margin);
-        let band = *bands.entry((root_id, side)).or_insert_with(|| {
-            available_margin_band(doc, root_id, page, wm, side, start_margin, end_margin)
-                .unwrap_or_else(|| {
-                    let physical = side_physical(wm, side);
-                    match physical {
-                        PhysicalSide::Top => Rect::new(page.left, page.top, page.right, page.top),
-                        PhysicalSide::Bottom => {
-                            Rect::new(page.left, page.bottom, page.right, page.bottom)
-                        }
-                        PhysicalSide::Left => {
-                            Rect::new(page.left, page.top, page.left, page.bottom)
-                        }
-                        PhysicalSide::Right => {
-                            Rect::new(page.right, page.top, page.right, page.bottom)
-                        }
-                    }
-                })
+        let Some(&(geometry, _, _, _)) = root_cache.get(&root_id) else {
+            continue;
+        };
+        let block_start = declarations.get(&anchor.node_id).map(|&declaration| {
+            if geometry.vertical {
+                if geometry.block_starts_at_right {
+                    geometry.content_x + geometry.content_width - declaration
+                } else {
+                    geometry.content_x + declaration
+                }
+            } else {
+                geometry.content_y + declaration
+            }
         });
-        placements.insert(anchor.node_id, (side, band));
+        let band = available_margin_band(
+            doc,
+            root_id,
+            page,
+            wm,
+            side,
+            start_margin,
+            end_margin,
+            block_start,
+        )
+        .unwrap_or_else(|| {
+            let physical = side_physical(wm, side);
+            match physical {
+                PhysicalSide::Top => Rect::new(page.left, page.top, page.right, page.top),
+                PhysicalSide::Bottom => {
+                    Rect::new(page.left, page.bottom, page.right, page.bottom)
+                }
+                PhysicalSide::Left => {
+                    Rect::new(page.left, page.top, page.left, page.bottom)
+                }
+                PhysicalSide::Right => {
+                    Rect::new(page.right, page.top, page.right, page.bottom)
+                }
+            }
+        });
+        let band = bands
+            .entry((root_id, side))
+            .and_modify(|existing: &mut Rect| {
+                existing.left = existing.left.max(band.left);
+                existing.top = existing.top.max(band.top);
+                existing.right = existing.right.min(band.right);
+                existing.bottom = existing.bottom.min(band.bottom);
+            })
+            .or_insert(band);
+        placements.insert(anchor.node_id, (side, *band));
     }
 
     let mut pending = Vec::with_capacity(anchors.len());
