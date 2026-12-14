@@ -553,7 +553,10 @@ fn build_fragment_in(
                 {
                     token.child_index as usize
                 }
-                _ => table.rows.len(),
+                // No token: every cell belongs to this fragment. `table.rows` can be empty for
+                // a table built from display: table-cell boxes (a table-cell span in a
+                // display: table div), whose cells still have row indices.
+                _ => usize::MAX,
             };
             // The table's rows stack along the flow's block axis: physical y for a horizontal
             // writing mode and physical x for a vertical one. The tokens carry the logical
