@@ -3108,6 +3108,37 @@ impl BaseDocument {
         find_text_in_fragment(self, tree.page(0)?, area, area_x, x, y)
     }
 
+    /// The innermost atomic box of a note at a document point.
+    fn note_atomic_box_in(&self, id: NodeId, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        let node = self.get_node(id)?;
+        for &child in &node.children {
+            if let Some(hit) = self.note_atomic_box_in(child, x, y) {
+                return Some(hit);
+            }
+        }
+        let child_node = &self.nodes[id];
+        // Text nodes have no layout box of their own.
+        if child_node.element_data().is_none()
+            || child_node.taffy_display() == taffy::Display::None
+            || id == self.root_element().id
+        {
+            return None;
+        }
+        let layout = *child_node.unrounded_layout();
+        if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
+            return None;
+        }
+        let position = child_node.absolute_position(0.0, 0.0);
+        if x < position.x
+            || y < position.y
+            || x > position.x + layout.size.width
+            || y > position.y + layout.size.height
+        {
+            return None;
+        }
+        Some((id, 0))
+    }
+
     /// A note's text position at a document point, for an inline root whose inline or
     /// interline notes are separate Parley layouts from the body text.
     fn screen_note_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
@@ -3127,6 +3158,24 @@ impl BaseDocument {
             let origin_x = position.x + layout.border.left + layout.padding.left;
             let origin_y = position.y + layout.border.top + layout.padding.top;
             let local = (x - origin_x, y - origin_y);
+            // An atomic box inside a note (an inline-block badge) is an element child of the
+            // note. The note's own pass places it, so its absolute box is where it is painted.
+            let note_ids = text
+                .inline_notes
+                .iter()
+                .map(|source| source.node_id)
+                .chain(
+                    text.interline
+                        .iter()
+                        .flat_map(|stream| stream.sources.iter())
+                        .filter(|source| source.active)
+                        .map(|source| source.node_id),
+                );
+            for note_id in note_ids {
+                if let Some(hit) = self.note_atomic_box_in(note_id, x, y) {
+                    return Some(hit);
+                }
+            }
             if let Some(hit) = text.note_text_position_at_point(local.0, local.1, 0..text.layout.len()) {
                 return Some(hit);
             }

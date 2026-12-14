@@ -637,16 +637,20 @@ impl TextLayout {
                 else {
                     continue;
                 };
+                let Some(source) = self.inline_notes.get(fragment.source_index) else {
+                    continue;
+                };
+                // The composition advances one em, but its contents keep their natural width
+                // and may overflow it (an inline-block badge, a long run); a pointer on that
+                // overflow is on the note too.
+                let hit_width = inline_box.width.max(source.layout.width());
                 if note_x < inline_box.x
-                    || note_x > inline_box.x + inline_box.width
+                    || note_x > inline_box.x + hit_width
                     || note_y < inline_box.y
                     || note_y > inline_box.y + inline_box.height
                 {
                     continue;
                 }
-                let Some(source) = self.inline_notes.get(fragment.source_index) else {
-                    continue;
-                };
                 let Some(segment) = source.segments.get(fragment.segment_index) else {
                     continue;
                 };
@@ -662,6 +666,22 @@ impl TextLayout {
                     note_y,
                 ) {
                     return Some((source.node_id, offset));
+                }
+                // An atomic box inside the composition (an inline-block badge) is an inline
+                // box of the note's own row, not a glyph run: answer with the element box.
+                if !source.layout.is_rtl() {
+                    let target = note_x - (inline_box.x + fragment.inline_start_edge);
+                    for item in source_line.items() {
+                        let PositionedLayoutItem::InlineBox(box_item) = item else {
+                            continue;
+                        };
+                        if box_item.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        if target >= box_item.x && target < box_item.x + box_item.width {
+                            return Some((NodeId::from_u64(box_item.id), 0));
+                        }
+                    }
                 }
             }
         }
