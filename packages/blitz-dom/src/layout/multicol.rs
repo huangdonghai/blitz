@@ -732,9 +732,14 @@ impl LayoutPassState<'_> {
         // column is laid out on its own, resuming from the previous column's break token, and
         // the fragment tree places the layouts each pass committed. A container that spans its
         // columns, or a vertical flow, still cuts one continuous flow into bands.
-        let real_fragmentainer = inputs.fragmentainer.is_some_and(|fragmentainer| {
-            fragmentainer.block_size <= fragmentainer.full_block_size + 0.5
-        });
+        let screen_columns = self.fragmentation_v2_screen
+            && self.fragmentation_v2_screen_columns
+            && inputs.run_mode == RunMode::PerformLayout
+            && inputs.fragmentainer.is_none();
+        let real_fragmentainer = screen_columns
+            || inputs.fragmentainer.is_some_and(|fragmentainer| {
+                fragmentainer.block_size <= fragmentainer.full_block_size + 0.5
+            });
         // A nested container that still cuts one continuous flow into bands cannot hand its
         // rows to us as fragmentainers, so a parent that fragments column by column would
         // lose them (a band-based container reports all of its rows' height and no token).
@@ -747,6 +752,11 @@ impl LayoutPassState<'_> {
         if per_column {
             let depth = height.max(1.0);
             let page_index = inputs.fragmentainer.map_or(0, |fragmentainer| fragmentainer.index);
+            let max_columns = if screen_columns {
+                bands.len().max(columns.count).saturating_add(2)
+            } else {
+                columns.count
+            };
             let (column_layout, content_end, outgoing) = self.lay_out_column_fragments(
                 dom_id,
                 node_id,
@@ -758,6 +768,7 @@ impl LayoutPassState<'_> {
                 insets,
                 depth,
                 page_index,
+                max_columns,
             );
             // A `Column` token this container produced itself only moved the container whole
             // into the next parent column; the flow has not started yet.
@@ -766,8 +777,7 @@ impl LayoutPassState<'_> {
             });
             let last = outgoing.is_none();
             let row_depth = if last {
-                // The last fragment is as deep as the content that reached it.
-                definite.unwrap_or(content_end)
+                definite.unwrap_or(if screen_columns { height } else { content_end })
             } else if column_context {
                 // Inside a parent column, each row of columns claims one whole parent column.
                 band_stride.unwrap_or(depth)
@@ -885,6 +895,7 @@ impl LayoutPassState<'_> {
         insets: Rect<f32>,
         depth: f32,
         page_index: u32,
+        max_columns: usize,
     ) -> (ColumnLayout, f32, Option<BreakToken>) {
         let count = columns.count.max(1);
         let stride = columns.width + columns.gap;
@@ -899,7 +910,7 @@ impl LayoutPassState<'_> {
             !(token.kind == BreakTokenKind::Column && token.node == node_taffy)
         });
         let mut content_end: f32 = 0.0;
-        for index in 0..count {
+        for index in 0..max_columns {
             let fragmentainer = Fragmentainer {
                 // The page the container is being laid out for; a fragment's `fragmentainer`
                 // is the page index, not the index of the column inside it.

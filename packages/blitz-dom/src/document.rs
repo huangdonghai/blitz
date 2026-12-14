@@ -279,6 +279,9 @@ pub struct BaseDocument {
     pub(crate) fragmentation_v2: bool,
     /// Whether a screen document builds a fragment tree and paints from it (Phase 4).
     pub(crate) fragmentation_v2_screen: bool,
+    /// Whether a screen document's multi-column containers are laid out one column at a
+    /// time, from saved column snapshots, rather than cut into bands.
+    pub(crate) fragmentation_v2_screen_columns: bool,
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
@@ -526,6 +529,7 @@ impl BaseDocument {
             round_layout: config.round_layout,
             fragmentation_v2: config.fragmentation_v2,
             fragmentation_v2_screen: config.fragmentation_v2_screen,
+            fragmentation_v2_screen_columns: config.fragmentation_v2_screen_columns,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -2536,6 +2540,20 @@ impl BaseDocument {
             return;
         }
         self.fragmentation_v2_screen = enabled;
+        self.mark_all_damaged();
+    }
+
+    /// Whether a screen document lays its multi-column containers out one column at a time.
+    pub fn fragmentation_v2_screen_columns(&self) -> bool {
+        self.fragmentation_v2_screen_columns
+    }
+
+    /// Enable or disable per-column layout for screen multi-column containers.
+    pub fn set_fragmentation_v2_screen_columns(&mut self, enabled: bool) {
+        if self.fragmentation_v2_screen_columns == enabled {
+            return;
+        }
+        self.fragmentation_v2_screen_columns = enabled;
         self.mark_all_damaged();
     }
 

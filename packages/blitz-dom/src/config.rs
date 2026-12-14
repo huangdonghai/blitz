@@ -85,6 +85,14 @@ pub struct DocumentConfig {
     /// brought up to the v1 screen painter's output: screen pairs in the conformance corpus
     /// have to match v1 before the old path can be removed.
     pub fragmentation_v2_screen: bool,
+    /// Whether a screen document's multi-column containers are laid out one column at a
+    /// time, from saved column snapshots, instead of cutting one continuous flow into bands.
+    ///
+    /// The print path has laid columns out this way since Phase E; the screen path needs the
+    /// fragment painter to understand sliced tables and fragmented flex containers before it
+    /// can be the default, so it stays behind its own switch. Requires
+    /// [`Self::fragmentation_v2_screen`].
+    pub fragmentation_v2_screen_columns: bool,
 }
 
 impl Default for DocumentConfig {
@@ -106,6 +114,7 @@ impl Default for DocumentConfig {
             subdocument_depth: 0,
             fragmentation_v2: false,
             fragmentation_v2_screen: false,
+            fragmentation_v2_screen_columns: false,
         }
     }
 }

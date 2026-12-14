@@ -75,6 +75,7 @@ impl BaseDocument {
             subdocument_depth: self.subdocument_depth + 1,
             fragmentation_v2: self.fragmentation_v2,
             fragmentation_v2_screen: self.fragmentation_v2_screen,
+            fragmentation_v2_screen_columns: self.fragmentation_v2_screen_columns,
         }
     }
 
