@@ -3099,32 +3099,63 @@ impl BaseDocument {
         if let Some(hit) = self.margin_note_position(None, x, y) {
             return Some(hit);
         }
-        // An inline or interline note is painted outside the body's fragments (in its slot or
-        // the margin), and the body fragment under the same point covers the slot; the note's
-        // own layout answers first, as it is painted over it.
-        let note_hit = {
-            let mut scrollbar = None;
-            self.root_element()
-                .hit_inner(x, y, scale, &mut scrollbar)
-                .and_then(|point| {
-                    let hit_node = self.get_node(point.node_id)?;
-                    let inline_root = hit_node.inline_root_ancestor()?;
-                    let is_note = inline_root.primary_styles().is_some_and(|styles| {
-                        !matches!(
-                            styles.clone__hutu_note_placement(),
-                            crate::stylo_to_parley::stylo::HutuNotePlacement::None
-                        )
-                    });
-                    is_note
-                        .then(|| inline_root.text_offset_at_point(point.x, point.y))
-                        .flatten()
-                        .map(|offset| (inline_root.id, offset))
-                })
-        };
-        if let Some(hit) = note_hit {
+        // An inline or interline note lives in its inline root's note layouts, which the
+        // fragment walk cannot see, and the body fragment under the same point covers the
+        // slot. The notes answer first, as they are painted over the body.
+        if let Some(hit) = self.screen_note_text_position(x, y) {
             return Some(hit);
         }
         find_text_in_fragment(self, tree.page(0)?, area, area_x, x, y)
+    }
+
+    /// A note's text position at a document point, for an inline root whose inline or
+    /// interline notes are separate Parley layouts from the body text.
+    fn screen_note_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
+        for (_, node) in self.nodes.iter() {
+            let Some(text) = node
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+            else {
+                continue;
+            };
+            if text.interline.is_none() && text.inline_notes.is_empty() {
+                continue;
+            }
+            let position = node.absolute_position(0.0, 0.0);
+            let layout = node.final_layout();
+            // `note_text_position_at_point` measures from the root's content box.
+            let origin_x = position.x + layout.border.left + layout.padding.left;
+            let origin_y = position.y + layout.border.top + layout.padding.top;
+            let local = (x - origin_x, y - origin_y);
+            if let Some(hit) = text.note_text_position_at_point(local.0, local.1, 0..text.layout.len()) {
+                return Some(hit);
+            }
+            // An atomic box inside an interline note is an inline box of the shared note
+            // stream, not a glyph run; its element box is what the pointer lands on.
+            if let Some(stream) = text.interline.as_ref() {
+                let (layout_x, layout_y) = text.layout_point(local.0, local.1);
+                let scale = text.layout.scale();
+                let (note_x, note_y) = (layout_x * scale, layout_y * scale);
+                for line in stream.layout.lines() {
+                    let metrics = line.metrics();
+                    if note_y < metrics.block_min_coord || note_y >= metrics.block_max_coord {
+                        continue;
+                    }
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                            continue;
+                        };
+                        if inline_box.kind != parley::InlineBoxKind::InFlow {
+                            continue;
+                        }
+                        if note_x >= inline_box.x && note_x < inline_box.x + inline_box.width {
+                            return Some((NodeId::from_u64(inline_box.id), 0));
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Hit test the margin notes paginated onto `page`.
@@ -3300,7 +3331,15 @@ impl BaseDocument {
                 let Some(node) = self.get_node(id) else {
                     continue;
                 };
-                let layout = node.final_layout();
+                // A paged note's boxes were rounded like the rest of the page; a screen note
+                // is placed by its own pass after the screen layout was rounded, so its boxes
+                // live in `unrounded_layout` and the committed layout is still zero.
+                let committed = *node.final_layout();
+                let layout = if committed.size.width > 0.0 || committed.size.height > 0.0 {
+                    committed
+                } else {
+                    *node.unrounded_layout()
+                };
                 let left = origin_x + layout.location.x + shift_x;
                 let top = origin_y + layout.location.y + shift_y;
                 let right = left + layout.size.width;
