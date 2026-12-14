@@ -3028,7 +3028,7 @@ impl BaseDocument {
             return None;
         }
 
-        find_text_in_fragment(self, tree.page(page)?, area, 0.0, x, y)
+        find_text_in_fragment(self, tree.page(page)?, x, y)
     }
 
     /// Find a text position at a document-space point in a screen document's single page.
@@ -3060,7 +3060,7 @@ impl BaseDocument {
         if let Some(hit) = self.screen_note_text_position(x, y) {
             return Some(hit);
         }
-        find_text_in_fragment(self, tree.page(0)?, area, area_x, x, y)
+        find_text_in_fragment(self, tree.page(0)?, x, y)
     }
 
     /// The innermost atomic box of a note at a document point.
@@ -3979,8 +3979,6 @@ impl BoundingRect {
 fn find_text_in_fragment(
     doc: &BaseDocument,
     fragment: &crate::Fragment,
-    area: taffy::Size<f32>,
-    area_x: f32,
     x: f32,
     y: f32,
 ) -> Option<(NodeId, usize)> {
@@ -4003,8 +4001,9 @@ fn find_text_in_fragment(
                     .and_then(|element| element.inline_layout_data.as_ref())
                 {
                     // A screen document's fragments were built from the rounded final
-                    // layouts; read the same space for the content edge.
-                    let layout = if doc.page_box.is_none() {
+                    // layouts; vertical fragments are physicalised, so read the same space
+                    // for the content edge as the painter.
+                    let layout = if doc.page_box.is_none() || text.vertical_text.is_some() {
                         *node.final_layout()
                     } else {
                         *node.unrounded_layout()
@@ -4030,11 +4029,16 @@ fn find_text_in_fragment(
                     let (point_x, point_y) = match text.vertical_text {
                         Some(vertical) => {
                             let local_x = x - content_x;
-                            // A `vertical-rl` page shows a slice of the block
-                            // axis right-aligned to the page area, so the depth
-                            // left of the root's content edge is the page
-                            // area's, not the layout's inline extent.
-                            let content_width = (area.width - (content_x - area_x)).max(0.0);
+                            // The fragment owns the slice of the block axis that printed on
+                            // this page; measuring it against the page's right edge would
+                            // put points on every fragment that is not right-aligned there
+                            // several columns to the block-end.
+                            let content_width = (fragment.size.width
+                                - layout.border.left
+                                - layout.border.right
+                                - layout.padding.left
+                                - layout.padding.right)
+                                .max(0.0);
                             if vertical.block_axis_starts_at_right {
                                 (
                                     vertical.block_extent - first_top - content_width + local_x,
@@ -4070,7 +4074,7 @@ fn find_text_in_fragment(
         }
     }
     for child in &fragment.children {
-        if let Some(hit) = find_text_in_fragment(doc, child, area, area_x, x, y) {
+        if let Some(hit) = find_text_in_fragment(doc, child, x, y) {
             return Some(hit);
         }
     }
