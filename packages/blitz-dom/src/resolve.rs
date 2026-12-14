@@ -518,11 +518,71 @@ impl BaseDocument {
                 std::env::var_os("CUOTUO_FRAGMENTATION_V2_VERTICAL").is_some();
             #[cfg(feature = "writing-mode")]
             let allow_v2 = {
-                let fallbacks = self.has_v2_fallbacks(vertical);
-                if vertical {
-                    force_vertical || !fallbacks
+                if self.page_box.is_some() {
+                    let fallbacks = self.has_v2_fallbacks(vertical);
+                    if vertical {
+                        force_vertical || !fallbacks
+                    } else {
+                        !fallbacks
+                    }
+                } else if vertical {
+                    force_vertical || !self.has_v2_fallbacks(vertical)
                 } else {
-                    !fallbacks
+                    // A screen document's own flow is horizontal. A table or a float in an
+                    // orthogonal flow is laid out physically by the table and float layouts,
+                    // and the screen fragment tree reads the same layouts the v1 painter does,
+                    // so it does not force the whole document back to v1. Other orthogonal
+                    // flows (a vertical-rl block or multicol) keep the v1 path.
+                    let root_id = self.root_element().id;
+                    let mut fallback = false;
+                    for (id, node) in self.tree().iter() {
+                        let non_rendered = node.element_data().is_some_and(|element| {
+                            matches!(
+                                &*element.name.local,
+                                "style" | "head" | "script" | "meta" | "link" | "title"
+                                    | "base" | "template" | "noscript"
+                            )
+                        });
+                        if id == root_id
+                            || non_rendered
+                            || node.taffy_display() == taffy::Display::None
+                        {
+                            continue;
+                        }
+                        // A table's inner boxes (row groups, rows, cells) inherit its
+                        // orthogonal writing mode; they are part of the table fragment, not a
+                        // vertical flow of their own.
+                        let inside_table = {
+                            let mut current = node.parent;
+                            let mut found = false;
+                            while let Some(parent) = current {
+                                let Some(parent) = self.get_node(parent) else {
+                                    break;
+                                };
+                                if parent.flags.is_table_root()
+                                    && parent.writing_mode().is_vertical()
+                                {
+                                    found = true;
+                                    break;
+                                }
+                                current = parent.parent;
+                            }
+                            found
+                        };
+                        let allowed = node.flags.is_table_root()
+                            || inside_table
+                            || node
+                                .primary_styles()
+                                .is_some_and(|styles| styles.clone_float().is_floating());
+                        if node.element_data().is_some()
+                            && node.writing_mode().is_vertical() != vertical
+                            && !allowed
+                        {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                    !fallback
                 }
             };
             #[cfg(not(feature = "writing-mode"))]
