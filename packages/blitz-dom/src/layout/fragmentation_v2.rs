@@ -610,7 +610,7 @@ fn build_fragment_in(
                         continue;
                     }
                     let child_layout = layout_of(cell.node_id);
-                    if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                    if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
                         continue;
                     }
                     let child_offset = if vertical {
@@ -649,7 +649,7 @@ fn build_fragment_in(
                     continue;
                 }
                 let child_layout = layout_of(cell.node_id);
-                if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
                     continue;
                 }
                 let child_offset = if vertical {
