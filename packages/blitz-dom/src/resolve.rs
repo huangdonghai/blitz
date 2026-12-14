@@ -488,7 +488,7 @@ impl BaseDocument {
         // matches the v1 screen painter). Vertical flows now carry the logical block axis;
         // containers whose v2 branches still assume a horizontal axis take the v1 path for the
         // whole document.
-        if self.fragmentation_v2 && (self.page_box.is_some() || self.fragmentation_v2_screen) {
+        if self.fragmentation_v2 {
             #[cfg(feature = "writing-mode")]
             let vertical = {
                 // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root

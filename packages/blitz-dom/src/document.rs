@@ -277,8 +277,6 @@ pub struct BaseDocument {
     /// Whether layout fills fragmentainers and produces a fragment tree (v2), rather than
     /// laying the flow out once and cutting it afterwards (v1).
     pub(crate) fragmentation_v2: bool,
-    /// Whether a screen document builds a fragment tree and paints from it (Phase 4).
-    pub(crate) fragmentation_v2_screen: bool,
     /// Whether a screen document's multi-column containers are laid out one column at a
     /// time, from saved column snapshots, rather than cut into bands.
     pub(crate) fragmentation_v2_screen_columns: bool,
@@ -528,7 +526,6 @@ impl BaseDocument {
             incremental_layout: config.incremental.unwrap_or(true),
             round_layout: config.round_layout,
             fragmentation_v2: config.fragmentation_v2,
-            fragmentation_v2_screen: config.fragmentation_v2_screen,
             fragmentation_v2_screen_columns: config.fragmentation_v2_screen_columns,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
@@ -2526,20 +2523,6 @@ impl BaseDocument {
             return;
         }
         self.fragmentation_v2 = enabled;
-        self.mark_all_damaged();
-    }
-
-    /// Whether a screen document builds a fragment tree and paints from it (Phase 4).
-    pub fn fragmentation_v2_screen(&self) -> bool {
-        self.fragmentation_v2_screen
-    }
-
-    /// Enable or disable the screen fragment tree. Requires [`Self::fragmentation_v2`].
-    pub fn set_fragmentation_v2_screen(&mut self, enabled: bool) {
-        if self.fragmentation_v2_screen == enabled {
-            return;
-        }
-        self.fragmentation_v2_screen = enabled;
         self.mark_all_damaged();
     }
 

@@ -732,8 +732,7 @@ impl LayoutPassState<'_> {
         // column is laid out on its own, resuming from the previous column's break token, and
         // the fragment tree places the layouts each pass committed. A container that spans its
         // columns, or a vertical flow, still cuts one continuous flow into bands.
-        let screen_columns = self.fragmentation_v2_screen
-            && self.fragmentation_v2_screen_columns
+        let screen_columns = self.fragmentation_v2_screen_columns
             && inputs.run_mode == RunMode::PerformLayout
             && inputs.fragmentainer.is_none();
         let real_fragmentainer = screen_columns
