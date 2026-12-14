@@ -483,7 +483,10 @@ fn build_fragment_in(
                     continue;
                 }
                 let child_layout = layout_of(child_id);
-                if child_layout.size.width <= 0.0 || child_layout.size.height <= 0.0 {
+                // An atomic box with no inline size can still paint: an inline-grid sized by an
+                // auto column from a stretched grandchild reports width 0 while its content
+                // overflows the line. Only a box with no extent at all has nothing to draw.
+                if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
                     continue;
                 }
                 // A printed page's line painter draws an atomic box that fits the page itself;
