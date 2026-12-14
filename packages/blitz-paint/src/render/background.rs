@@ -505,7 +505,11 @@ fn draw_page_image_layer(
 }
 
 impl ElementCx<'_, '_> {
-    pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+    pub(super) fn draw_background(
+        &self,
+        scene: &mut impl PaintScene,
+        fragment: Option<&blitz_dom::Fragment>,
+    ) {
         // Table captions are painted once by the table, in grid order. Their
         // own box can be taller than the table fragment and would otherwise
         // paint a later caption over the current fragment's rows.
@@ -524,7 +528,15 @@ impl ElementCx<'_, '_> {
         {
             return;
         }
-        if let Some(grid) = self.table_grid_cx() {
+        // A table fragment that holds one slice of a column-sliced table paints its own
+        // border box: the grid box describes the whole table, which belongs to other
+        // fragments. A whole fragment (and a band-sliced one, whose fragment is still the
+        // whole table) keeps the grid box.
+        let sliced = fragment
+            .is_some_and(|fragment| !(fragment.flags.is_first && fragment.flags.is_last));
+        if !sliced
+            && let Some(grid) = self.table_grid_cx()
+        {
             return grid.draw_background_box(scene);
         }
         self.draw_background_box(scene);
@@ -653,12 +665,45 @@ impl ElementCx<'_, '_> {
     /// painted cell by cell. A cell clips the background of each track it
     /// belongs to, while the track's own box positions the gradient so its
     /// phase stays continuous across the cells.
-    pub(super) fn draw_table_row_backgrounds(&self, scene: &mut impl PaintScene) {
+    pub(super) fn draw_table_row_backgrounds(
+        &self,
+        scene: &mut impl PaintScene,
+        fragment: Option<&blitz_dom::Fragment>,
+    ) {
         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
             return;
         };
 
+        // A column-sliced table fragment holds only its own cells; the node layouts belong
+        // to the last column pass. The track rects therefore come from the cell fragments
+        // this fragment actually holds.
+        let fragment_cells: HashMap<NodeId, Rect> = fragment
+            .map(|fragment| {
+                fragment
+                    .children
+                    .iter()
+                    .map(|child| {
+                        (
+                            child.node,
+                            Rect::new(
+                                child.offset.x as f64,
+                                child.offset.y as f64,
+                                (child.offset.x + child.size.width) as f64,
+                                (child.offset.y + child.size.height) as f64,
+                            ),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Only a sliced fragment needs its own cells; a whole table's fragments carry the
+        // same geometry as its committed layout.
+        let sliced = fragment
+            .is_some_and(|fragment| !(fragment.flags.is_first && fragment.flags.is_last));
         let cell_rect = |cell_id: NodeId| -> Option<Rect> {
+            if sliced {
+                return fragment_cells.get(&cell_id).copied();
+            }
             let layout = self.context.dom.get_node(cell_id)?.final_layout();
             Some(Rect::new(
                 layout.location.x as f64,
@@ -831,13 +876,17 @@ impl ElementCx<'_, '_> {
         let table_layout = *self.node.final_layout();
         let writing_mode = self.node.writing_mode();
         let vertical = writing_mode.is_vertical();
-        let table_bounds = Rect::new(
-            0.0,
-            0.0,
-            table_layout.size.width as f64,
-            table_layout.size.height as f64,
-        )
-        .scale_from_origin(self.scale);
+        // A per-column table fragment holds one slice of the table: its grid rows and captions
+        // are laid out in the pass that committed this column, not in the node's last layout.
+        let (table_width, table_height) = fragment.map_or(
+            (
+                table_layout.size.width as f64,
+                table_layout.size.height as f64,
+            ),
+            |fragment| (fragment.size.width as f64, fragment.size.height as f64),
+        );
+        let table_bounds = Rect::new(0.0, 0.0, table_width, table_height)
+            .scale_from_origin(self.scale);
         for (index, row) in table.rows.iter().enumerate() {
             let caption = caption_rows.contains(&(index as u16));
             if row.synthetic
@@ -849,30 +898,71 @@ impl ElementCx<'_, '_> {
             let Some(track) = grid.rows.positions.get(index) else {
                 continue;
             };
+            // A caption belongs to the fragment slice its child fragment is in; the other
+            // slices hold no part of it, and the live caption layout belongs to the last pass.
+            let caption_child = fragment
+                .and_then(|fragment| fragment.children.iter().find(|child| child.node == row.node_id));
+            if fragment.is_some() && caption && caption_child.is_none() {
+                continue;
+            }
+            // A sliced fragment paints only the rows it holds; a synthetic row without a
+            // cell here belongs to another column's slice.
+            if sliced && !caption {
+                continue;
+            }
             let block_range = caption.then(|| {
-                self.context
-                    .dom
-                    .get_node(row.node_id)
-                    .map(|node| {
-                        caption_block_range(
-                            node.final_layout(),
-                            &table_layout,
-                            vertical,
-                            writing_mode.is_vertical_lr(),
-                        )
+                if let (Some(fragment), Some(child)) = (fragment, caption_child) {
+                    let local = if vertical {
+                        (child.offset.x - fragment.offset.x) as f64
+                    } else {
+                        (child.offset.y - fragment.offset.y) as f64
+                    };
+                    Some(if vertical {
+                        let centre = local + child.size.width as f64 * 0.5;
+                        let at_start = if writing_mode.is_vertical_lr() {
+                            centre < table_width * 0.5
+                        } else {
+                            centre >= table_width * 0.5
+                        };
+                        if at_start {
+                            if writing_mode.is_vertical_lr() {
+                                (0.0, local + child.size.width as f64)
+                            } else {
+                                (local, table_width)
+                            }
+                        } else if writing_mode.is_vertical_lr() {
+                            (local, table_width)
+                        } else {
+                            (0.0, local + child.size.width as f64)
+                        }
+                    } else {
+                        let at_start = local < table_height * 0.5;
+                        if at_start {
+                            (0.0, local + child.size.height as f64)
+                        } else {
+                            (local, table_height)
+                        }
                     })
+                } else {
+                    self.context
+                        .dom
+                        .get_node(row.node_id)
+                        .map(|node| {
+                            caption_block_range(
+                                node.final_layout(),
+                                &table_layout,
+                                vertical,
+                                writing_mode.is_vertical_lr(),
+                            )
+                        })
+                }
             });
             let rect = if vertical {
-                let (x0, x1) =
-                    block_range
-                        .flatten()
-                        .unwrap_or((0.0, table_layout.size.width as f64));
+                let (x0, x1) = block_range.flatten().unwrap_or((0.0, table_width));
                 Rect::new(x0, track.start as f64, x1, track.end as f64)
             } else {
-                let (y0, y1) = block_range
-                    .flatten()
-                    .unwrap_or((track.start as f64, track.end as f64));
-                Rect::new(0.0, y0, table_layout.size.width as f64, y1)
+                let (y0, y1) = block_range.flatten().unwrap_or((track.start as f64, track.end as f64));
+                Rect::new(0.0, y0, table_width, y1)
             }
             .scale_from_origin(self.scale);
             for node_id in [row.group, Some(row.node_id)].into_iter().flatten() {
@@ -1096,6 +1186,101 @@ impl ElementCx<'_, '_> {
                 &current_color,
             );
             scene.pop_layer();
+        }
+    }
+
+    /// Caption bands painted from the table fragment's own caption children.
+    ///
+    /// A fragment tree that slices a table into columns holds only the captions its slice
+    /// contains, while the node's committed layout belongs to the last column pass. The band
+    /// therefore comes from each caption fragment's geometry inside this table fragment, not
+    /// from the live layouts. It paints the same band the v1 helper does — the caption's side
+    /// of the table, wide as the table — for the captions this fragment actually holds.
+    pub(super) fn draw_caption_bands_of(
+        &self,
+        scene: &mut impl PaintScene,
+        fragment: &blitz_dom::Fragment,
+    ) {
+        let SpecialElementData::TableRoot(table) = &self.element.special_data else {
+            return;
+        };
+        let captions: HashSet<NodeId> = table
+            .cells
+            .iter()
+            .filter(|cell| cell.caption)
+            .map(|cell| cell.node_id)
+            .collect();
+        if captions.is_empty() {
+            return;
+        }
+        let background = |node: &Node| -> Option<Color> {
+            let style = node.primary_styles()?;
+            let current = style.clone_color();
+            let color = style
+                .get_background()
+                .background_color
+                .resolve_to_absolute(&current)
+                .as_srgb_color();
+            (color != Color::TRANSPARENT).then_some(color)
+        };
+        let mut fallback = None;
+        let mut current = self.node.parent;
+        while let Some(id) = current {
+            let Some(node) = self.context.dom.get_node(id) else {
+                break;
+            };
+            if let Some(color) = background(node) {
+                fallback = Some(color);
+                break;
+            }
+            current = node.parent;
+        }
+        let fallback = fallback.unwrap_or(Color::WHITE);
+        let writing_mode = self.node.writing_mode();
+        let vertical = writing_mode.is_vertical();
+        for child in &fragment.children {
+            if !captions.contains(&child.node) {
+                continue;
+            }
+            let Some(node) = self.context.dom.get_node(child.node) else {
+                continue;
+            };
+            let color = background(node).unwrap_or(fallback);
+            let (start, end) = if vertical {
+                let local = (child.offset.x - fragment.offset.x) as f64;
+                let centre = local + child.size.width as f64 * 0.5;
+                let at_start = if writing_mode.is_vertical_lr() {
+                    centre < fragment.size.width as f64 * 0.5
+                } else {
+                    centre >= fragment.size.width as f64 * 0.5
+                };
+                if at_start {
+                    if writing_mode.is_vertical_lr() {
+                        (0.0, local + child.size.width as f64)
+                    } else {
+                        (local, fragment.size.width as f64)
+                    }
+                } else if writing_mode.is_vertical_lr() {
+                    (local, fragment.size.width as f64)
+                } else {
+                    (0.0, local + child.size.width as f64)
+                }
+            } else {
+                let local = (child.offset.y - fragment.offset.y) as f64;
+                let at_start = local < fragment.size.height as f64 * 0.5;
+                if at_start {
+                    (0.0, local + child.size.height as f64)
+                } else {
+                    (local, fragment.size.height as f64)
+                }
+            };
+            let rect = if vertical {
+                Rect::new(start, 0.0, end, fragment.size.height as f64)
+            } else {
+                Rect::new(0.0, start, fragment.size.width as f64, end)
+            }
+            .scale_from_origin(self.scale);
+            scene.fill(Fill::NonZero, self.transform, color, None, &rect);
         }
     }
 

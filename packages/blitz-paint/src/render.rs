@@ -778,12 +778,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     filter,
                     backdrop_filter,
                     |scene| {
-                        cx.draw_background(scene);
+                        cx.draw_background(scene, None);
                         cx.draw_table_caption_backgrounds(scene);
                         cx.draw_inset_box_shadow(scene);
-                        cx.draw_table_row_backgrounds(scene);
+                        cx.draw_table_row_backgrounds(scene, None);
                         cx.draw_table_borders(scene);
-                        cx.draw_border(scene);
+                        cx.draw_border(scene, None);
                         cx.stroke_devtools(scene);
 
                         // TODO: allow layers with opacity to be unclipped (overflow: visible)

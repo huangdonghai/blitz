@@ -488,8 +488,18 @@ fn sample_points_along_path(path: &BezPath, spacing: f64, count: usize) -> Vec<P
 
 impl ElementCx<'_, '_> {
     /// Draw all borders for a node
-    pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
-        if let Some(grid) = self.table_grid_cx() {
+    pub(crate) fn draw_border(
+        &self,
+        scene: &mut impl PaintScene,
+        fragment: Option<&blitz_dom::Fragment>,
+    ) {
+        // A column-sliced table fragment paints its own border box; the grid box belongs
+        // to the whole table, whose other slices are other fragments.
+        let sliced = fragment
+            .is_some_and(|fragment| !(fragment.flags.is_first && fragment.flags.is_last));
+        if !sliced
+            && let Some(grid) = self.table_grid_cx()
+        {
             return grid.draw_border_box(scene);
         }
         self.draw_border_box(scene);

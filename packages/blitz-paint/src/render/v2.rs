@@ -1011,15 +1011,17 @@ fn draw_box(
     } else {
         cx.maybe_push_css_mask_layer(scene)
     };
-    cx.draw_background(scene);
+    cx.draw_background(scene, Some(fragment));
     if screen {
         // Table parts and shadows that the v1 painter draws with the box's background group.
-        cx.draw_table_caption_backgrounds(scene);
+        // A per-column table fragment holds only some captions, so its bands come from the
+        // fragment's own caption children rather than the live layouts.
+        cx.draw_caption_bands_of(scene, fragment);
         cx.draw_inset_box_shadow(scene);
-        cx.draw_table_row_backgrounds(scene);
+        cx.draw_table_row_backgrounds(scene, Some(fragment));
         cx.draw_table_borders(scene);
     }
-    cx.draw_border(scene);
+    cx.draw_border(scene, Some(fragment));
     if let Some((width, colour)) = column_rules {
         let half = width / 2.0;
         for rule in &fragment.column_rules {
