@@ -593,7 +593,15 @@ impl LayoutPassState<'_> {
                             {
                                 output.size.height = height;
                                 output.consumed_block_size = height;
-                                output.break_token = token;
+                                // A cell's forced break-after propagates to the table's outer
+                                // edge: hand the parent a token that resumes after the table.
+                                output.break_token = token.or_else(|| {
+                                    crate::layout::table::forced_break_after(
+                                        self,
+                                        dom_node_id(node_id),
+                                        height,
+                                    )
+                                });
                                 self.nodes[dom_node_id(node_id)]
                                     .unrounded_layout_mut()
                                     .size

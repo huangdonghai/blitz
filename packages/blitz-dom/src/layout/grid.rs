@@ -34,6 +34,40 @@ pub(crate) fn grid_row_bands(
 }
 
 /// Cut a laid-out grid into the rows that fit one fragmentainer.
+/// Whether the subtree asks for a forced break at its start (or end).
+///
+/// A forced break on a grid item, or inside its content, propagates to the grid's outer
+/// edges, exactly as it does for a table cell: the grid moves to the next fragmentainer.
+fn subtree_has_forced_break(doc: &BaseDocument, node_id: crate::NodeId, before: bool) -> bool {
+    let node = &doc.nodes[node_id];
+    let forced = node.primary_styles().is_some_and(|styles| {
+        use style::values::computed::BreakBetween as StyleBreakBetween;
+        let value = if before {
+            styles.clone_break_before()
+        } else {
+            styles.clone_break_after()
+        };
+        matches!(
+            value,
+            StyleBreakBetween::Always
+                | StyleBreakBetween::Page
+                | StyleBreakBetween::Left
+                | StyleBreakBetween::Right
+                | StyleBreakBetween::Column
+                | StyleBreakBetween::Region
+        )
+    });
+    if forced {
+        return true;
+    }
+    let children = node.layout_children.borrow();
+    children.as_ref().is_some_and(|children| {
+        children
+            .iter()
+            .any(|&child| subtree_has_forced_break(doc, child, before))
+    })
+}
+
 pub(crate) fn fragment_grid(
     doc: &BaseDocument,
     container: crate::NodeId,
@@ -41,10 +75,34 @@ pub(crate) fn fragment_grid(
     fragmentainer: Fragmentainer,
     break_token: Option<BreakToken>,
 ) -> Option<(f32, Option<BreakToken>)> {
+    let container_taffy = crate::taffy_node_id(container);
+    // A forced break on an item moves the whole grid to the next fragmentainer: the grid
+    // cannot start before the item that asks for the break.
+    let grid_at_start = break_token.map_or(true, |token| token.child_index == 0);
+    if !fragmentainer.is_first
+        && grid_at_start
+        && doc.nodes[container]
+            .children
+            .iter()
+            .any(|&child| subtree_has_forced_break(doc, child, true))
+    {
+        return Some((
+            0.0,
+            Some(BreakToken {
+                kind: BreakTokenKind::Grid,
+                node: container_taffy,
+                child_index: 0,
+                line_index: 0,
+                text_offset: 0,
+                consumed_block_size: 0.0,
+                forced_break: BreakBetween::Page,
+                page_name: None,
+            }),
+        ));
+    }
     if full_height <= fragmentainer.block_size + 0.5 {
         return None;
     }
-    let container_taffy = crate::taffy_node_id(container);
     let rows = match grid_row_bands(doc, container) {
         Some(rows) if !rows.is_empty() => rows,
         _ => {

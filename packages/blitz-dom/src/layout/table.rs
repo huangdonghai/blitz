@@ -1345,6 +1345,94 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
 /// Returns the fragment's border-box height and, when rows remain, the token the next
 /// fragmentainer resumes at. `None` means the table fits this fragmentainer whole, or that the
 /// table uses a shape this slice cannot cut (captions, rowspans, empty rows).
+/// Whether the subtree asks for a forced break at its start (or end).
+///
+/// A forced break on a table cell, or inside its content, propagates to the table's outer
+/// edges: the table moves to the next fragmentainer (or ends there) as a whole.
+fn subtree_has_forced_break(doc: &BaseDocument, node_id: crate::NodeId, before: bool) -> bool {
+    let node = &doc.nodes[node_id];
+    let forced = node.primary_styles().is_some_and(|styles| {
+        use style::values::computed::BreakBetween as StyleBreakBetween;
+        let value = if before {
+            styles.clone_break_before()
+        } else {
+            styles.clone_break_after()
+        };
+        matches!(
+            value,
+            StyleBreakBetween::Always
+                | StyleBreakBetween::Page
+                | StyleBreakBetween::Left
+                | StyleBreakBetween::Right
+                | StyleBreakBetween::Column
+                | StyleBreakBetween::Region
+        )
+    });
+    if forced {
+        return true;
+    }
+    let children = node.layout_children.borrow();
+    children
+        .as_ref()
+        .is_some_and(|children| children.iter().any(|&child| subtree_has_forced_break(doc, child, before)))
+}
+
+/// A token that ends the parent block after the table, when a cell forces a break after it.
+///
+/// A forced break after a table cell (or inside its content) propagates to the table's outer
+/// edge. The block algorithm already breaks after an item whose own `break-after` is forced;
+/// this token does the same for a break that lives on a cell, resuming the parent's flow at
+/// the child after the table. It is only produced when the table did not itself continue and
+/// another in-flow sibling follows: a trailing forced break asks for no page of its own.
+pub(crate) fn forced_break_after(
+    doc: &BaseDocument,
+    table_node: NodeId,
+    height: f32,
+) -> Option<taffy::BreakToken> {
+    let crate::node::SpecialElementData::TableRoot(table) =
+        &doc.nodes[table_node].element_data()?.special_data
+    else {
+        return None;
+    };
+    let forced_after = table
+        .cells
+        .iter()
+        .any(|cell| subtree_has_forced_break(doc, cell.node_id, false))
+        || table
+            .rows
+            .iter()
+            .any(|row| subtree_has_forced_break(doc, row.node_id, false));
+    if !forced_after {
+        return None;
+    }
+    let parent = doc.nodes[table_node].parent?;
+    let parent_taffy = crate::taffy_node_id(parent);
+    let children = doc.nodes[parent].layout_children.borrow();
+    let children = children.as_ref()?;
+    let index = children.iter().position(|&child| child == table_node)?;
+    let has_following_content = children[index + 1..].iter().any(|&child| {
+        let node = &doc.nodes[child];
+        node.taffy_display() != taffy::Display::None && !node.is_out_of_flow()
+    });
+    if !has_following_content {
+        return None;
+    }
+    let table_layout = doc.nodes[table_node].unrounded_layout();
+    let parent_layout = doc.nodes[parent].unrounded_layout();
+    let inset = parent_layout.border.top + parent_layout.padding.top;
+    let bottom = table_layout.location.y + height;
+    Some(taffy::BreakToken {
+        kind: taffy::BreakTokenKind::Block,
+        node: parent_taffy,
+        child_index: (index + 1) as u32,
+        line_index: 0,
+        text_offset: 0,
+        consumed_block_size: (bottom - inset).max(0.0),
+        forced_break: taffy::BreakBetween::Page,
+        page_name: None,
+    })
+}
+
 pub(crate) fn fragment_table(
     doc: &BaseDocument,
     table: &TableContext,
@@ -1370,6 +1458,28 @@ pub(crate) fn fragment_table(
         return None;
     }
     if row_count == 0 {
+        // A table built from display: table-cell boxes has cells but no row wrappers. A
+        // forced break on one of them still propagates to the table's outer edge: the whole
+        // table moves to the next fragmentainer when content precedes it here.
+        let cell_forced_before = table
+            .cells
+            .iter()
+            .any(|cell| subtree_has_forced_break(doc, cell.node_id, true));
+        if !fragmentainer.is_first && cell_forced_before {
+            return Some((
+                0.0,
+                Some(taffy::BreakToken {
+                    kind: taffy::BreakTokenKind::Table,
+                    node: table_taffy,
+                    child_index: 0,
+                    line_index: 0,
+                    text_offset: 0,
+                    consumed_block_size: 0.0,
+                    forced_break: taffy::BreakBetween::Page,
+                    page_name: None,
+                }),
+            ));
+        }
         // A table with no rows is a single box. A box taller than the fragmentainer still
         // has to show its depth on every fragment: slice it at the fragmentainer's depth and
         // resume from the consumed size, the way a box with no fragmentable content of its
@@ -1447,7 +1557,7 @@ pub(crate) fn fragment_table(
         })
     };
     let first_row_forced = start_row == 0
-        && table.rows.first().is_some_and(|row| {
+        && (table.rows.first().is_some_and(|row| {
             doc.nodes[row.node_id].primary_styles().is_some_and(|styles| {
                 matches!(
                     styles.clone_break_before(),
@@ -1459,7 +1569,10 @@ pub(crate) fn fragment_table(
                         | style::values::computed::BreakBetween::Region
                 )
             })
-        });
+        }) || table
+            .cells
+            .iter()
+            .any(|cell| subtree_has_forced_break(doc, cell.node_id, true)));
     let first_group = table.rows.first().and_then(|row| row.group);
     let mut first_group_last = 0usize;
     while first_group.is_some()
@@ -1552,6 +1665,12 @@ pub(crate) fn fragment_table(
                     | style::values::computed::BreakBetween::Region
             )
         });
+        let forced = forced
+            || table
+                .cells
+                .iter()
+                .filter(|cell| cell.row as usize == row)
+                .any(|cell| subtree_has_forced_break(doc, cell.node_id, true));
         if forced {
             let cut = row_top[row];
             let height = header_height + cut - row_top[start_row];
