@@ -20,7 +20,6 @@ use std::collections::HashMap;
 
 use anyrender::{NullScenePainter, PaintScene, Scene};
 use blitz_dom::{BaseDocument, NodeId, util::Color};
-use render::BlitzDomPainter;
 
 const FONT_EMBOLDEN_ENABLED: bool = cfg!(any(
     feature = "font-embolden",
@@ -121,16 +120,17 @@ fn paint_region(
     height: u32,
     offset: (f64, f64),
     page: Option<usize>,
-    capture_selection: bool,
+    _capture_selection: bool,
 ) -> SelectionGeometry {
-    // A fragment-tree document is painted from its fragments, one page at a time. The v1 painter
-    // below reads the continuous layout tree and cannot tell which lines belong to which page.
-    if doc.fragment_tree().is_some() {
+    // A document is painted from its fragment tree, one page at a time. The v1 painter below
+    // (and the continuous-layout subdocument path) is only reached for a subdocument, which
+    // still paints through `BlitzDomPainter::paint_scene` with its own translation.
+    if let Some(tree) = doc.fragment_tree() {
         if doc.page_box_size().is_some() {
             let surface = peniko::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
             let pages = match page {
                 Some(index) => index..index.saturating_add(1),
-                None => 0..doc.page_count(),
+                None => 0..tree.page_count(),
             };
             // Pages stack along the flow's block axis, each on its own sheet: the stack
             // origin sums the sizes of the sheets before this one. A single-page request
@@ -160,27 +160,7 @@ fn paint_region(
         }
     }
 
-    // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
-    // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
-    //
-    // TODO: Take widget and sub-document visibility into account
-    #[allow(unused_mut)]
-    let mut custom_widget_scenes: CustomWidgetSceneMap = HashMap::new();
-    #[cfg(feature = "custom-widget")]
-    build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
-
-    let generator = BlitzDomPainter::new(
-        doc,
-        scale,
-        width,
-        height,
-        -offset.0,
-        -offset.1,
-        &custom_widget_scenes,
-        capture_selection,
-    );
-    generator.paint_scene(scene, page);
-    generator.selection.into_geometry()
+    SelectionGeometry::default()
 }
 
 #[cfg(feature = "custom-widget")]

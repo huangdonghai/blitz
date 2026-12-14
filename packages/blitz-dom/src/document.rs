@@ -243,14 +243,11 @@ pub struct BaseDocument {
     /// The paper a paged document prints on, read from `@page` before layout so that the page
     /// area can be the root box's containing block. `None` for a document that is not paged.
     pub(crate) page_box: Option<crate::layout::fragmentation::PageBox>,
-    /// The fragment tree produced by the v2 layout path. `None` when the document is not paged
-    /// or when the v1 cut path is in use.
+    /// The fragment tree produced by layout.
     pub(crate) fragment_tree: Option<crate::layout::fragmentation_v2::FragmentTree>,
     /// The page whose fragments pointer hit testing should read. Set by a paged frontend before
     /// dispatching pointer events; `None` uses the continuous layout.
     pub(crate) active_page: Option<usize>,
-    /// Conservative per-page node membership, rebuilt when geometry changes.
-    page_paint_membership: RefCell<Option<Arc<crate::layout::fragmentation::PagePaintMembership>>>,
     /// Painted-order selection segments, rebuilt when layout changes.
     pub(crate) selection_segments:
         RefCell<Option<(u64, Rc<Vec<crate::selection_order::Segment>>)>>,
@@ -258,9 +255,9 @@ pub struct BaseDocument {
     pub(crate) has_margin_notes: bool,
     /// Inline roots that own at least one margin-note group.
     pub(crate) margin_note_roots: Vec<NodeId>,
-    /// Bumped whenever layout or a scroll offset can invalidate the page
-    /// membership. `resolve` bumps it for actual damage, not for every no-op
-    /// resolve, so turning a page can reuse the index.
+    /// Bumped whenever layout or a scroll offset can invalidate page-dependent
+    /// caches such as the painted selection order. `resolve` bumps it for actual
+    /// damage, not for every no-op resolve.
     pub(crate) page_paint_epoch: u64,
     /// Changes to the stylist [`Device`] that have been requested since the
     /// last [`resolve`](Self::resolve), to be applied (coalesced into a single
@@ -274,9 +271,6 @@ pub struct BaseDocument {
     pub(crate) incremental_layout: bool,
     /// Whether final layout boxes are snapped to integer CSS pixels.
     pub(crate) round_layout: bool,
-    /// Whether layout fills fragmentainers and produces a fragment tree (v2), rather than
-    /// laying the flow out once and cutting it afterwards (v1).
-    pub(crate) fragmentation_v2: bool,
     /// Whether a screen document's multi-column containers are laid out one column at a
     /// time, from saved column snapshots, rather than cut into bands.
     pub(crate) fragmentation_v2_screen_columns: bool,
@@ -516,7 +510,6 @@ impl BaseDocument {
             page_box: None,
             fragment_tree: None,
             active_page: None,
-            page_paint_membership: RefCell::new(None),
             selection_segments: RefCell::new(None),
             page_paint_epoch: 1,
             has_margin_notes: false,
@@ -525,7 +518,6 @@ impl BaseDocument {
             style_threading: config.style_threading,
             incremental_layout: config.incremental.unwrap_or(true),
             round_layout: config.round_layout,
-            fragmentation_v2: config.fragmentation_v2,
             fragmentation_v2_screen_columns: config.fragmentation_v2_screen_columns,
             subdocument_depth: config.subdocument_depth,
             devtool_settings: DevtoolSettings::default(),
@@ -640,29 +632,8 @@ impl BaseDocument {
         &self.nodes
     }
 
-    /// The current page membership index, rebuilt after layout or scroll damage.
-    ///
-    /// This is only an index, not a fragment tree: it records which nodes can
-    /// paint on each page so a page paint can skip unrelated subtrees. A node
-    /// that may paint on a page through a transform or fixed/sticky ancestry is
-    /// conservatively listed on every page.
-    pub fn page_paint_membership(
-        &self,
-    ) -> Option<Arc<crate::layout::fragmentation::PagePaintMembership>> {
-        if let Some(index) = self.page_paint_membership.borrow().as_ref()
-            && index.is_current(self)
-        {
-            return Some(index.clone());
-        }
-
-        let index = Arc::new(crate::layout::fragmentation::build_page_membership(self)?);
-        *self.page_paint_membership.borrow_mut() = Some(index.clone());
-        Some(index)
-    }
-
     pub(crate) fn invalidate_page_paint_membership(&mut self) {
         self.page_paint_epoch = self.page_paint_epoch.wrapping_add(1);
-        *self.page_paint_membership.borrow_mut() = None;
     }
 
     pub fn id(&self) -> usize {
@@ -2496,11 +2467,6 @@ impl BaseDocument {
         self.round_layout
     }
 
-    /// Whether layout uses the fragment-tree (v2) path.
-    pub fn fragmentation_v2(&self) -> bool {
-        self.fragmentation_v2
-    }
-
     /// The fragment tree the v2 path produced, if the document was laid out with it.
     pub fn fragment_tree(&self) -> Option<&crate::layout::fragmentation_v2::FragmentTree> {
         self.fragment_tree.as_ref()
@@ -2513,17 +2479,6 @@ impl BaseDocument {
     /// paint has to visit the roots themselves rather than the fragment tree.
     pub fn margin_note_roots(&self) -> &[NodeId] {
         &self.margin_note_roots
-    }
-
-    /// Enable or disable the fragment-tree (v2) layout path.
-    ///
-    /// Changing the flag marks the document dirty so the next resolve uses the new path.
-    pub fn set_fragmentation_v2(&mut self, enabled: bool) {
-        if self.fragmentation_v2 == enabled {
-            return;
-        }
-        self.fragmentation_v2 = enabled;
-        self.mark_all_damaged();
     }
 
     /// Whether a screen document lays its multi-column containers out one column at a time.

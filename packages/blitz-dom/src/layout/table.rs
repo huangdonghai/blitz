@@ -520,7 +520,7 @@ pub(crate) fn build_table_context(
     // body row of a column past the page and onto a later one.
     let repeat_extra_height = if repeat_header_rows.is_empty() && repeat_footer_rows.is_empty() {
         0.0
-    } else if doc.fragmentation_v2() && *doc.media_type() == MediaType::print() {
+    } else if *doc.media_type() == MediaType::print() {
         0.0
     } else {
         fragment_count.saturating_sub(1) as f32

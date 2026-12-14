@@ -1556,7 +1556,17 @@ fn build_multicol_fragment_at(
             } else {
                 *child.unrounded_layout()
             };
-            let (top, bottom) = if child_physical {
+            let (top, bottom) = if vertical {
+                // A vertical container's block axis is physical x, and a box whose own height
+                // stops at this column's edge can still paint a float (or other overflowing
+                // descendant) in the next column.
+                let top = plan.flow_block(child_layout.location.x, child_layout.size.width);
+                let reach = child_layout
+                    .size
+                    .width
+                    .max(child_layout.scrollable_overflow_rect.right);
+                (top, top + reach)
+            } else if child_physical {
                 let top = plan.flow_block(child_layout.location.x, child_layout.size.width);
                 (top, top + child_layout.size.width)
             } else {
@@ -2683,8 +2693,27 @@ impl BaseDocument {
         } else {
             start_area.height
         };
-        if consumed_block > 0.0 {
-            let pages_for_root = (consumed_block / block_depth).ceil() as usize;
+        // Boxes anchored to the root (absolute/fixed) stand in the fragmented flow too: their
+        // monolithic content extends the page stack even when the root itself is empty
+        // (`overflowing-block-002-print`, the content-anchored page stack probe).
+        fn anchored_extent(doc: &BaseDocument, container: crate::NodeId) -> f32 {
+            let mut far = 0.0f32;
+            let hoisted = doc.nodes[container].hoisted_children.borrow();
+            for &child in hoisted.iter() {
+                let node = &doc.nodes[child];
+                let layout = node.unrounded_layout();
+                let reached = layout.location.y
+                    + layout.size.height.max(layout.scrollable_overflow_rect.bottom)
+                    + layout.margin.bottom.max(0.0);
+                far = far
+                    .max(reached)
+                    .max(anchored_extent(doc, child));
+            }
+            far
+        }
+        let root_reach = consumed_block.max(anchored_extent(self, root));
+        if root_reach > 0.0 {
+            let pages_for_root = (root_reach / block_depth).ceil() as usize;
             // The overflow is the last content page's continuation, so each extra sheet
             // repeats that page one fragmentainer further along the block axis; the page
             // clip then shows the slice v1's bands showed.

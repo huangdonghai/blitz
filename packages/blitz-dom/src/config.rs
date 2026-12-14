@@ -73,12 +73,6 @@ pub struct DocumentConfig {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub subdocument_depth: usize,
-    /// Whether to lay the document out with the LayoutNG-style fragmentation (v2) path.
-    ///
-    /// Off by default: the v1 path lays the whole flow out once and cuts it afterwards, and must
-    /// stay byte-for-byte unchanged while the v2 driver is built. In paged media this flag will
-    /// eventually select the fragment-tree layout.
-    pub fragmentation_v2: bool,
     /// Whether a screen document's multi-column containers are laid out one column at a
     /// time, from saved column snapshots, instead of cutting one continuous flow into bands.
     ///
@@ -106,7 +100,6 @@ impl Default for DocumentConfig {
             round_layout: true,
             abort_signal: None,
             subdocument_depth: 0,
-            fragmentation_v2: false,
             fragmentation_v2_screen_columns: false,
         }
     }

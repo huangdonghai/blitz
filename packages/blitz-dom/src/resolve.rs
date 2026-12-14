@@ -18,12 +18,9 @@ thread_local! {
     pub(crate) static LAYOUT_CTX: RefCell<Option<Box<LayoutContext<TextBrush>>>> = const { RefCell::new(None) };
 }
 
-use taffy::AvailableSpace;
-
 use crate::{
     BaseDocument,
     layout::{
-        LayoutPassState,
         construct::{
             ConstructionTask, ConstructionTaskData, ConstructionTaskResult,
             ConstructionTaskResultData, LayoutChildren, build_inline_layout_into,
@@ -119,16 +116,6 @@ impl BaseDocument {
         // Next we resolve layout with the data resolved by stlist
         self.resolve_layout();
         timer.record_time("layout");
-
-        // Cut the flow into pages, if this document is laid out for print. Runs after layout
-        // because it reads the laid-out flow, and before the paint tree because paint is what
-        // replays the pieces. Margin notes read those bands below, so they have to exist first;
-        // they are out of flow and cannot change the body's cuts. The v2 path has already
-        // produced the fragment tree during layout, so there is nothing left to cut.
-        if self.fragment_tree.is_none() {
-            self.resolve_fragmentation();
-        }
-        timer.record_time("fragment");
 
         crate::layout::margin::resolve_margin_notes(self);
         timer.record_time("margin_notes");
@@ -447,198 +434,14 @@ impl BaseDocument {
         self.deferred_construction_nodes.clear();
     }
 
-    /// Whether the v2 fragment builder cannot carry this flow yet.
-    ///
-    /// An orthogonal descendant's page names are not part of the outer page's name sequence,
-    /// so any document that mixes writing-mode families keeps the v1 page plan. Plain block,
-    /// text, table, flex, grid and multi-column flows use v2 in every writing mode.
-    #[cfg(feature = "writing-mode")]
-    fn has_v2_fallbacks(&self, flow_vertical: bool) -> bool {
-        let root_id = self.root_element().id;
-        for (id, node) in self.tree().iter() {
-            let non_rendered = node.element_data().is_some_and(|element| {
-                matches!(
-                    &*element.name.local,
-                    "style" | "head" | "script" | "meta" | "link" | "title" | "base"
-                        | "template" | "noscript"
-                )
-            });
-            if id == root_id
-                || non_rendered
-                || node.taffy_display() == taffy::Display::None
-            {
-                continue;
-            }
-            // Text nodes carry no writing mode of their own; only rendered elements can open
-            // an orthogonal flow.
-            if node.element_data().is_some()
-                && node.writing_mode().is_vertical() != flow_vertical
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     pub fn resolve_layout(&mut self) {
-        // The v2 path fills one fragmentainer at a time and builds a fragment tree, rather than
-        // laying the flow out once and cutting it afterwards. A printed document runs one page
-        // per fragmentainer; a screen document keeps its continuous flow and records it as a
-        // single page, which paint and hit testing read (behind its own flag until its output
-        // matches the v1 screen painter). Vertical flows now carry the logical block axis;
-        // containers whose v2 branches still assume a horizontal axis take the v1 path for the
-        // whole document.
-        if self.fragmentation_v2 {
-            #[cfg(feature = "writing-mode")]
-            let vertical = {
-                // An EPUB commonly puts `writing-mode: vertical-rl` on <body> while the root
-                // stays horizontal; the page flow is the body's, so the gate has to read it.
-                let root_id = self.root_element().id;
-                let root_mode = self.nodes[root_id].writing_mode();
-                let mode = if root_mode.is_vertical() {
-                    root_mode
-                } else {
-                    self.nodes[root_id]
-                        .children
-                        .iter()
-                        .find(|&&child| {
-                            self.nodes[child]
-                                .element_data()
-                                .is_some_and(|element| &*element.name.local == "body")
-                        })
-                        .map(|&body| self.nodes[body].writing_mode())
-                        .filter(|mode| mode.is_vertical())
-                        .unwrap_or(root_mode)
-                };
-                mode.is_vertical()
-            };
-            #[cfg(not(feature = "writing-mode"))]
-            let vertical = false;
-            let force_vertical =
-                std::env::var_os("CUOTUO_FRAGMENTATION_V2_VERTICAL").is_some();
-            #[cfg(feature = "writing-mode")]
-            let allow_v2 = {
-                if self.page_box.is_some() {
-                    let fallbacks = self.has_v2_fallbacks(vertical);
-                    if vertical {
-                        force_vertical || !fallbacks
-                    } else {
-                        !fallbacks
-                    }
-                } else if vertical {
-                    force_vertical || !self.has_v2_fallbacks(vertical)
-                } else {
-                    // A screen document's own flow is horizontal. A table or a float in an
-                    // orthogonal flow is laid out physically by the table and float layouts,
-                    // and the screen fragment tree reads the same layouts the v1 painter does,
-                    // so it does not force the whole document back to v1. Other orthogonal
-                    // flows (a vertical-rl block or multicol) keep the v1 path.
-                    let root_id = self.root_element().id;
-                    let mut fallback = false;
-                    for (id, node) in self.tree().iter() {
-                        let non_rendered = node.element_data().is_some_and(|element| {
-                            matches!(
-                                &*element.name.local,
-                                "style" | "head" | "script" | "meta" | "link" | "title"
-                                    | "base" | "template" | "noscript"
-                            )
-                        });
-                        if id == root_id
-                            || non_rendered
-                            || node.taffy_display() == taffy::Display::None
-                        {
-                            continue;
-                        }
-                        // A table's inner boxes (row groups, rows, cells) inherit its
-                        // orthogonal writing mode; they are part of the table fragment, not a
-                        // vertical flow of their own.
-                        let inside_table = {
-                            let mut current = node.parent;
-                            let mut found = false;
-                            while let Some(parent) = current {
-                                let Some(parent) = self.get_node(parent) else {
-                                    break;
-                                };
-                                if parent.flags.is_table_root()
-                                    && parent.writing_mode().is_vertical()
-                                {
-                                    found = true;
-                                    break;
-                                }
-                                current = parent.parent;
-                            }
-                            found
-                        };
-                        let allowed = node.flags.is_table_root()
-                            || inside_table
-                            || node
-                                .primary_styles()
-                                .is_some_and(|styles| styles.clone_float().is_floating());
-                        if node.element_data().is_some()
-                            && node.writing_mode().is_vertical() != vertical
-                            && !allowed
-                        {
-                            fallback = true;
-                            break;
-                        }
-                    }
-                    !fallback
-                }
-            };
-            #[cfg(not(feature = "writing-mode"))]
-            let allow_v2 = true;
-            if allow_v2 {
-                if self.page_box.is_some() {
-                    self.resolve_paged_fragmentation_v2();
-                } else {
-                    self.resolve_screen_fragmentation_v2();
-                }
-                return;
-            }
-        }
-
-        // A paged document is laid out for its page area; the window only says what paper it is
-        // printed on when the document asks for none.
-        let available_space = match self.page_box.as_ref().map(|page| page.area()) {
-            Some(area) => taffy::Size {
-                width: AvailableSpace::Definite(area.width),
-                height: AvailableSpace::Definite(area.height),
-            },
-            None => {
-                let size = self.stylist.device().au_viewport_size();
-                taffy::Size {
-                    width: AvailableSpace::Definite(size.width.to_f32_px()),
-                    height: AvailableSpace::Definite(size.height.to_f32_px()),
-                }
-            }
-        };
-
-        let root_element_id = crate::taffy_node_id(self.root_element().id);
-
-        // println!("\n\nRESOLVE LAYOUT\n===========\n");
-
-        let round_layout = self.round_layout;
-        let mut state = LayoutPassState::new(self);
-        #[cfg(feature = "writing-mode")]
-        let available_space = {
-            state.layout_wm = state.layout_wm_of(crate::dom_node_id(root_element_id));
-            if state.layout_wm.is_vertical() {
-                available_space.transpose()
-            } else {
-                available_space
-            }
-        };
-        taffy::compute_root_layout(&mut state, root_element_id, available_space);
-        #[cfg(feature = "writing-mode")]
-        state.physicalise_and_round_layout(root_element_id, round_layout);
-        #[cfg(not(feature = "writing-mode"))]
-        if round_layout {
-            taffy::round_layout(&mut state, root_element_id);
+        // Every document is laid out through the fragment-tree driver: a printed document runs
+        // one page per fragmentainer, and a screen document records its continuous flow as a
+        // single page.
+        if self.page_box.is_some() {
+            self.resolve_paged_fragmentation_v2();
         } else {
-            state.copy_unrounded_layout(root_element_id);
+            self.resolve_screen_fragmentation_v2();
         }
-
-        // println!("\n\n");
-        // taffy::print_tree(self, root_node_id)
     }
 }

@@ -299,6 +299,15 @@ impl LayoutPassState<'_> {
             .replace((dom_node_id(node_id), containing_block_inline_size));
 
         let mut inputs = inputs.transpose();
+        // An orthogonal box is held whole in the parent flow: its own block axis is not the
+        // one the parent fragments along, so the parent's fragmentainer must not cut inside it,
+        // and page names inside it belong to its flow, not the parent's page sequence.
+        inputs.fragmentainer = None;
+        inputs.break_token = None;
+        inputs.page_name = None;
+        inputs.running_page_name = None;
+        inputs.page_has_content = false;
+        inputs.suppress_page_name_breaks = true;
 
         // A block container stretches its in-flow children's inline size and passes it as a known
         // dimension. For an orthogonal child that is its block size, which is content-sized.
@@ -452,6 +461,11 @@ impl LayoutPassState<'_> {
         let baselines = output.baselines;
         let mut output = output.transpose();
         output.baselines = baselines;
+        // The orthogonal island took no part in the parent's page-name sequence and cannot
+        // hand the parent a continuation in its own block axis.
+        output.break_token = None;
+        output.page_name = None;
+        output.has_page_content = false;
         output
     }
 
@@ -654,15 +668,21 @@ impl BaseDocument {
         // Without a vertical box on the containing-block chain there is nothing to physicalise.
         let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
         let mut has_vertical = false;
+        // A screen fragment walk lends every node its rounded physical layout in place of the
+        // logical `unrounded_layout` (see `resolve_screen_fragmentation_v2`). When the whole
+        // chain already holds physical layouts, physicalising it again would transpose a
+        // vertical subtree twice; the accumulated positions are the physical answer.
+        let mut physical = true;
         let mut current = Some(node_id);
         while let Some(id) = current {
             let node = &self.nodes[id];
             pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
             pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
             has_vertical |= node.layout_data().writing_mode.is_vertical();
+            physical &= *node.unrounded_layout() == *node.final_layout();
             current = node.containing_block();
         }
-        if !has_vertical {
+        if !has_vertical || physical {
             return (pos, *self.nodes[node_id].unrounded_layout());
         }
 

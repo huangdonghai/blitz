@@ -27,7 +27,7 @@ use blitz_dom::node::{
     TextNodeData, TextOrientation,
 };
 use blitz_dom::{
-    BaseDocument, ElementData, FlowAxis, Node, NodeId, PagePaintMembership, local_name,
+    BaseDocument, ElementData, FlowAxis, Node, NodeId, local_name,
 };
 use blitz_traits::devtools::DevtoolSettings;
 
@@ -109,8 +109,6 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) initial_y: f64,
     /// The id of the document's root element (cached to avoid re-resolving it for every element)
     pub(crate) root_element_id: Option<NodeId>,
-    /// Nodes that can paint on each page, used to skip whole off-page subtrees.
-    page_paint_membership: Option<Arc<PagePaintMembership>>,
     /// Boxes on the path from the root to a paged margin note. Their content
     /// boxes clip the flow at fragment boundaries; the note is separately
     /// clipped to its page's content area.
@@ -152,14 +150,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         );
         let layer_manager = LayerManager::default();
         let root_element_id = dom.try_root_element().map(|el| el.id);
-        // A development escape hatch for comparing the indexed and full
-        // traversals on the same build.
-        let page_paint_membership = if std::env::var_os("CUOTUO_DISABLE_PAGE_MEMBERSHIP").is_some()
-        {
-            None
-        } else {
-            dom.page_paint_membership()
-        };
         let margin_note_ancestors = {
             let mut ancestors = HashSet::new();
             for (_, node) in dom.tree().iter() {
@@ -193,7 +183,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             initial_x,
             initial_y,
             root_element_id,
-            page_paint_membership,
             margin_note_ancestors,
             margin_note_shifts: RefCell::new(HashMap::new()),
             #[cfg(feature = "scrollbars")]
@@ -212,7 +201,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ///
     /// This assumes styles are resolved and layout is complete.
     /// Make sure you do those before trying to render
-    pub fn paint_scene(&self, scene: &mut impl PaintScene, page: Option<usize>) {
+    pub fn paint_scene(&self, scene: &mut impl PaintScene, _page: Option<usize>) {
         if self.dom.has_pending_critical_resources() {
             return;
         }
@@ -227,7 +216,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         };
         let root_id = root_element.id;
-        let root_has_principal_box = root_element.taffy_display() != taffy::Display::None;
         let bg_width = (self.width as f32).max(root_element.final_layout().size.width);
         let bg_height = (self.height as f32).max(root_element.final_layout().size.height);
 
@@ -277,105 +265,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             x: self.initial_x - (viewport_scroll.x * self.scale),
             y: self.initial_y - (viewport_scroll.y * self.scale),
         };
-        match root_element.break_plan.as_deref() {
-            None => self.render_element(
-                scene,
-                root_id,
-                Affine::translate(scroll),
-                viewport_clip_rect,
-                false,
-                None,
-            ),
-            Some(plan) => {
-                // A fragmented flow is painted once per fragmentainer: the band's slice of the
-                // flow shifted to its page box and clipped to it. Shifting and clipping is all
-                // fragmentation needs of paint — a box broken across two pages loses its far-edge
-                // decorations to the clip, which is `box-decoration-break: slice`.
-                let last = plan.bands.len().saturating_sub(1);
-                let range = page.map_or(0..plan.bands.len(), |page| page..page.saturating_add(1));
-                for index in range {
-                    let Some(band) = plan.bands.get(index) else {
-                        break;
-                    };
-                    let shift = plan.translate(band);
-                    let page = plan.fragment_rect(band);
-                    let band_rect = Rect::new(
-                        page.left as f64 * self.scale + self.initial_x,
-                        page.top as f64 * self.scale + self.initial_y,
-                        page.right as f64 * self.scale + self.initial_x,
-                        page.bottom as f64 * self.scale + self.initial_y,
-                    );
-                    // Clip the page to its paper. The flow and margin notes are
-                    // constrained separately to the page area inside this sheet.
-                    let paper_rect = if let Some(size) = self.dom.page_box_size() {
-                        let (left, top) = match plan.axis {
-                            FlowAxis::X => (index as f32 * size.width, 0.0),
-                            FlowAxis::Y => (0.0, index as f32 * size.height),
-                        };
-                        let (right, bottom) = (left + size.width, top + size.height);
-                        Rect::new(
-                            left as f64 * self.scale + self.initial_x,
-                            top as f64 * self.scale + self.initial_y,
-                            right as f64 * self.scale + self.initial_x,
-                            bottom as f64 * self.scale + self.initial_y,
-                        )
-                    } else {
-                        band_rect
-                    };
-                    let clip = paper_rect.intersect(viewport_clip_rect);
-                    if clip.area() <= 0.0 {
-                        continue;
-                    }
-                    // A root with `display:none` has no principal box and produces no printed
-                    // page content; its page context must not paint a background onto the blank
-                    // canvas (CSS Paged Media 3 §5.1).
-                    if root_has_principal_box
-                        && let Some(page_box) = self.dom.page_box()
-                    {
-                        let margin = page_box.margin;
-                        let page_area_rect = Rect::new(
-                            paper_rect.x0 + margin.left as f64 * self.scale,
-                            paper_rect.y0 + margin.top as f64 * self.scale,
-                            paper_rect.x1 - margin.right as f64 * self.scale,
-                            paper_rect.y1 - margin.bottom as f64 * self.scale,
-                        );
-                        let page_background = page_box.background_for_page(index);
-                        background::draw_page_background(
-                            scene,
-                            &page_background.styles,
-                            &page_background.images,
-                            paper_rect,
-                            page_area_rect,
-                            clip,
-                            self.scale,
-                        );
-                    }
-                    // The clip has to be a real layer: culling only drops boxes that fall
-                    // entirely outside, and a box that straddles the break line paints whole
-                    // unless it is cut.
-                    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-                    self.render_element(
-                        scene,
-                        root_id,
-                        Affine::translate(Vec2 {
-                            x: scroll.x + shift.x as f64 * self.scale,
-                            y: scroll.y + shift.y as f64 * self.scale,
-                        }),
-                        clip,
-                        true,
-                        Some(Fragmentainer {
-                            rect: band_rect,
-                            axis: plan.axis,
-                            index,
-                            page_flow: true,
-                            outer_start: index == 0,
-                            outer_end: index == last,
-                        }),
-                    );
-                    scene.pop_layer();
-                }
-            }
-        }
+        self.render_element(
+            scene,
+            root_id,
+            Affine::translate(scroll),
+            viewport_clip_rect,
+            false,
+            None,
+        );
 
         // Render debug overlay
         if self.dom.devtools().highlight_hover {
@@ -429,15 +326,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         frag: Option<Fragmentainer>,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
-        if let Some(frag) = frag
-            && frag.page_flow
-            && self
-                .page_paint_membership
-                .as_ref()
-                .is_some_and(|membership| !membership.contains(frag.index, node_id))
-        {
-            return;
-        }
 
         // Early return if the element is hidden
         if matches!(node.taffy_display(), taffy::Display::None) {
@@ -2218,14 +2106,6 @@ impl ElementCx<'_, '_> {
         clip_rect: Rect,
     ) {
         let child = &self.context.dom.as_ref().tree()[child_id];
-        if frag.page_flow
-            && self
-                .page_paint_membership
-                .as_ref()
-                .is_some_and(|membership| !membership.contains(frag.index, child_id))
-        {
-            return;
-        }
         if let Some(on_canvas) = box_on_canvas(child, transform, self.scale) {
             let slack = 256.0 * self.scale;
             let cull = clip_rect.inflate(slack, slack);

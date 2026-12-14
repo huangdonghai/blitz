@@ -167,8 +167,7 @@ use style::servo_arc::Arc as ServoArc;
 use style::values::computed::length::NonNegativeLengthOrAuto;
 use style::properties::PropertyDeclaration;
 use style::values::computed::{
-    BorderStyle, BreakBetween, BreakWithin, ColumnCount, Float, OutlineStyle, Overflow, PageName,
-    TextDecorationLine,
+    BreakBetween, BreakWithin, ColumnCount, Float, Overflow, PageName,
 };
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use taffy::{CoreStyle as _, Point, Rect, ResolveOrZero as _, Size};
@@ -177,7 +176,7 @@ use thin_vec::ThinVec;
 use super::resolve_calc_value;
 use crate::layout::is_replaced_element;
 use crate::node::SpecialElementData;
-use crate::{BaseDocument, Node, NodeData};
+use crate::{BaseDocument, Node};
 
 /// The physical direction a fragmented flow advances along.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,92 +604,57 @@ impl BaseDocument {
         }
     }
 
-    /// Compute the page bands of the root flow and hang them on the root element.
-    ///
-    /// Runs on every layout pass, and only under print: a screen document has no page sequence,
-    /// and walking the whole flow costs a traversal nobody asked for while scrolling a page.
-    pub(crate) fn resolve_fragmentation(&mut self) {
-        // The v1 cut path replaces any fragment tree a v2 pass left behind.
-        self.fragment_tree = None;
-        let root_id = self.root_element().id;
-        let plan = if self.page_box.is_some() {
-            page_plan(self, root_id)
-        } else {
-            None
-        };
-        self.nodes[root_id].break_plan = plan.map(Box::new);
-    }
-
     /// The size of the picture a paged document is drawn into: every page box it was cut into,
     /// stacked. `None` for a document that is not paginated.
     pub fn page_canvas(&self) -> Option<Size<f32>> {
-        let page = self.page_box.as_ref()?;
-        if let Some(tree) = &self.fragment_tree {
-            // A fragment-tree document stacks its pages along the flow's block axis, each
-            // on the paper its own page context asks for.
-            let vertical = self.page_flow_is_vertical();
-            let page_box = self.page_box.as_ref()?;
-            let mut along = 0.0f32;
-            let mut cross = 0.0f32;
-            for index in 0..tree.page_count() {
-                let (name, blank) = tree
-                    .page(index)
-                    .map_or((None, false), |fragment| {
-                        (fragment.page_name, fragment.flags.is_blank)
-                    });
-                let sheet = page_box.sheet_for_page(index, name, blank);
-                let (size_along, size_cross) = if vertical {
-                    (sheet.size.width, sheet.size.height)
-                } else {
-                    (sheet.size.height, sheet.size.width)
-                };
-                along += size_along;
-                cross = cross.max(size_cross);
-            }
-            return Some(if vertical {
-                Size {
-                    width: along,
-                    height: cross,
-                }
+        self.page_box.as_ref()?;
+        let tree = self.fragment_tree.as_ref()?;
+        // A fragment-tree document stacks its pages along the flow's block axis, each
+        // on the paper its own page context asks for.
+        let vertical = self.page_flow_is_vertical();
+        let page_box = self.page_box.as_ref()?;
+        let mut along = 0.0f32;
+        let mut cross = 0.0f32;
+        for index in 0..tree.page_count() {
+            let (name, blank) = tree
+                .page(index)
+                .map_or((None, false), |fragment| {
+                    (fragment.page_name, fragment.flags.is_blank)
+                });
+            let sheet = page_box.sheet_for_page(index, name, blank);
+            let (size_along, size_cross) = if vertical {
+                (sheet.size.width, sheet.size.height)
             } else {
-                Size {
-                    width: cross,
-                    height: along,
-                }
-            });
+                (sheet.size.height, sheet.size.width)
+            };
+            along += size_along;
+            cross = cross.max(size_cross);
         }
-        let plan = self.root_element().break_plan.as_deref()?;
-        Some(Size {
-            width: match plan.axis {
-                FlowAxis::Y => page.size.width,
-                FlowAxis::X => plan.canvas_extent(),
-            },
-            height: match plan.axis {
-                FlowAxis::Y => plan.canvas_extent(),
-                FlowAxis::X => page.size.height,
-            },
+        Some(if vertical {
+            Size {
+                width: along,
+                height: cross,
+            }
+        } else {
+            Size {
+                width: cross,
+                height: along,
+            }
         })
     }
 
     /// Number of page fragmentainers in the current print flow.
     pub fn page_count(&self) -> usize {
-        if let Some(tree) = &self.fragment_tree {
-            return tree.page_count();
-        }
-        self.root_element()
-            .break_plan
-            .as_deref()
-            .map_or(0, |plan| plan.bands.len())
+        self.fragment_tree
+            .as_ref()
+            .map_or(0, |tree| tree.page_count())
     }
 
     /// Whether the page sequence advances horizontally, as it does for a
     /// vertical writing mode, rather than down the paper.
     pub fn page_flow_is_vertical(&self) -> bool {
-        if let Some(plan) = self.root_element().break_plan.as_deref() {
-            return plan.axis == FlowAxis::X;
-        }
-        // The fragment-tree path keeps no page plan; its page sequence runs along the
-        // root's block axis, the same axis the v2 driver fills.
+        // The page sequence runs along the root's block axis, the axis the fragment-tree
+        // driver fills.
         #[cfg(feature = "writing-mode")]
         {
             let root_id = self.root_element().id;
@@ -809,26 +773,6 @@ impl BaseDocument {
         self.page_box.as_ref().map(|page| page.margin)
     }
 
-    /// The flow coordinate under the top-left corner of page `index`'s paper.
-    ///
-    /// A page is drawn from the paper's edge, which sits outside the page area
-    /// the flow was laid out in, and a reversed flow (`vertical-rl`) enters its
-    /// pages from the far edge. Painting moves each band by
-    /// [`BreakPlan::translate`], so the inverse of that translation plus the
-    /// page's position on the canvas is the document coordinate a page image's
-    /// top-left pixel stands for — the offset pointer coordinates need before
-    /// hit testing.
-    pub fn page_flow_origin(&self, index: usize) -> Option<(f32, f32)> {
-        let page = self.page_box.as_ref()?;
-        let plan = self.root_element().break_plan.as_deref()?;
-        let band = plan.bands.get(index)?;
-        let shift = plan.translate(band);
-        let (x, y) = match plan.axis {
-            FlowAxis::Y => (0.0, index as f32 * page.size.height),
-            FlowAxis::X => (index as f32 * page.size.width, 0.0),
-        };
-        Some((x - shift.x, y - shift.y))
-    }
 }
 
 /// The computed background and loaded images for one page context.
@@ -950,397 +894,6 @@ impl PageBox {
             },
         }
     }
-}
-
-/// The state a membership index was built from. The epoch covers layout and
-/// scroll damage; the page fields make the cache safe if a caller changes the
-/// paper without rebuilding the document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PageIndexKey {
-    epoch: u64,
-    page_count: usize,
-    paper: Option<[u32; 4]>,
-    axis: FlowAxis,
-    reversed: bool,
-    measure: u32,
-    depth: u32,
-    stride: u32,
-    flow_end: u32,
-    cross_start: u32,
-    band_hash: u64,
-}
-
-impl PageIndexKey {
-    fn new(doc: &BaseDocument, plan: &BreakPlan) -> Self {
-        let paper = doc.page_box.as_ref().map(|page| {
-            [
-                page.size.width.to_bits(),
-                page.size.height.to_bits(),
-                page.margin.left.to_bits(),
-                page.margin.top.to_bits(),
-            ]
-        });
-        let mut band_hash = 0xcbf2_9ce4_8422_2325u64;
-        let mut mix = |bits: u32| {
-            band_hash ^= u64::from(bits);
-            band_hash = band_hash.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        for band in &plan.bands {
-            mix(band.start.to_bits());
-            mix(band.end.to_bits());
-            mix(band.origin.x.to_bits());
-            mix(band.origin.y.to_bits());
-            mix(band.cross.to_bits());
-            mix(band.depth.to_bits());
-        }
-        Self {
-            epoch: doc.page_paint_epoch,
-            page_count: plan.bands.len(),
-            paper,
-            axis: plan.axis,
-            reversed: plan.reversed,
-            measure: plan.measure.to_bits(),
-            depth: plan.depth.to_bits(),
-            stride: plan.stride.to_bits(),
-            flow_end: plan.flow_end.to_bits(),
-            cross_start: plan.cross_start.to_bits(),
-            band_hash,
-        }
-    }
-}
-
-/// A conservative index of the nodes paint may need on each page.
-///
-/// This is deliberately cheaper and coarser than a fragment tree: a node is
-/// listed on a page when its painted box, shifted to that page, reaches the
-/// paper; every listed node also pulls in its ancestors so paint can reach it.
-/// Nodes absent from the page cannot paint there, so paint skips their whole
-/// subtree instead of walking it only to clip it away.
-#[derive(Debug)]
-pub struct PagePaintMembership {
-    key: PageIndexKey,
-    pages: Vec<HashSet<NodeId>>,
-}
-
-impl PagePaintMembership {
-    pub(crate) fn is_current(&self, doc: &BaseDocument) -> bool {
-        let Some(root) = doc.try_root_element() else {
-            return false;
-        };
-        let Some(plan) = root.break_plan.as_deref() else {
-            return false;
-        };
-        self.key == PageIndexKey::new(doc, plan)
-    }
-
-    /// Whether `node_id`, or an ancestor needed to reach painted content below
-    /// it, belongs to `page_index`.
-    pub fn contains(&self, page_index: usize, node_id: NodeId) -> bool {
-        self.pages
-            .get(page_index)
-            .is_some_and(|nodes| nodes.contains(&node_id))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct Bleed {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-impl Bleed {
-    fn uniform(amount: f32) -> Self {
-        Self {
-            left: amount,
-            top: amount,
-            right: amount,
-            bottom: amount,
-        }
-    }
-
-    fn widen(self, other: Self) -> Self {
-        Self {
-            left: self.left.max(other.left),
-            top: self.top.max(other.top),
-            right: self.right.max(other.right),
-            bottom: self.bottom.max(other.bottom),
-        }
-    }
-}
-
-/// How far this box can paint outside its border box, without consulting its
-/// descendants. The paint crate has the same rules; keeping the conservative
-/// answer here avoids a page missing a shadow or outline whose box ends on the
-/// previous page.
-fn paint_bleed(node: &Node) -> Bleed {
-    let Some(styles) = node.primary_styles() else {
-        return Bleed::default();
-    };
-    let mut bleed = Bleed::default();
-
-    let outline = styles.get_outline();
-    if let OutlineStyle::BorderStyle(style) = outline.outline_style
-        && !matches!(style, BorderStyle::None | BorderStyle::Hidden)
-    {
-        let amount = (f64::from(outline.outline_width.0.to_f32_px())
-            + outline.outline_offset.to_f64_px())
-        .max(0.0) as f32;
-        bleed = bleed.widen(Bleed::uniform(amount));
-    }
-
-    let effects = styles.get_effects();
-    for shadow in effects.box_shadow.0.iter().filter(|shadow| !shadow.inset) {
-        let reach = f64::from(shadow.spread.px()) + f64::from(shadow.base.blur.px()) * 2.5;
-        let x = f64::from(shadow.base.horizontal.px());
-        let y = f64::from(shadow.base.vertical.px());
-        bleed = bleed.widen(Bleed {
-            left: (reach - x).max(0.0) as f32,
-            top: (reach - y).max(0.0) as f32,
-            right: (reach + x).max(0.0) as f32,
-            bottom: (reach + y).max(0.0) as f32,
-        });
-    }
-
-    let font_size = styles.get_font().font_size.computed_size().px();
-    let text = styles.get_inherited_text();
-    for shadow in text.text_shadow.0.iter() {
-        let blur = shadow.blur.px();
-        let dx = shadow.horizontal.px();
-        let dy = shadow.vertical.px();
-        // Text shadows are painted as blurred glyph copies. A glyph is at
-        // most about one em wide, and the layer's own bounds add the blur.
-        bleed = bleed.widen(Bleed::uniform(font_size + blur + dx.abs().max(dy.abs())));
-    }
-
-    let drawn = TextDecorationLine::UNDERLINE
-        | TextDecorationLine::OVERLINE
-        | TextDecorationLine::LINE_THROUGH;
-    if styles.get_text().text_decoration_line.intersects(drawn) {
-        bleed = bleed.widen(Bleed::uniform(font_size));
-    }
-    if node
-        .element_data()
-        .is_some_and(|element| element.list_item_data.is_some())
-    {
-        bleed = bleed.widen(Bleed::uniform(font_size));
-    }
-
-    bleed
-}
-
-/// A node's painted extent in continuous document coordinates.
-fn box_paint_bounds(doc: &BaseDocument, node: &Node) -> Option<(f32, f32, f32, f32)> {
-    let bleed = paint_bleed(node);
-    let (pos, layout) = doc.physical_unrounded_geometry(node.id);
-    let overflow = layout.scrollable_overflow_rect;
-    let (left, top, right, bottom) = (
-        pos.x + overflow.left.min(0.0),
-        pos.y + overflow.top.min(0.0),
-        pos.x + layout.size.width.max(overflow.right),
-        pos.y + layout.size.height.max(overflow.bottom),
-    );
-
-    let left = left - bleed.left;
-    let top = top - bleed.top;
-    let right = right + bleed.right;
-    let bottom = bottom + bleed.bottom;
-    (left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite())
-        .then_some((left, top, right, bottom))
-}
-
-/// The paper rectangle one page is drawn on. Overflow can remain visible in
-/// the page's outer margin, so membership is tested against the paper rather
-/// than the body's narrower fragment clip.
-fn page_paper_rect(doc: &BaseDocument, plan: &BreakPlan, band: &Band) -> Rect<f32> {
-    let Some(page) = doc.page_box.as_ref() else {
-        return plan.fragment_rect(band);
-    };
-    let left = band.origin.x - page.margin.left;
-    let top = band.origin.y - page.margin.top;
-    Rect {
-        left,
-        top,
-        right: left + page.size.width,
-        bottom: top + page.size.height,
-    }
-}
-
-/// Whether a box, drawn with this page's translation, can be seen on its
-/// paper. This mirrors paint's placement exactly: a box crossing a break may
-/// be cut by a page but still reach the next page's margin.
-fn band_contains(bounds: (f32, f32, f32, f32), shift: Point<f32>, paper: Rect<f32>) -> bool {
-    let (left, top, right, bottom) = bounds;
-    right + shift.x > paper.left
-        && left + shift.x < paper.right
-        && bottom + shift.y > paper.top
-        && top + shift.y < paper.bottom
-}
-
-/// Build the conservative page-member index for the current geometry.
-///
-/// The page plan knows the flow's cuts but not which box produced each
-/// fragment yet. Rather than duplicate paint's fragment walk per page, this
-/// uses each node's absolute box, shifted by every page's translation. It is
-/// conservative: transforms, fixed/sticky positioning and filters may list a
-/// node on extra pages, never omit one it can paint on.
-pub(crate) fn build_page_membership(doc: &BaseDocument) -> Option<PagePaintMembership> {
-    let root = doc.try_root_element()?;
-    let plan = root.break_plan.as_deref()?;
-    if plan.bands.is_empty() {
-        return None;
-    }
-
-    let page_count = plan.bands.len();
-    let key = PageIndexKey::new(doc, plan);
-    let mut pages = vec![HashSet::new(); page_count];
-    let page_geometry: Vec<_> = plan
-        .bands
-        .iter()
-        .map(|band| (plan.translate(band), page_paper_rect(doc, plan, band)))
-        .collect();
-    let mut inline_root_bounds = HashMap::new();
-
-    for (_, node) in doc.tree().iter() {
-        if !matches!(
-            node.data,
-            NodeData::Element(_) | NodeData::AnonymousBlock(_)
-        ) {
-            continue;
-        }
-        if node.taffy_display() == taffy::Display::None {
-            continue;
-        }
-        let conservative_pages = {
-            let mut current = Some(node.id);
-            let mut all = false;
-            while let Some(id) = current {
-                let Some(ancestor) = doc.get_node(id) else {
-                    break;
-                };
-                if !matches!(
-                    ancestor.data,
-                    NodeData::Element(_) | NodeData::AnonymousBlock(_)
-                ) {
-                    current = ancestor.parent;
-                    continue;
-                }
-                if matches!(
-                    ancestor.taffy_position(),
-                    taffy::Position::Fixed | taffy::Position::Sticky
-                ) || (ancestor.element_data().is_some() && ancestor.transform().is_some())
-                    || ancestor.primary_styles().is_some_and(|styles| {
-                        let effects = styles.get_effects();
-                        !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
-                    })
-                {
-                    all = true;
-                    break;
-                }
-                current = ancestor.containing_block().or(ancestor.parent);
-            }
-            all
-        };
-
-        if conservative_pages {
-            for page in &mut pages {
-                page.insert(node.id);
-            }
-            continue;
-        }
-
-        // A clone box's descendants may paint on a page their own box does not
-        // reach: the clone's padding at a break shifts the continuation. Use
-        // the clone root's bounds for the whole subtree so membership remains
-        // conservative without teaching this index the paint-time shift.
-        let mut clone_root = None;
-        let mut current = node.parent;
-        while let Some(id) = current {
-            let Some(ancestor) = doc.get_node(id) else {
-                break;
-            };
-            if ancestor
-                .primary_styles()
-                .is_some_and(|styles| clones_decoration(&styles))
-            {
-                clone_root = Some(ancestor);
-                break;
-            }
-            current = ancestor.parent.or(ancestor.containing_block());
-        }
-
-        // A non-atomic inline has no layout box of its own. Its lines are part
-        // of its inline root, whose box already covers every page those lines
-        // can reach; using that root avoids rescanning the whole paragraph for
-        // every span in it.
-        let bounds = if let Some(clone_root) = clone_root {
-            box_paint_bounds(doc, clone_root)
-        } else if node.is_non_atomic_inline() {
-            let root_id = node.inline_root_ancestor().map(|root| root.id);
-            root_id.and_then(|root_id| {
-                *inline_root_bounds.entry(root_id).or_insert_with(|| {
-                    doc.get_node(root_id)
-                        .and_then(|root| box_paint_bounds(doc, root))
-                })
-            })
-        } else {
-            box_paint_bounds(doc, node)
-        };
-        let Some(bounds) = bounds else {
-            continue;
-        };
-
-        for (page_index, &(shift, paper)) in page_geometry.iter().enumerate() {
-            if band_contains(bounds, shift, paper) {
-                pages[page_index].insert(node.id);
-            }
-        }
-
-        // A margin note is painted by the inline root that owns its text
-        // layout, not by its anchor box. A long note can continue onto pages
-        // past that root's own box, so the fragmentainer that holds each note
-        // fragment must retain the root even when no line of body text does.
-        if let Some(layout) = node
-            .element_data()
-            .and_then(|element| element.inline_layout_data.as_ref())
-        {
-            for group in &layout.margin_note_groups {
-                for fragment in &group.page_fragments {
-                    if let Some(page) = pages.get_mut(fragment.page_index) {
-                        page.insert(node.id);
-                    }
-                }
-            }
-        }
-    }
-
-    // Paint reaches a fragment through its DOM/containing-block ancestry, and
-    // hoisted stacking-context children through their containing chain too.
-    // Close over both chains transitively so traversal never stops before a
-    // visible descendant, even when the two chains interleave.
-    for page in &mut pages {
-        let mut pending: Vec<NodeId> = page.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let Some(node) = doc.get_node(id) else {
-                continue;
-            };
-            let mut ancestors = vec![node.parent, node.containing_block()];
-            while let Some(parent) = ancestors.pop().flatten() {
-                if !matches!(
-                    doc.get_node(parent).map(|node| &node.data),
-                    Some(NodeData::Element(_) | NodeData::AnonymousBlock(_))
-                ) {
-                    continue;
-                }
-                if page.insert(parent) {
-                    pending.push(parent);
-                }
-            }
-        }
-    }
-
-    Some(PagePaintMembership { key, pages })
 }
 
 /// The window the document was given, in CSS pixels.
@@ -3009,18 +2562,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Cut the recorded flow into fragmentainers `extent` deep.
-    fn bands(mut self, start: f32, extent: f32, cross: f32, content_end: f32) -> ThinVec<Band> {
-        self.edges.sort_by(|a, b| a.at.total_cmp(&b.at));
-        self.units.sort_by(|a, b| a.start.total_cmp(&b.start));
-        self.spans.sort_by(|a, b| a.start.total_cmp(&b.start));
-        #[cfg(debug_assertions)]
-        if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
-            eprintln!("fragmentation units: {:?}", self.units);
-            eprintln!("fragmentation spans: {:?}", self.spans);
-        }
-        cut_bands(&self.edges, &self.units, &self.spans, start, extent, cross, content_end)
-    }
 }
 
 /// Where a line box may be cut between, as the two counts a block carries decide it
@@ -3568,311 +3109,4 @@ mod tests {
         assert_eq!((bands[0].start, bands[0].end), (0.0, 30.0));
         assert_eq!(bands.len(), 2);
     }
-}
-
-/// Compute the page plan for the flow rooted at `root_id`, or `None` when the flow cannot be
-/// fragmented yet.
-fn page_plan(doc: &BaseDocument, root_id: NodeId) -> Option<BreakPlan> {
-    // Which way the document's own flow runs. A vertical writing mode blocks along x, so its pages are
-    // cut across the paper and stack sideways; `vertical-rl` runs *against* x, which the walk settles
-    // once (see [`FlowAxis::along`]) and painting answers by right-aligning each page's content (see
-    // [`BreakPlan::fragment_span`]). A sideways mode is neither, and is not paginated yet.
-    //
-    // EPUBs commonly put `writing-mode: vertical-rl` on `<body>` while leaving
-    // `<html>` horizontal. The body is then the principal block flow that has to
-    // be cut, even though the root reports the initial horizontal mode.
-    #[cfg(feature = "writing-mode")]
-    let (axis, reversed) = {
-        let root_mode = doc.nodes[root_id].writing_mode();
-        let mode = if root_mode.is_vertical() {
-            root_mode
-        } else {
-            doc.nodes[root_id]
-                .children
-                .iter()
-                .find(|&&child| {
-                    doc.nodes[child]
-                        .element_data()
-                        .is_some_and(|element| &*element.name.local == "body")
-                })
-                .map(|&body| doc.nodes[body].writing_mode())
-                .filter(|mode| mode.is_vertical())
-                .unwrap_or(root_mode)
-        };
-        if mode.is_vertical_rl() {
-            (FlowAxis::X, true)
-        } else if mode.is_vertical_lr() {
-            (FlowAxis::X, false)
-        } else if mode.is_vertical() {
-            return None;
-        } else {
-            (FlowAxis::Y, false)
-        }
-    };
-    #[cfg(not(feature = "writing-mode"))]
-    let (axis, reversed) = (FlowAxis::Y, false);
-
-    let page = doc.page_box.as_ref()?;
-    let area = page.area();
-    #[cfg(debug_assertions)]
-    if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
-        eprintln!("page box: {:?} area {:?} axis {:?}", page, area, axis);
-    }
-    // The fragmentainer's depth is the measure the flow runs along; the page's other dimension is
-    // what it crosses.
-    let depth = match axis {
-        FlowAxis::Y => area.height,
-        FlowAxis::X => area.width,
-    };
-    let cross = match axis {
-        FlowAxis::Y => area.width,
-        FlowAxis::X => area.height,
-    };
-    if depth <= 1.0 {
-        return None;
-    }
-
-    let root_page = doc.nodes[root_id]
-        .primary_styles()
-        .map(|styles| styles.clone_page())
-        .unwrap_or(PageName::Auto);
-    // What a reversed flow's coordinates count from: the **far edge**, in absolute layout
-    // coordinates, of the space the root was laid out in — not the root's own width. A
-    // `vertical-rl` root is itself placed against the far side of that space (240px of content in an
-    // 800px viewport sits at x 560), so counting from the width instead shifts the whole document off
-    // the canvas and paints nothing at all.
-    let root_layout = doc.nodes[root_id].final_layout();
-    let flow_measure = match axis {
-        FlowAxis::Y => root_layout.size.height,
-        FlowAxis::X => root_layout.location.x + root_layout.size.width,
-    };
-    let mut planner = Planner {
-        doc,
-        unrounded: false,
-        axis,
-        vertical_flow: axis == FlowAxis::X,
-        reversed,
-        measure: flow_measure,
-        fragmentainer_depth: Some(depth),
-        fragmentainer_cross: Some(cross),
-        multicol: false,
-        edges: Vec::new(),
-        units: Vec::new(),
-        spans: Vec::new(),
-        headers: Vec::new(),
-        extent: 0.0,
-        page: root_page.clone(),
-        seen_content: false,
-    };
-    // A percentage asks for the container's *inline* measure: the page area's width for a horizontal
-    // flow, its height for a vertical one.
-    let inline_size = match axis {
-        FlowAxis::Y => area.width,
-        FlowAxis::X => area.height,
-    };
-    // The walk starts where the root box actually sits, not at the origin: a `vertical-rl` root is
-    // placed against the far side of the space (x 560 above), and the coordinates the plan cuts must
-    // be the same ones painting sees — paint shifts absolute positions, so a flow coordinate measured
-    // from the root's own corner would put every page off the canvas. For a horizontal root, at y 0,
-    // this is the origin it has always been given.
-    planner.walk(
-        root_id,
-        root_layout.location,
-        inline_size,
-        true,
-        false,
-        &root_page,
-    );
-    // Where the content ends, and not the bottom of the first page: a flow shorter than a page
-    // that asks for a break after its last box still gets one page, not two.
-    //
-    // The boxes anchored to this container count too. A box positioned against the page sequence is
-    // not one of the block sequence — the walk passes it by — but it stands in the flow the pages
-    // fragment, and its content is printed on as many of them as it needs: a document whose only
-    // content is a four-inch abspos box holding eight inches of green prints on the pages the green
-    // fills (`monolithic-overflow-027-print`, "four green pages", and `overflowing-block-002-print`,
-    // whose abspos content "is printed in two pages").
-    let mut content_end = planner
-        .extent
-        .max(anchored_extent(doc, root_id, axis, reversed, flow_measure));
-
-    // A multi-column container that laid its columns out one page row per sheet already knows
-    // where its sheet boundaries are. They start at the container's own block-start content edge,
-    // which its margins (or its parent's) may have left some distance into the paper; cutting
-    // pages from the root's own corner instead put every page boundary that distance off the
-    // rows, so the last line of each row was sliced in half and its top half printed again on the
-    // next sheet. Anchor the page sequence on the rows themselves — the container is one box to
-    // the walk, so there is no legal break inside it to disagree with.
-    let mut page_start = 0.0;
-    let mut page_depth = depth;
-    if let Some((row_start, row_depth)) = page_row_anchor(
-        doc,
-        root_id,
-        axis,
-        reversed,
-        flow_measure,
-        root_layout.location,
-    ) {
-        page_start = row_start;
-        page_depth = row_depth;
-        // Rounding can leave the container's reported block size a fraction of a pixel past its
-        // last row; that is not another sheet.
-        let rows = ((content_end - page_start) / page_depth).round().max(1.0);
-        if content_end <= page_start + rows * page_depth + 1.0 {
-            content_end = page_start + rows * page_depth;
-        }
-    }
-
-    /// How far along the flow the boxes anchored to `container` reach, and their own anchored
-    /// descendants with them. `measure` is the far edge a reversed flow counts from; unused otherwise.
-    fn anchored_extent(
-        doc: &BaseDocument,
-        container: crate::NodeId,
-        axis: FlowAxis,
-        reversed: bool,
-        measure: f32,
-    ) -> f32 {
-        let mut far: f32 = 0.0;
-        let hoisted = doc.nodes[container].hoisted_children.borrow();
-        for &child in hoisted.iter() {
-            let node = &doc.nodes[child];
-            let layout = node.final_layout();
-            // Physical, like the rest of `final_layout`; see the note in `Planner::walk`.
-            let margin = layout.margin;
-            let (start, own, ink) = match axis {
-                FlowAxis::Y => (
-                    layout.location.y,
-                    layout.size.height,
-                    layout.scrollable_overflow_rect.bottom,
-                ),
-                FlowAxis::X => (
-                    layout.location.x,
-                    layout.size.width,
-                    layout.scrollable_overflow_rect.right,
-                ),
-            };
-            let reached = (start + own + axis.end_edge(reversed, margin)).max(ink);
-            // Content that leaves the box travels with it, so the ink is what has to be printed. A
-            // reversed flow reads its coordinates from the far edge, so the box reaching furthest
-            // *along* it is the one whose physical extent lies furthest *back*.
-            let along_flow = if reversed { measure - start } else { reached };
-            far = far
-                .max(along_flow)
-                .max(anchored_extent(doc, node.id, axis, reversed, measure));
-        }
-        far
-    }
-
-    #[cfg(debug_assertions)]
-    if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
-        let dump = planner
-            .edges
-            .iter()
-            .map(|edge| format!("{:.1}:{}", edge.at, edge.rank_name()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        eprintln!("fragmentation edges ({}): {dump}", doc.base_url());
-    }
-
-    let mut bands = planner.bands(page_start, page_depth, cross, content_end);
-    for (index, band) in bands.iter_mut().enumerate() {
-        band.origin = page.area_origin(index, axis);
-    }
-
-    #[cfg(debug_assertions)]
-    if std::env::var_os("CUOTUO_DEBUG_FRAGMENTATION").is_some() {
-        let dump = bands
-            .iter()
-            .map(|b| {
-                let at = match axis {
-                    FlowAxis::Y => b.origin.y,
-                    FlowAxis::X => b.origin.x,
-                };
-                format!("[{:.1}..{:.1}]@{:.1}", b.start, b.end, at)
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        eprintln!("fragmentation bands: {dump} (content end {content_end:.1})");
-    }
-
-    Some(BreakPlan {
-        axis,
-        stride: match axis {
-            FlowAxis::Y => page.size.height,
-            FlowAxis::X => page.size.width,
-        },
-        bands,
-        reversed,
-        measure: flow_measure,
-        depth: page_depth,
-        page_depth: None,
-        page_stride: None,
-        page_rows: 0,
-        nested_rows: false,
-        rules: Vec::new(),
-        flow_end: content_end,
-        // A page's bands already carry the page's absolute position, and the content laid out into a
-        // page starts at that band, so there is nothing to subtract: the shift is the origin itself.
-        cross_start: 0.0,
-    })
-}
-
-/// Where a page-row grid starts, when the flow's first box is a multi-column container that lays
-/// its columns out one page row per sheet: its block-start edge in the page plan's flow
-/// coordinates, and the depth of one row.
-fn page_row_anchor(
-    doc: &BaseDocument,
-    root_id: NodeId,
-    axis: FlowAxis,
-    reversed: bool,
-    measure: f32,
-    root_location: Point<f32>,
-) -> Option<(f32, f32)> {
-    // A horizontal print flow's multi-column containers are the fragment tree's: their page rows
-    // are the pages the v2 driver cuts. Only the reversed vertical fallback still needs the v1
-    // page plan to line its pages up with a container's rows.
-    if axis != FlowAxis::X {
-        return None;
-    }
-    let children = doc.nodes[root_id].layout_children.borrow();
-    for &child_id in children.as_ref()?.iter() {
-        let child = &doc.nodes[child_id];
-        if child.element_data().is_none() {
-            continue;
-        }
-        let Some(styles) = child.primary_styles() else {
-            continue;
-        };
-        if child.taffy_display() == taffy::Display::None || child.is_out_of_flow() {
-            continue;
-        }
-        let display = styles.clone_display();
-        let in_flow_block = (display.outside() == DisplayOutside::Block || child.is_anonymous())
-            && styles.clone_float() == Float::None
-            && child.taffy_position() == taffy::Position::Static;
-        // Content before the columns means the pages start where the flow does, not at the
-        // columns: a row grid only anchors the sequence when it is what the sequence begins with.
-        if !in_flow_block {
-            return None;
-        }
-        let layout = child.final_layout();
-        // The rows are laid out inside the container's own border and padding, so the first one
-        // starts at its block-start *content* edge, not at the border box.
-        let border_start = match axis {
-            FlowAxis::Y => layout.border.top + layout.padding.top,
-            FlowAxis::X if reversed => layout.border.right + layout.padding.right,
-            FlowAxis::X => layout.border.left + layout.padding.left,
-        };
-        return child
-            .break_plan
-            .as_deref()
-            .and_then(|plan| plan.page_depth)
-            .map(|depth| {
-                (
-                    axis.along(reversed, measure, root_location, &layout) + border_start,
-                    depth,
-                )
-            });
-    }
-    None
 }

@@ -458,6 +458,26 @@ fn draw_fragment(
     let css = node
         .and_then(|node| node.transform().as_deref().copied())
         .unwrap_or_default();
+    // CSS Writing Modes 3 §9.1.3: a `text-combine-upright` composition may advance no more than
+    // one em. Its contents are laid out at their natural width and compressed into the square,
+    // centred — the same adjustment the v1 painter applies.
+    let combine_transform = match node.and_then(|node| super::text_combine_adjustment(node, scale))
+    {
+        Some((factor, dx)) => {
+            let centre = Vec2 {
+                x: f64::from(fragment.size.width) * 0.5 * scale,
+                y: f64::from(fragment.size.height) * 0.5 * scale,
+            };
+            Affine::translate(centre)
+                * Affine::scale_non_uniform(factor, 1.0)
+                * Affine::translate(-centre)
+                * Affine::translate(Vec2 {
+                    x: dx * scale,
+                    y: 0.0,
+                })
+        }
+        None => Affine::IDENTITY,
+    };
     let mut delta = Vec2::new(
         (f64::from(fragment.offset.x) - parent_offset.x) * scale,
         (f64::from(fragment.offset.y) - parent_offset.y) * scale,
@@ -469,7 +489,7 @@ fn draw_fragment(
         delta.x += scroll.x * scale;
         delta.y += scroll.y * scale;
     }
-    let frame = parent_frame * Affine::translate(delta) * css;
+    let frame = parent_frame * Affine::translate(delta) * css * combine_transform;
     // A multi-column container's placements are clipped to their band: the band's rectangle is
     // page-local, like the fragment's own offset, so it moves onto the paper with the page.
     let mut band_clip = inherited_clip;
@@ -1160,15 +1180,19 @@ fn draw_lines(
     // block-start after shifting by the full extent too.
     // An interline note is painted in the slot before its body line, so a fragment
     // starting at a line starts at that slot. The plain case is the line's own top.
-    let first_line_top = f64::from(if text_layout.interline.is_some() {
-        text_layout
-            .line_block_starts()
-            .get(lines.start as usize)
-            .copied()
-            .unwrap_or_else(|| first_line.metrics().block_min_coord)
+    let first_line_top = if lines.start == 0 {
+        0.0
     } else {
-        first_line.metrics().block_min_coord
-    });
+        f64::from(if text_layout.interline.is_some() {
+            text_layout
+                .line_block_starts()
+                .get(lines.start as usize)
+                .copied()
+                .unwrap_or_else(|| first_line.metrics().block_min_coord)
+        } else {
+            first_line.metrics().block_min_coord
+        })
+    };
     // The fragment's first line sits at its content box's block start; Parley measured every
     // line from the layout origin, so shift the origin back by that first line's offset. A
     // `vertical-rl` fragment right-aligns the slice inside the page area.
