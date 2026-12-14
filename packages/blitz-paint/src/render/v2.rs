@@ -1271,6 +1271,49 @@ fn draw_lines(
         context,
         lines.start as usize..lines.end as usize,
     );
+    // Atomic boxes inside an inline note (badges, inline-blocks, images) are element
+    // boxes. A printed page skips fitting atomic fragments and expects the line painter
+    // to draw them, as the interline loop below does; paint those units here.
+    if screen_initial.is_none() {
+        let mut painted = Vec::new();
+        for line_index in lines.start as usize..lines.end as usize {
+            let Some(line) = text_layout.layout.get(line_index) else {
+                continue;
+            };
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                    continue;
+                };
+                if inline_box.kind != parley::InlineBoxKind::CustomInFlowCentered {
+                    continue;
+                }
+                let Some(Some(fragment)) =
+                    text_layout.inline_note_fragments.get(inline_box.index)
+                else {
+                    continue;
+                };
+                let Some(source) = text_layout.inline_notes.get(fragment.source_index) else {
+                    continue;
+                };
+                let Some(segment) = source.segments.get(fragment.segment_index) else {
+                    continue;
+                };
+                for unit_range in [&fragment.first_unit_range, &fragment.second_unit_range] {
+                    for unit in &segment.units[unit_range.clone()] {
+                        let Some(id) = unit.atomic_node_id else {
+                            continue;
+                        };
+                        let id = NodeId::from_u64(id);
+                        if painted.contains(&id) {
+                            continue;
+                        }
+                        painted.push(id);
+                        painter.render_element(scene, id, transform, clip);
+                    }
+                }
+            }
+        }
+    }
     text::stroke_interline_notes(
         scene,
         text_layout,
