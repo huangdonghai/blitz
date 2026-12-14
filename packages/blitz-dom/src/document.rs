@@ -3094,6 +3094,36 @@ impl BaseDocument {
         if x < area_x || y < area_y || x > area_x + area.width || y > area_y + area.height {
             return None;
         }
+        // Margin notes stand outside every fragment; on screen each one is drawn once at its
+        // continuous content box, so the pointer is answered here before the body.
+        if let Some(hit) = self.margin_note_position(None, x, y) {
+            return Some(hit);
+        }
+        // An inline or interline note is painted outside the body's fragments (in its slot or
+        // the margin), and the body fragment under the same point covers the slot; the note's
+        // own layout answers first, as it is painted over it.
+        let note_hit = {
+            let mut scrollbar = None;
+            self.root_element()
+                .hit_inner(x, y, scale, &mut scrollbar)
+                .and_then(|point| {
+                    let hit_node = self.get_node(point.node_id)?;
+                    let inline_root = hit_node.inline_root_ancestor()?;
+                    let is_note = inline_root.primary_styles().is_some_and(|styles| {
+                        !matches!(
+                            styles.clone__hutu_note_placement(),
+                            crate::stylo_to_parley::stylo::HutuNotePlacement::None
+                        )
+                    });
+                    is_note
+                        .then(|| inline_root.text_offset_at_point(point.x, point.y))
+                        .flatten()
+                        .map(|offset| (inline_root.id, offset))
+                })
+        };
+        if let Some(hit) = note_hit {
+            return Some(hit);
+        }
         find_text_in_fragment(self, tree.page(0)?, area, area_x, x, y)
     }
 
@@ -3107,10 +3137,23 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> Option<(NodeId, usize)> {
+        self.page_box.as_ref()?;
+        self.margin_note_position(Some(page), x, y)
+    }
+
+    /// A margin note's text position at `(x, y)`, restricted to one page when `page` is given.
+    ///
+    /// A screen document's notes have one fragment on page 0 whose content box is in document
+    /// coordinates; a paged note's fragment box is in page-area coordinates.
+    fn margin_note_position(
+        &self,
+        page: Option<usize>,
+        x: f32,
+        y: f32,
+    ) -> Option<(NodeId, usize)> {
         if !self.has_margin_notes {
             return None;
         }
-        self.page_box.as_ref()?;
         for &root_id in &self.margin_note_roots {
             let Some(text) = self
                 .get_node(root_id)
@@ -3121,8 +3164,49 @@ impl BaseDocument {
             };
             let scale = text.layout.scale();
             for group in &text.margin_note_groups {
+                if group.page_fragments.is_empty() {
+                    // A screen note is never paginated: the painter draws it at its
+                    // continuous content box, and that box is what answers here.
+                    if page.is_some() {
+                        continue;
+                    }
+                    let synthetic = crate::node::MarginNotePageFragment {
+                        page_index: 0,
+                        line_start: 0,
+                        line_end: group.layout.lines().count(),
+                        shift_x: 0.0,
+                        shift_y: 0.0,
+                        content_box: group.content_box,
+                        padding_box: group.content_box,
+                        border_box: group.content_box,
+                        margin_box: group.content_box,
+                        content_block_extent: group.content_block_extent,
+                    };
+                    if let Some(hit) = self.margin_note_atomic_on_page(
+                        root_id,
+                        group,
+                        &synthetic,
+                        text.vertical_text.as_ref(),
+                        x,
+                        y,
+                    ) {
+                        return Some(hit);
+                    }
+                    if let Some(offset) = margin_note_offset(
+                        &group.layout,
+                        synthetic.content_box,
+                        0,
+                        x,
+                        y,
+                        scale,
+                        text.vertical_text.as_ref(),
+                    ) {
+                        return Some((group.node_id, offset));
+                    }
+                    continue;
+                }
                 for fragment in &group.page_fragments {
-                    if fragment.page_index != page {
+                    if page.is_some_and(|page| fragment.page_index != page) {
                         continue;
                     }
                     if let Some(hit) = self.margin_note_atomic_on_page(
