@@ -474,6 +474,9 @@ fn draw_fragment(
     // page-local, like the fragment's own offset, so it moves onto the paper with the page.
     let mut band_clip = inherited_clip;
     let mut pushed_clip = false;
+    // A screen fragment whose whole clip is empty paints nothing at all: an empty rectangle
+    // cannot become a clip layer, and content must not leak through the missing layer.
+    let mut clipped_away = false;
     if let Some(own) = fragment.clip {
         let mut own = Rect::new(
             f64::from(own.left),
@@ -489,6 +492,9 @@ fn draw_fragment(
             own = widen_band_clip(doc, fragment, own, scale);
         }
         let clipped = band_clip.map_or(own, |inherited| inherited.intersect(own));
+        if screen && clipped.area() <= 0.0 {
+            clipped_away = true;
+        }
         if clipped.area() > 0.0 {
             let device = Rect::new(
                 paper_origin.x + (f64::from(page_area_x) + clipped.x0) * scale,
@@ -511,7 +517,6 @@ fn draw_fragment(
     let mut mask_layer = false;
     let mut effect_layer = false;
     let mut overflow_layer = false;
-    let mut clipped_away = false;
     let screen_cx = if screen && !fragment.flags.content_only {
         node.and_then(|node| {
             let element = node.element_data()?;
@@ -637,6 +642,7 @@ fn draw_fragment(
     // The v1 painter draws the same scrollport; the printed path keeps the page clip because a
     // fragment's own cut is the page's.
     let mut child_clip = clip;
+    let mut content_hidden = clipped_away;
     if screen && !clipped_away && clips_overflow(doc, fragment.node) {
         let layout = painted_layout(doc, fragment.node);
         let padding_box = Rect::new(
@@ -665,11 +671,15 @@ fn draw_fragment(
                 scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clipped);
             }
             overflow_layer = true;
+        } else {
+            // A zero-area scrollport hides its content; there is no rectangle to push as a
+            // layer, so the content must be skipped rather than drawn through.
+            content_hidden = true;
         }
         child_clip = clipped;
     }
 
-    if !clipped_away {
+    if !content_hidden {
         if let Some(lines) = fragment.lines {
             // The surface position of the page's origin, the frame the v1 painter gives a note
             // group's own boxes. A printed page draws its paginated notes in a page-wide pass
@@ -827,6 +837,40 @@ fn is_viewport_fixed(doc: &BaseDocument, node_id: NodeId) -> bool {
         })
 }
 
+/// Whether CSS containment applies to this box.
+///
+/// It does not apply to internal table boxes other than a table cell, nor to internal ruby
+/// boxes (CSS Containment 1 §2), so neither the paint containment clip nor the stacking
+/// context it creates exists there.
+fn containment_applies(doc: &BaseDocument, node_id: NodeId) -> bool {
+    let Some(node) = doc.get_node(node_id) else {
+        return false;
+    };
+    let Some(styles) = node.primary_styles() else {
+        return false;
+    };
+    let display = styles.clone_display();
+    let internal_table_box = display.outside() == DisplayOutside::InternalTable
+        && display.inside() != DisplayInside::TableCell;
+    let internal_ruby_box = node
+        .element_data()
+        .is_some_and(|element| matches!(&*element.name.local, "rb" | "rbc" | "rt" | "rtc"));
+    !internal_table_box && !internal_ruby_box
+}
+
+/// Whether a box's own content is clipped by `contain: paint`.
+fn paint_containment_clips(doc: &BaseDocument, node_id: NodeId) -> bool {
+    doc.get_node(node_id)
+        .and_then(|node| node.primary_styles())
+        .is_some_and(|styles| {
+            styles
+                .get_box()
+                .clone_contain()
+                .contains(Contain::PAINT)
+        })
+        && containment_applies(doc, node_id)
+}
+
 /// Whether a screen box establishes a scrollport that clips its contents.
 fn clips_overflow(doc: &BaseDocument, node_id: NodeId) -> bool {
     if doc
@@ -852,11 +896,9 @@ fn clips_overflow(doc: &BaseDocument, node_id: NodeId) -> bool {
         .and_then(|element| element.text_input_data())
         .is_some();
     let display = styles.clone_display();
-    let contain_paint = styles.get_box().clone_contain().contains(Contain::PAINT) && {
-        let internal_table_box = display.outside() == DisplayOutside::InternalTable
-            && display.inside() != DisplayInside::TableCell;
-        !display.is_inline_flow() && !internal_table_box
-    };
+    let contain_paint = styles.get_box().clone_contain().contains(Contain::PAINT)
+        && !display.is_inline_flow()
+        && containment_applies(doc, node_id);
     let overflow = styles.get_box();
     is_image
         || is_sub_doc
@@ -1006,7 +1048,17 @@ fn draw_box(
         cx.draw_sub_document(scene);
         cx.draw_input(scene);
         cx.draw_text_input_text(scene, content_position);
+        // `contain: paint` clips the box's own content — including a list marker, which
+        // stands outside the principal box — to the padding box, the same scrollport the
+        // descendants are cut to below.
+        let containment = paint_containment_clips(doc, fragment.node);
+        if containment {
+            scene.push_clip_layer(Fill::NonZero, frame, &cx.frame.padding_box_path());
+        }
         cx.draw_marker(scene, content_position, false);
+        if containment {
+            scene.pop_layer();
+        }
     }
     cx.maybe_pop_css_mask_layer(scene, mask_layer);
 }
