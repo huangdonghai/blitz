@@ -6,12 +6,11 @@ mod form_controls;
 mod mask;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
 use crate::color::{Color, ToColorColor};
-use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
@@ -27,7 +26,7 @@ use blitz_dom::node::{
     TextNodeData, TextOrientation,
 };
 use blitz_dom::{
-    BaseDocument, ElementData, FlowAxis, Node, NodeId, local_name,
+    BaseDocument, ElementData, Node, NodeId, local_name,
 };
 use blitz_traits::devtools::DevtoolSettings;
 
@@ -47,7 +46,6 @@ use style::{
 
 use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use peniko::{self, Fill, ImageData, ImageSampler};
-use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
 /// A view of the track positions reported by taffy in physical (left-to-right /
@@ -109,14 +107,6 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) initial_y: f64,
     /// The id of the document's root element (cached to avoid re-resolving it for every element)
     pub(crate) root_element_id: Option<NodeId>,
-    /// Boxes on the path from the root to a paged margin note. Their content
-    /// boxes clip the flow at fragment boundaries; the note is separately
-    /// clipped to its page's content area.
-    margin_note_ancestors: HashSet<NodeId>,
-    /// The page-fragment shift of each inline box inside a paged margin note,
-    /// keyed by node. The note painter moves its text into the fragment;
-    /// the box's element background and border have to move with it.
-    margin_note_shifts: RefCell<HashMap<NodeId, (usize, Vec2)>>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
     pub(crate) hovered_scrollbar: Option<blitz_dom::node::ScrollbarRef>,
@@ -128,6 +118,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) selection: SelectionPaint,
 
     // Pre-computed `Scene`s for each CustomWidget
+    #[cfg_attr(not(feature = "custom-widget"), allow(dead_code))]
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
 }
 
@@ -150,31 +141,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         );
         let layer_manager = LayerManager::default();
         let root_element_id = dom.try_root_element().map(|el| el.id);
-        let margin_note_ancestors = {
-            let mut ancestors = HashSet::new();
-            for (_, node) in dom.tree().iter() {
-                let has_fragments = node
-                    .element_data()
-                    .and_then(|element| element.inline_layout_data.as_ref())
-                    .is_some_and(|layout| {
-                        layout
-                            .margin_note_groups
-                            .iter()
-                            .any(|group| !group.page_fragments.is_empty())
-                    });
-                if !has_fragments {
-                    continue;
-                }
-                let mut current = Some(node.id);
-                while let Some(id) = current {
-                    if !ancestors.insert(id) {
-                        break;
-                    }
-                    current = dom.get_node(id).and_then(|node| node.parent);
-                }
-            }
-            ancestors
-        };
         Self {
             dom,
             scale,
@@ -183,8 +149,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             initial_x,
             initial_y,
             root_element_id,
-            margin_note_ancestors,
-            margin_note_shifts: RefCell::new(HashMap::new()),
             #[cfg(feature = "scrollbars")]
             hovered_scrollbar: dom.hovered_scrollbar(),
             #[cfg(feature = "scrollbars")]
@@ -193,117 +157,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection,
             custom_widget_scenes,
-        }
-    }
-
-    /// Draw the current tree to current render surface
-    /// Eventually we'll want the surface itself to be passed into the render function, along with things like the viewport
-    ///
-    /// This assumes styles are resolved and layout is complete.
-    /// Make sure you do those before trying to render
-    pub fn paint_scene(&self, scene: &mut impl PaintScene, _page: Option<usize>) {
-        if self.dom.has_pending_critical_resources() {
-            return;
-        }
-
-        // Simply render the document (the root element (note that this is not the same as the root node)))
-        // scene.reset();
-        let viewport_scroll = self.dom.as_ref().viewport_scroll();
-
-        // A document without a root element (e.g. an empty iframe sub-document) has
-        // nothing to paint.
-        let Some(root_element) = self.dom.as_ref().try_root_element() else {
-            return;
-        };
-        let root_id = root_element.id;
-        let bg_width = (self.width as f32).max(root_element.final_layout().size.width);
-        let bg_height = (self.height as f32).max(root_element.final_layout().size.height);
-
-        let background_color = {
-            let html_color = root_element
-                .primary_styles()
-                .map(|s| s.clone_background_color())
-                .unwrap_or(GenericColor::TRANSPARENT_BLACK);
-            if html_color == GenericColor::TRANSPARENT_BLACK {
-                root_element
-                    .children
-                    .iter()
-                    .find_map(|id| {
-                        self.dom
-                            .as_ref()
-                            .get_node(*id)
-                            .filter(|node| node.data.is_element_with_tag_name(&local_name!("body")))
-                    })
-                    .and_then(|body| body.primary_styles())
-                    .map(|style| {
-                        let current_color = style.clone_color();
-                        style
-                            .clone_background_color()
-                            .resolve_to_absolute(&current_color)
-                    })
-            } else {
-                let current_color = root_element.primary_styles().unwrap().clone_color();
-                Some(html_color.resolve_to_absolute(&current_color))
-            }
-        };
-
-        if let Some(bg_color) = background_color {
-            let bg_color = bg_color.as_srgb_color();
-            let rect = Rect::from_origin_size(
-                (self.initial_x, self.initial_y),
-                (bg_width as f64, bg_height as f64),
-            );
-            scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
-        }
-
-        // The root clip rectangle is the viewport (in screen coordinates, with the
-        // initial offset already subtracted). Elements outside of this are culled, and
-        // scrollports narrow this rectangle further for their descendants.
-        let viewport_clip_rect = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
-
-        let scroll = Vec2 {
-            x: self.initial_x - (viewport_scroll.x * self.scale),
-            y: self.initial_y - (viewport_scroll.y * self.scale),
-        };
-        self.render_element(
-            scene,
-            root_id,
-            Affine::translate(scroll),
-            viewport_clip_rect,
-            false,
-            None,
-        );
-
-        // Render debug overlay
-        if self.dom.devtools().highlight_hover {
-            if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-                render_debug_overlay(
-                    scene,
-                    self.dom,
-                    node_id,
-                    self.scale,
-                    self.initial_x,
-                    self.initial_y,
-                );
-            }
-        }
-        if let Some(node_id) = self.dom.devtools().highlight_node {
-            // Only nodes with element data have a layout to visualise
-            if self
-                .dom
-                .as_ref()
-                .get_node(node_id)
-                .is_some_and(|node| node.element_data().is_some())
-            {
-                render_debug_overlay(
-                    scene,
-                    self.dom,
-                    node_id,
-                    self.scale,
-                    self.initial_x,
-                    self.initial_y,
-                );
-            }
         }
     }
 
@@ -322,8 +175,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
-        band_applied: bool,
-        frag: Option<Fragmentainer>,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
@@ -383,7 +234,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // The root element's overflow is propagated to the viewport (which is clipped by the
         // window/surface bounds), so the root element must not clip its own overflow.
         let is_root_element = self.root_element_id == Some(node_id);
-        let mut should_clip = !is_root_element
+        let should_clip = !is_root_element
             && (is_image
                 || is_sub_doc
                 || is_text_input
@@ -440,42 +291,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None => Affine::IDENTITY,
         };
 
-        let mut transform = parent_style_transform
+        let transform = parent_style_transform
             * Affine::translate(box_position)
             * node.transform().as_deref().copied().unwrap_or_default()
             * combine_transform;
-        // An inline box in a page-fragmented margin note lives in the note's
-        // shared layout. The note painter gives its text a page-fragment
-        // shift; give the box's background and border the same shift so the
-        // two stay aligned.
-        if let Some(fragment) = frag
-            && let Some(&(page_index, shift)) = self.margin_note_shifts.borrow().get(&node_id)
-            && page_index == fragment.index
-        {
-            transform = transform.then_translate(shift);
-        }
-
-        // A box that a fragmentainer cuts, and that asks for `box-decoration-break: clone`, is drawn
-        // as its fragment: its own border box shortened to the band, and its content moved inside
-        // the border and padding the break added.
-        let piece = clone_fragment(node, node.final_layout(), transform, frag, self.scale);
-        let clone_content_empty = piece.as_ref().is_some_and(|piece| {
-            frag.is_some_and(|frag| frag.page_flow && (frag.outer_start || frag.outer_end))
-                && match piece.frag.axis {
-                    FlowAxis::Y => piece.frag.rect.height() <= 0.5,
-                    FlowAxis::X => piece.frag.rect.width() <= 0.5,
-                }
-        });
-        let transform = match &piece {
-            Some(piece) => transform.then_translate(piece.moved),
-            None => transform,
-        };
-        // A fragment cuts its own content to what stands inside the border and padding the break
-        // added, whatever the box's overflow asked for. The root element's overflow belongs to the
-        // viewport rather than to itself, and the band already cuts it.
-        if piece.is_some() && !is_root_element && !self.margin_note_ancestors.contains(&node_id) {
-            should_clip = true;
-        }
 
         // `transform` already maps layout coordinates into the scene's output
         // coordinates. `clip_rect` is in those same coordinates, so the box
@@ -551,35 +370,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             *node.final_layout(),
             transform,
             clip_rect,
-            frag.filter(|frag| frag.page_flow && self.margin_note_ancestors.contains(&node.id))
-                .map(|frag| frag.rect.intersect(clip_rect))
-                .filter(|clip| clip.area() > 0.0),
-            band_applied,
-            frag,
             custom_widget_scene,
         );
-
-        // The fragment is a box: its border box is what the band left of the original, so every
-        // decoration is drawn around it, and its content is cut to what stands inside them.
-        if let Some(piece) = &piece {
-            cx.frame = CssBox::new(
-                piece.rect,
-                cx.frame.border_width,
-                cx.frame.padding_width,
-                cx.frame.outline_width,
-                cx.frame.border_radii.clone(),
-            );
-            cx.frag = Some(piece.frag);
-        }
 
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
         // scrolled out of view is culled rather than drawn and clipped away. The box used
         // here matches the clip applied to the content below.
         let child_clip_rect = if should_clip {
-            let clip_box = if clone_content_empty {
-                cx.frame.border_box_path()
-            } else if is_text_input || piece.is_some() {
+            let clip_box = if is_text_input {
                 cx.frame.content_box_path()
             } else {
                 cx.frame.padding_box_path()
@@ -675,11 +474,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.stroke_devtools(scene);
 
                         // TODO: allow layers with opacity to be unclipped (overflow: visible)
-                        // A fragment is cut to its own content box: the border and padding the break
-                        // cloned sit between that box and the band, and content belongs to neither.
-                        let clip = if clone_content_empty {
-                            &cx.frame.border_box_path()
-                        } else if is_text_input || piece.is_some() {
+                        let clip = if is_text_input {
                             &cx.frame.content_box_path()
                         } else {
                             &cx.frame.padding_box_path()
@@ -705,13 +500,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     x: -node.scroll_offset().x * self.scale,
                                     y: -node.scroll_offset().y * self.scale,
                                 });
-                                // The content of a fragment stands inside the border and padding
-                                // its cut added, so it slides along the flow from where the box
-                                // would have drawn it.
-                                if let Some(piece) = &piece {
-                                    cx.transform = cx.transform.then_translate(piece.shift);
-                                }
-                                cx.draw_content_fragmented(
+                                cx.draw_content(
                                     scene,
                                     content_position,
                                     child_clip_rect,
@@ -745,7 +534,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
-        frag: Option<Fragmentainer>,
     ) {
         let node = &self.dom.as_ref().tree()[node_id];
 
@@ -755,8 +543,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 node_id,
                 parent_style_transform,
                 clip_rect,
-                false,
-                frag,
             ),
             NodeData::Text(TextNodeData { .. }) => {
                 // Text nodes should never be rendered directly
@@ -775,9 +561,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         layout: Layout,
         transform: Affine,
         clip_rect: Rect,
-        page_content_clip: Option<Rect>,
-        band_applied: bool,
-        frag: Option<Fragmentainer>,
         custom_widget_scene: Option<&'a Scene>,
     ) -> ElementCx<'dom, 'a> {
         let style = node
@@ -807,9 +590,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             clip_rect,
-            page_content_clip,
-            band_applied,
-            frag,
             #[cfg(feature = "svg")]
             svg: match element.image_data() {
                 Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
@@ -869,18 +649,6 @@ struct ElementCx<'dom, 'a> {
     /// The visible region, in screen coordinates: what descendants may be culled
     /// against (see [`ElementCx::local_cull_rect`]).
     clip_rect: Rect,
-    /// The page's content band for an inline root that also paints margin
-    /// notes. Ordinary text, inline notes, and margin notes stay inside this
-    /// clip; the sheet's outer margin is not a note area.
-    page_content_clip: Option<Rect>,
-    /// Whether the caller already placed this box in one of its fragmentainers. A page sequence
-    /// is cut by [`BlitzDomPainter::paint_scene`] and a column box by
-    /// [`ElementCx::draw_content_fragmented`]; either way the content below is drawn once per
-    /// fragment, and cutting it again would move and clip it twice.
-    band_applied: bool,
-    /// The fragmentainer this box's content is cut by, when the box stands in a fragmented flow.
-    /// A box that cloned its own decoration replaces it with its fragment's content box.
-    frag: Option<Fragmentainer>,
     #[cfg(feature = "svg")]
     svg: Option<&'dom blitz_dom::node::SvgImageData>,
     text_input: Option<&'dom TextInputData>,
@@ -987,252 +755,6 @@ fn widest(one: Insets, other: Insets) -> Insets {
     )
 }
 
-/// Whether the out-of-flow children of a box take part in a fragmentainer.
-///
-/// A box positioned against a multi-column container as a whole is not part of the flow the
-/// container cut into columns, so it belongs to no band: sliding it along with each band paints one
-/// box once per column at a different place, and clipping it to a band hides the rest of it
-/// (`nested-oofs-in-relative-multicol`, `out-of-flow-in-multicolumn-094`). Such a box is drawn
-/// against the container itself — while a box that stands inside a *fragmented* box's own flow,
-/// whose containing block is one of its bands, does move with that band and is left in place by
-/// [`OofChildren::All`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OofChildren {
-    /// Draw them with everything else, against the band the parent was drawn into.
-    All,
-    /// Leave them to the fragmented box's own pass.
-    Skip,
-    /// Draw only them, against the box as a whole.
-    Only,
-}
-
-/// Whether a fragmentainer left each end of this box alone: `(start whole, end whole)` along the
-/// flow. A box that begins at or after the fragmentainer's near edge, or ends at or before its far
-/// one, has that edge as its own — decoration there is the box's, not decoration a break removed.
-///
-/// The box's rect is taken the way [`clone_fragment`] takes it, from its own transform, so the
-/// comparison happens in the space the band was laid out in; a box reached through a rotated or
-/// scaled ancestor reports whole at neither end, which leaves the older, tighter clip in place.
-fn box_whole_in_band(
-    node: &Node,
-    transform: Affine,
-    frag: Fragmentainer,
-    scale: f64,
-) -> (bool, bool) {
-    let Some(on_canvas) = box_on_canvas(node, transform, scale) else {
-        return (false, false);
-    };
-    match frag.axis {
-        FlowAxis::Y => (
-            on_canvas.y0 >= frag.rect.y0 - 0.5,
-            on_canvas.y1 <= frag.rect.y1 + 0.5,
-        ),
-        FlowAxis::X => (
-            on_canvas.x0 >= frag.rect.x0 - 0.5,
-            on_canvas.x1 <= frag.rect.x1 + 0.5,
-        ),
-    }
-}
-
-/// A child's border box in canvas coordinates, or `None` for a transform that
-/// cannot be compared axis-aligned with a band.
-fn box_on_canvas(node: &Node, transform: Affine, scale: f64) -> Option<Rect> {
-    let layout = node.final_layout();
-    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
-    if sx != 1.0 || ky != 0.0 || kx != 0.0 || sy != 1.0 {
-        return None;
-    }
-    // The child's own place in the flow, not the container's origin: `render_node` slides a child by
-    // its `location` when it draws it, so a rect built at `Point::ZERO` answers "is this box whole in
-    // this band?" for a box sitting at the top of the container whatever child it is. That made
-    // `whole_start` false for every child below the band's near edge, and so refused the near-edge
-    // widening to the one box that needed it -- `multicol-span-all-children-height-001`'s spanner,
-    // whose 1px outline begins exactly on its band's near edge and was shaved by it.
-    let origin = Point::new(
-        layout.location.x as f64 * scale,
-        layout.location.y as f64 * scale,
-    );
-    Some(transform.transform_rect_bbox(Rect::from_origin_size(
-        origin,
-        Size::new(
-            layout.size.width as f64 * scale,
-            layout.size.height as f64 * scale,
-        ),
-    )))
-}
-
-/// Whether a box asks that the decoration of each of its fragments be drawn whole — which is why
-/// such a box may bleed past a break: wherever the band cut it, it draws its own edge there.
-fn clones_decorations(node: &Node) -> bool {
-    use style::properties::generated::longhands::box_decoration_break::computed_value::T as BoxDecorationBreak;
-    node.primary_styles().is_some_and(|styles| {
-        matches!(
-            styles.get_border().box_decoration_break,
-            BoxDecorationBreak::Clone
-        )
-    })
-}
-
-/// One fragmentainer, as the paint of the flow it holds needs to know it: where it cuts, and where
-/// the flow simply ends.
-#[derive(Clone, Copy)]
-struct Fragmentainer {
-    /// The band's own rectangle on the canvas, before any decoration is allowed past it.
-    rect: Rect,
-    /// The axis the flow advances along, which is the axis a box is cut on.
-    axis: FlowAxis,
-    /// Which page band this fragment belongs to.
-    index: usize,
-    /// Whether this fragment is a printed page rather than a column in a
-    /// multi-column flow.
-    page_flow: bool,
-    /// Whether the near edge along the flow is where the flow starts, and the same at the far edge.
-    /// A box may bleed what it draws outside its border box past an end of the flow, but never past
-    /// a break, because the next fragmentainer is what lies there.
-    outer_start: bool,
-    outer_end: bool,
-}
-
-impl Fragmentainer {
-    /// The rectangle one box of the flow is cut to: the fragmentainer widened by what that box
-    /// draws outside its own border box along the cross axis, and along the flow where the box's
-    /// decoration there is its own rather than decoration lost to a break — at an end of the flow,
-    /// or where the band never cut the box, or where the box clones what each fragment draws.
-    fn clip_for(&self, bleed: Insets, scale: f64, whole_start: bool, whole_end: bool) -> Rect {
-        let Insets { x0, y0, x1, y1 } = bleed;
-        let (x0, y0, x1, y1) = (x0 * scale, y0 * scale, x1 * scale, y1 * scale);
-        let (start, end) = (self.outer_start || whole_start, self.outer_end || whole_end);
-        match self.axis {
-            FlowAxis::Y => Rect::new(
-                self.rect.x0 - x0,
-                self.rect.y0 - if start { y0 } else { 0.0 },
-                self.rect.x1 + x1,
-                self.rect.y1 + if end { y1 } else { 0.0 },
-            ),
-            // A vertical flow runs left to right for now; `vertical-rl` will ask for the other end.
-            FlowAxis::X => Rect::new(
-                self.rect.x0 - if start { x0 } else { 0.0 },
-                self.rect.y0 - y0,
-                self.rect.x1 + if end { x1 } else { 0.0 },
-                self.rect.y1 + y1,
-            ),
-        }
-    }
-}
-
-/// What one box looks like cut by a fragmentainer when it asks for `box-decoration-break: clone`:
-/// the fragment is decorated as its own box, and its content moves inside the border and padding
-/// the cut adds.
-struct Piece {
-    /// The fragment's own border box, in coordinates whose origin is the fragment's near corner.
-    rect: Rect,
-    /// How far the box's own drawing origin moves to the fragment's.
-    moved: Vec2,
-    /// How much further its content moves in from the cut, along the flow.
-    shift: Vec2,
-    /// The fragmentainer the content is cut to: the fragment's content box, because the border and
-    /// padding the clone adds at the cut sit between the fragment's own edge and its content.
-    frag: Fragmentainer,
-}
-
-/// The fragment a fragmentainer cuts out of a box that asks for its decorations cloned, or `None`
-/// when the box is drawn as itself.
-///
-/// `transform` maps the box's own coordinates — its border box standing at the origin — on to the
-/// canvas, where the band has already slid it. A box the band leaves whole needs nothing of this:
-/// its own decorations are its fragment's.
-fn clone_fragment(
-    node: &Node,
-    layout: &Layout,
-    transform: Affine,
-    frag: Option<Fragmentainer>,
-    scale: f64,
-) -> Option<Piece> {
-    if !clones_decorations(node) {
-        return None;
-    }
-    let frag = frag?;
-    // Only a box that reaches the canvas by sliding its own coordinates along it has a fragment
-    // that is a box: under a rotated or scaled ancestor the cut would have to be taken in that
-    // space rather than this one.
-    let [sx, ky, kx, sy, _, _] = transform.as_coeffs();
-    if sx != 1.0 || ky != 0.0 || kx != 0.0 || sy != 1.0 {
-        return None;
-    }
-    let on_canvas = transform.transform_rect_bbox(Rect::from_origin_size(
-        Point::ZERO,
-        Size::new(
-            layout.size.width as f64 * scale,
-            layout.size.height as f64 * scale,
-        ),
-    ));
-    let hit = on_canvas.intersect(frag.rect);
-    // A fragmentainer cuts along the flow only: a box wider than the column it stands in is not
-    // broken for that, so the cross axis keeps the box's own measure.
-    let piece = match frag.axis {
-        FlowAxis::Y => Rect::new(on_canvas.x0, hit.y0, on_canvas.x1, hit.y1),
-        FlowAxis::X => Rect::new(hit.x0, on_canvas.y0, hit.x1, on_canvas.y1),
-    };
-    // Where the band's edges fell inside the box. A break adds a border and padding to the
-    // fragment; an end of the flow adds nothing, because the box's own edge is already there.
-    let (cut_start, cut_end) = match frag.axis {
-        FlowAxis::Y => (
-            on_canvas.y0 < frag.rect.y0 - 0.5,
-            on_canvas.y1 > frag.rect.y1 + 0.5,
-        ),
-        FlowAxis::X => (
-            on_canvas.x0 < frag.rect.x0 - 0.5,
-            on_canvas.x1 > frag.rect.x1 + 0.5,
-        ),
-    };
-    // A box the band does not reach along the flow is not fragmenting here at all: some other band
-    // holds it, and this one must not draw a line where its edge clipped the box to nothing.
-    let depth = match frag.axis {
-        FlowAxis::Y => piece.height(),
-        FlowAxis::X => piece.width(),
-    };
-    if depth <= 0.5 {
-        return None;
-    }
-    if !(cut_start || cut_end) {
-        return None;
-    }
-    let moved = piece.origin() - on_canvas.origin();
-    // The fragment's content box on the canvas: the decoration transform slides the fragment's own
-    // origin, which is where `piece` already sits.
-    let (left, top) = (
-        (layout.border.left + layout.padding.left) as f64 * scale,
-        (layout.border.top + layout.padding.top) as f64 * scale,
-    );
-    let (right, bottom) = (
-        (layout.border.right + layout.padding.right) as f64 * scale,
-        (layout.border.bottom + layout.padding.bottom) as f64 * scale,
-    );
-    let content = Rect::new(
-        piece.x0 + left,
-        piece.y0 + top,
-        piece.x1 - right,
-        piece.y1 - bottom,
-    );
-    Some(Piece {
-        rect: Rect::from_origin_size(Point::ZERO, piece.size()),
-        moved,
-        shift: Vec2::ZERO,
-        frag: Fragmentainer {
-            // Never wider than the band: the fragment's content box may reach past a column the box
-            // itself overflows, and its children are cut to the column, not to the box.
-            rect: content.intersect(frag.rect),
-            axis: frag.axis,
-            index: frag.index,
-            page_flow: frag.page_flow,
-            // An edge of the content box that is not a cut leads into the box's own padding, which
-            // its children may overflow; an edge the break put there cuts them.
-            outer_start: !cut_start,
-            outer_end: !cut_end,
-        },
-    })
-}
-
 impl ElementCx<'_, '_> {
     /// The border box of the nearest multi-column ancestor, in screen
     /// coordinates. A table that overflows the column count is still clipped
@@ -1322,9 +844,6 @@ impl ElementCx<'_, '_> {
             element: self.element,
             transform: self.transform.then_translate(offset),
             clip_rect: self.clip_rect,
-            page_content_clip: self.page_content_clip,
-            band_applied: self.band_applied,
-            frag: self.frag,
             #[cfg(feature = "svg")]
             svg: self.svg,
             text_input: self.text_input,
@@ -1467,10 +986,6 @@ impl ElementCx<'_, '_> {
     /// coordinates, so the region has to be mapped back through the same screen
     /// offset the culling in `render_element` uses.
     fn local_cull_rect(&self, transform: Affine) -> Rect {
-        self.local_cull_rect_for(transform, self.clip_rect)
-    }
-
-    fn local_cull_rect_for(&self, transform: Affine, clip_rect: Rect) -> Rect {
         let screen = transform;
         // A degenerate transform has no visible region to speak of; cull nothing
         // rather than guess at one.
@@ -1482,7 +997,7 @@ impl ElementCx<'_, '_> {
                 f64::INFINITY,
             );
         }
-        screen.inverse().transform_rect_bbox(clip_rect)
+        screen.inverse().transform_rect_bbox(self.clip_rect)
     }
 
     fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
@@ -1530,12 +1045,7 @@ impl ElementCx<'_, '_> {
             }
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
-            let content_clip = self.page_content_clip;
-            if let Some(clip) = content_clip {
-                scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-            }
-            let cull_rect =
-                self.local_cull_rect_for(transform, content_clip.unwrap_or(self.clip_rect));
+            let cull_rect = self.local_cull_rect(transform);
 
             // Render inline element backgrounds (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
@@ -1601,9 +1111,6 @@ impl ElementCx<'_, '_> {
                 &self.context.selection,
                 &mut draw_text_context,
             );
-            if content_clip.is_some() {
-                scene.pop_layer();
-            }
             // A fragment's boxes are already in the flow's page coordinates, so
             // only the crop of the current page moves them into the scene.
             let page_translation =
@@ -1616,9 +1123,6 @@ impl ElementCx<'_, '_> {
                             f64::from(group.inline_dx) * self.scale,
                             f64::from(group.inline_dy) * self.scale,
                         ));
-                    if let Some(clip) = self.page_content_clip {
-                        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-                    }
                     crate::text::stroke_margin_note_group(
                         scene,
                         group,
@@ -1632,54 +1136,13 @@ impl ElementCx<'_, '_> {
                         &self.context.selection,
                         &mut draw_text_context,
                     );
-                    if self.page_content_clip.is_some() {
-                        scene.pop_layer();
-                    }
                 } else {
                     for fragment in &group.page_fragments {
-                        if self
-                            .frag
-                            .is_some_and(|frag| frag.index != fragment.page_index)
-                        {
-                            continue;
-                        }
                         let note_transform = transform
                             * Affine::translate((
                                 f64::from(group.inline_dx) * self.scale,
                                 f64::from(group.inline_dy) * self.scale,
                             ));
-                        let shift = crate::text::margin_note_fragment_shift(
-                            group,
-                            fragment,
-                            self.context.dom,
-                            note_transform,
-                            page_transform,
-                            self.scale,
-                            self.node.id,
-                        );
-                        {
-                            let mut shifts = self.context.margin_note_shifts.borrow_mut();
-                            let lines = group
-                                .layout
-                                .lines()
-                                .skip(fragment.line_start)
-                                .take(fragment.line_end.saturating_sub(fragment.line_start));
-                            for line in lines {
-                                for item in line.items() {
-                                    let parley::PositionedLayoutItem::InlineBox(inline_box) = item
-                                    else {
-                                        continue;
-                                    };
-                                    shifts.insert(
-                                        NodeId::from_u64(inline_box.id),
-                                        (fragment.page_index, shift),
-                                    );
-                                }
-                            }
-                        }
-                        if let Some(clip) = self.page_content_clip {
-                            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-                        }
                         crate::text::stroke_margin_note_group(
                             scene,
                             group,
@@ -1693,9 +1156,6 @@ impl ElementCx<'_, '_> {
                             &self.context.selection,
                             &mut draw_text_context,
                         );
-                        if self.page_content_clip.is_some() {
-                            scene.pop_layer();
-                        }
                     }
                 }
             }
@@ -1919,168 +1379,14 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    /// The rule in the gutter of every column that has one.
-    ///
-    /// A rule is centred on the middle of the gutter — Chrome draws a 4px rule in a 20px gap at
-    /// x 98..102 of a column that ends at 90 — and it is as deep as the fragmentainer rather than
-    /// as deep as the content that happens to fill it. It belongs to the gutter and not to a
-    /// column, so it is drawn outside the per-band clips, which would cut it in half.
-    fn draw_column_rules(&self, scene: &mut impl PaintScene) {
-        use style::values::computed::BorderStyle;
-        // Only a multi-column container has gutters to rule; the plan of a page sequence puts
-        // its pages one below the other and its `stride` is the paper, not a column pitch.
-        if !self.node.is_multicol_box() {
-            return;
-        }
-        let column = self.style.get_column();
-        if matches!(
-            column.column_rule_style,
-            BorderStyle::None | BorderStyle::Hidden
-        ) {
-            return;
-        }
-        let width = column.column_rule_width.0.to_f32_px().max(0.0);
-        if width <= 0.0 {
-            return;
-        }
-        let color = column
-            .column_rule_color
-            .resolve_to_absolute(&self.style.clone_color())
-            .as_srgb_color();
-        if color == peniko::Color::TRANSPARENT {
-            return;
-        }
-        let Some(plan) = self.node.break_plan.as_deref() else {
-            return;
-        };
-        let left = self.frame.content_box.origin().x as f32;
-        for band in plan.bands.iter() {
-            // The leftmost fragmentainer of a row — and a box that spans every column — has no
-            // gutter to its left.
-            let gutter = plan.stride - band.cross;
-            if band.origin.x <= left + 0.5 || gutter <= 0.0 {
-                continue;
-            }
-            let centre = band.origin.x - gutter / 2.0;
-            let rect = Rect::new(
-                (centre - width / 2.0) as f64 * self.scale,
-                band.origin.y as f64 * self.scale,
-                (centre + width / 2.0) as f64 * self.scale,
-                (band.origin.y + band.depth) as f64 * self.scale,
-            );
-            scene.fill(Fill::NonZero, self.transform, color, None, &rect);
-        }
-    }
-
-    /// The content of a box — its text, its replaced parts, its children — drawn once, or once
-    /// per fragmentainer when the box has a break plan. A fragmented box's own background and
-    /// border are *not* repeated: a multi-column container is one box with the columns inside it.
-    /// What repeats is the content, shifted and cut to each column.
-    fn draw_content_fragmented(
-        &mut self,
-        scene: &mut impl PaintScene,
-        content_position: Point,
-        clip_rect: Rect,
-    ) {
-        let plan = if self.band_applied {
-            None
-        } else {
-            self.node.break_plan.as_deref()
-        };
-        let Some(plan) = plan else {
-            self.draw_content(scene, content_position, clip_rect);
-            return;
-        };
-        let base = self.transform;
-        self.draw_column_rules(scene);
-        let last = plan.bands.len().saturating_sub(1);
-        for (index, band) in plan.bands.iter().enumerate() {
-            let shift = plan.translate(band);
-            let fragment = plan.fragment_rect(band);
-            let own = Rect::new(
-                fragment.left as f64 * self.scale,
-                fragment.top as f64 * self.scale,
-                fragment.right as f64 * self.scale,
-                fragment.bottom as f64 * self.scale,
-            );
-            // Measured against `base`, not the running transform: the loop moves `self.transform`
-            // for the band it draws, and a later band's clip would inherit the earlier shift.
-            let band_rect = base.transform_rect_bbox(own);
-            let clip = band_rect.intersect(clip_rect);
-            #[cfg(debug_assertions)]
-            if std::env::var_os("CUOTUO_DEBUG_PAINT").is_some() {
-                eprintln!(
-                    "paint band {index}: flow {:.1}..{:.1} clip x {:.1}..{:.1} y {:.1}..{:.1} shift ({:.1},{:.1})",
-                    band.start, band.end, clip.x0, clip.x1, clip.y0, clip.y1, shift.x, shift.y,
-                );
-            }
-            if clip.area() <= 0.0 {
-                continue;
-            }
-            self.transform = base.then_translate(Vec2 {
-                x: shift.x as f64 * self.scale,
-                y: shift.y as f64 * self.scale,
-            });
-            // Culling alone cannot do this: it drops boxes that fall entirely outside the clip,
-            // and a box that straddles the column edge would paint whole in both columns.
-            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-            self.draw_own_content(scene, content_position, false);
-            scene.pop_layer();
-            // Each child is cut to the fragmentainer in a layer of its own, widened by whatever it
-            // draws outside its own box: a break that left the child whole must not shave the
-            // outline it draws around itself, nor the side of a shadow that reaches into the gutter.
-            let frag = Fragmentainer {
-                rect: band_rect,
-                axis: plan.axis,
-                index,
-                page_flow: false,
-                outer_start: index == 0,
-                outer_end: index == last,
-            };
-            self.draw_children(
-                scene,
-                self.transform,
-                clip_rect,
-                Some(frag),
-                OofChildren::Skip,
-            );
-        }
-        // The boxes positioned against this container as a whole, once, where they were placed —
-        // after the bands, so that they cover the columns they are painted over as they do in
-        // Chrome. A negative-z out-of-flow child is drawn in the same pass, which is a known
-        // simplification.
-        self.transform = base;
-        self.draw_children(scene, base, clip_rect, None, OofChildren::Only);
-        // A list item that columns its own content keeps its marker with the box, outside the first
-        // fragmentainer's edge; the band clip would cut it away, and the line it would otherwise
-        // lean on is a column's, not the box's.
-        self.draw_marker(scene, content_position, true);
-    }
-
+    /// The content of a box: its own painting and its children.
     fn draw_content(&self, scene: &mut impl PaintScene, content_position: Point, clip_rect: Rect) {
-        self.draw_own_content(scene, content_position, true);
-        // A box of a fragmented flow cuts its own children by the band that cuts it, so that a
-        // decoration they draw outside their boxes is not shaved by an ancestor's clip. Its
-        // out-of-flow children move with it: their containing block is a fragment of this flow.
-        self.draw_children(
-            scene,
-            self.transform,
-            clip_rect,
-            self.frag,
-            OofChildren::All,
-        );
+        self.draw_own_content(scene, content_position);
+        self.draw_children(scene, self.transform, clip_rect);
     }
 
-    /// What a box draws itself: its text, its replaced parts, its marker. Its children are not
-    /// part of this, because a fragmented box cuts them one by one — and so is the marker of a box
-    /// that columns its own content, which stands with the box rather than in a column, so it is
-    /// drawn by the pass that ends the band loop (`with_marker` false here for such a box).
-    fn draw_own_content(
-        &self,
-        scene: &mut impl PaintScene,
-        content_position: Point,
-        with_marker: bool,
-    ) {
+    /// What a box draws itself: its text, its replaced parts, its marker.
+    fn draw_own_content(&self, scene: &mut impl PaintScene, content_position: Point) {
         self.draw_image(scene);
         #[cfg(feature = "svg")]
         self.draw_svg(scene);
@@ -2090,103 +1396,15 @@ impl ElementCx<'_, '_> {
         self.draw_input(scene);
         self.draw_text_input_text(scene, content_position);
         self.draw_inline_layout(scene, content_position);
-        if with_marker {
-            self.draw_marker(scene, content_position, false);
-        }
-    }
-
-    /// One child of a fragmented box, cut to the fragmentainer the child stands in, widened by the
-    /// decoration that child draws outside its own border box.
-    fn render_fragment_child(
-        &self,
-        scene: &mut impl PaintScene,
-        child_id: NodeId,
-        transform: Affine,
-        frag: Fragmentainer,
-        clip_rect: Rect,
-    ) {
-        let child = &self.context.dom.as_ref().tree()[child_id];
-        if let Some(on_canvas) = box_on_canvas(child, transform, self.scale) {
-            let slack = 256.0 * self.scale;
-            let cull = clip_rect.inflate(slack, slack);
-            if on_canvas.x1 < cull.x0
-                || on_canvas.x0 > cull.x1
-                || on_canvas.y1 < cull.y0
-                || on_canvas.y0 > cull.y1
-            {
-                return;
-            }
-        }
-        let bleed = decoration_bleed(child);
-        // Where the band never cut this child, its edge along the flow is the box's own edge and not
-        // a break: an outline or shadow drawn there belongs on the canvas, even though it falls
-        // outside the fragmentainer. `multicol-span-all-children-height-001` is that case — the
-        // spanner's 1px outline vanished on the rows where its fragment begins, because the clip
-        // treated that edge as though the break had taken the decoration away with it.
-        let (whole_start, whole_end) = box_whole_in_band(child, transform, frag, self.scale);
-        let cloned = clones_decorations(child);
-        // A page already has one clip layer around the sheet. A child wholly
-        // inside its page fragment cannot paint across another page, so it can
-        // share that layer instead of adding one of its own.
-        if frag.page_flow && whole_start && whole_end && !cloned {
-            self.render_node(scene, child_id, transform, clip_rect, Some(frag));
-            return;
-        }
-        // Every child is cut to its fragment, margin-note ancestors included: the note itself is
-        // clipped to the page's content area where it is painted, so it no longer needs the whole
-        // paper. Keeping the paper clip for those ancestors let a page row paint its neighbours'
-        // slices into the sheet's margins.
-        let mut clip = frag
-            .clip_for(
-                bleed,
-                self.scale,
-                cloned || whole_start,
-                cloned || whole_end,
-            )
-            .intersect(clip_rect);
-        // At an end fragment the clone padding can consume the whole content
-        // box. Keep descendants inside the fragment's border box instead of
-        // dropping them on the zero-area content edge.
-        if clip.area() <= 0.0
-            && frag.page_flow
-            && (frag.outer_start || frag.outer_end)
-            && clip_rect.area() > 0.0
-        {
-            clip = clip_rect;
-        }
-        #[cfg(debug_assertions)]
-        if std::env::var_os("CUOTUO_DEBUG_PAINT").is_some() {
-            eprintln!(
-                "  child {:?} bleed {:.1} whole ({whole_start},{whole_end}) clip x {:.1}..{:.1} y {:.1}..{:.1}",
-                child.element_data().map(|e| e.name.local.to_string()),
-                bleed.y0,
-                clip.x0,
-                clip.x1,
-                clip.y0,
-                clip.y1,
-            );
-        }
-        if clip.area() <= 0.0 {
-            return;
-        }
-        scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
-        self.render_node(scene, child_id, transform, clip, Some(frag));
-        scene.pop_layer();
+        self.draw_marker(scene, content_position, false);
     }
 
     /// The children of a box, in paint order.
-    ///
-    /// `band` is the fragmentainer a fragmented box is being drawn into: with one, every child is
-    /// clipped to it in a layer of its own, so that a child the break left whole keeps the outline
-    /// it draws outside its own box. `oof` says what becomes of the children that stand outside the
-    /// flow — see [`OofChildren`].
     fn draw_children(
         &self,
         scene: &mut impl PaintScene,
         parent_style_transform: Affine,
         clip_rect: Rect,
-        band: Option<Fragmentainer>,
-        oof: OofChildren,
     ) {
         let repeated_table_cells: HashSet<NodeId> =
             if let blitz_dom::node::SpecialElementData::TableRoot(table) =
@@ -2204,37 +1422,17 @@ impl ElementCx<'_, '_> {
             } else {
                 HashSet::new()
             };
-        let takes_part = |child: &Node| match oof {
-            OofChildren::All => true,
-            OofChildren::Skip => !child.is_out_of_flow(),
-            OofChildren::Only => child.is_out_of_flow(),
-        };
 
         // Negative z_index hoisted nodes
-
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                if !takes_part(&self.context.dom.as_ref().tree()[hoisted_child.node_id]) {
-                    continue;
-                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
                 let transform = parent_style_transform.pre_translate(pos);
-                match band {
-                    Some(frag) => self.render_fragment_child(
-                        scene,
-                        hoisted_child.node_id,
-                        transform,
-                        frag,
-                        clip_rect,
-                    ),
-                    None => {
-                        self.render_node(scene, hoisted_child.node_id, transform, clip_rect, band)
-                    }
-                }
+                self.render_node(scene, hoisted_child.node_id, transform, clip_rect);
             }
         }
 
@@ -2245,13 +1443,9 @@ impl ElementCx<'_, '_> {
                     continue;
                 }
                 // Fixed-position children of the root element are positioned against
-                // the viewport and do not scroll with it, so cancel out the viewport
-                // scroll (applied in `paint_scene`). A fixed box contained by a
-                // transformed ancestor scrolls with it like any out-of-flow box.
+                // the viewport and do not scroll with it. A fixed box contained by a
+                // transformed ancestor scrolls with it like any other out-of-flow box.
                 let child = &self.context.dom.as_ref().tree()[*child_id];
-                if !takes_part(child) {
-                    continue;
-                }
                 let child_transform = if child.taffy_position() == taffy::Position::Fixed
                     && Some(self.node.id) == self.context.root_element_id
                 {
@@ -2263,43 +1457,20 @@ impl ElementCx<'_, '_> {
                 } else {
                     parent_style_transform
                 };
-                match band {
-                    Some(frag) => self.render_fragment_child(
-                        scene,
-                        *child_id,
-                        child_transform,
-                        frag,
-                        clip_rect,
-                    ),
-                    None => self.render_node(scene, *child_id, child_transform, clip_rect, band),
-                }
+                self.render_node(scene, *child_id, child_transform, clip_rect);
             }
         }
 
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                if !takes_part(&self.context.dom.as_ref().tree()[hoisted_child.node_id]) {
-                    continue;
-                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
                     y: position.y as f64 * self.scale,
                 };
                 let transform = parent_style_transform.pre_translate(pos);
-                match band {
-                    Some(frag) => self.render_fragment_child(
-                        scene,
-                        hoisted_child.node_id,
-                        transform,
-                        frag,
-                        clip_rect,
-                    ),
-                    None => {
-                        self.render_node(scene, hoisted_child.node_id, transform, clip_rect, band)
-                    }
-                }
+                self.render_node(scene, hoisted_child.node_id, transform, clip_rect);
             }
         }
     }
@@ -2460,27 +1631,26 @@ impl ElementCx<'_, '_> {
 
     fn draw_sub_document(&self, scene: &mut impl PaintScene) {
         if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
-            let scale = self.scale;
-            let width = self.frame.content_box.width() as u32;
-            let height = self.frame.content_box.height() as u32;
-
             // TODO: Support arbitrary transforms of subdocuments
             let translation = self.transform.translation();
-            let initial_x = translation.x + self.frame.content_box.origin().x;
-            let initial_y = translation.y + self.frame.content_box.origin().y;
-            // let transform = self.transform.then_translate(Vec2 { x, y });
-
-            let painter = BlitzDomPainter::new(
-                &sub_doc,
-                scale,
-                width,
-                height,
-                initial_x,
-                initial_y,
-                self.custom_widget_scenes,
-                false,
+            let origin = Vec2::new(
+                translation.x + self.frame.content_box.origin().x,
+                translation.y + self.frame.content_box.origin().y,
             );
-            painter.paint_scene(scene, None);
+            let content_clip = self
+                .transform
+                .transform_rect_bbox(self.frame.content_box)
+                .intersect(self.clip_rect);
+            if content_clip.area() <= 0.0 {
+                return;
+            }
+            crate::render::v2::paint_screen_page(
+                scene,
+                &sub_doc,
+                origin,
+                self.scale,
+                content_clip,
+            );
         }
     }
 

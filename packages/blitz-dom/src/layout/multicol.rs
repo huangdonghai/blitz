@@ -804,9 +804,8 @@ impl LayoutPassState<'_> {
         }
 
         // A paged container laid its columns out one page row per sheet; the rows, and so the
-        // sheets, start at the container's own block-start content edge. The v2 page driver
-        // fragments by the row grid; the v1 page plan anchors its own pages on the container's
-        // rows (but never on a spanning container) and keeps the plan it has always built.
+        // sheets, start at the container's own block-start content edge. The page driver
+        // fragments by the row grid and expands the paged container's rows itself.
         let plan_page_depth = if page_context || nested_rows {
             band_depth
         } else {

@@ -393,8 +393,6 @@ fn draw_margin_notes(
                             NodeId::from_u64(inline_box.id),
                             atom_transform,
                             clip,
-                            false,
-                            None,
                         );
                     }
                 }
@@ -555,9 +553,6 @@ fn draw_fragment(
                 element,
                 transform: frame,
                 clip_rect: clip,
-                page_content_clip: None,
-                band_applied: false,
-                frag: None,
                 #[cfg(feature = "svg")]
                 svg: match element.image_data() {
                     Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
@@ -1005,9 +1000,6 @@ fn draw_box(
         element,
         transform: frame,
         clip_rect: clip,
-        page_content_clip: None,
-        band_applied: false,
-        frag: None,
         #[cfg(feature = "svg")]
         svg: if screen {
             match element.image_data() {
@@ -1335,8 +1327,6 @@ fn draw_lines(
                     NodeId::from_u64(inline_box.id),
                     transform,
                     clip,
-                    false,
-                    None,
                 );
             }
         }

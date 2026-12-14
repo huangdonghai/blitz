@@ -68,6 +68,7 @@ impl SelectionPaint {
         self.ranges.get(&node).map_or(&[], Vec::as_slice)
     }
 
+    #[allow(dead_code)]
     pub fn into_geometry(self) -> SelectionGeometry {
         self.geometry.map_or_else(SelectionGeometry::default, RefCell::into_inner)
     }

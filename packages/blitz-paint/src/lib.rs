@@ -4,7 +4,6 @@
 #![allow(clippy::collapsible_if)]
 
 mod color;
-mod debug_overlay;
 mod filters;
 mod gradient;
 mod kurbo_css;
@@ -94,20 +93,13 @@ pub fn paint_page(
     height: u32,
     page: usize,
 ) {
-    let Some(size) = doc.page_box_size() else {
+    if doc.page_box_size().is_none() {
         return;
-    };
-    // A fragment-tree page's paper is wherever the pages before it end on the canvas;
-    // the v1 page plan counts a uniform paper instead.
-    let offset = if doc.fragment_tree().is_some() {
-        doc.page_stack_origin(page).map_or((0.0, 0.0), |(x, y)| {
-            (f64::from(x) * scale, f64::from(y) * scale)
-        })
-    } else if doc.page_flow_is_vertical() {
-        (f64::from(page as f32 * size.width) * scale, 0.0)
-    } else {
-        (0.0, f64::from(page as f32 * size.height) * scale)
-    };
+    }
+    // A page's paper is wherever the pages before it end on the canvas.
+    let offset = doc.page_stack_origin(page).map_or((0.0, 0.0), |(x, y)| {
+        (f64::from(x) * scale, f64::from(y) * scale)
+    });
     paint_region(scene, doc, scale, width, height, offset, Some(page), false);
 }
 
@@ -122,9 +114,7 @@ fn paint_region(
     page: Option<usize>,
     _capture_selection: bool,
 ) -> SelectionGeometry {
-    // A document is painted from its fragment tree, one page at a time. The v1 painter below
-    // (and the continuous-layout subdocument path) is only reached for a subdocument, which
-    // still paints through `BlitzDomPainter::paint_scene` with its own translation.
+    // A document is painted from its fragment tree, one page at a time.
     if let Some(tree) = doc.fragment_tree() {
         if doc.page_box_size().is_some() {
             let surface = peniko::kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height));

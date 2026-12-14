@@ -447,7 +447,7 @@ pub struct BreakPlan {
     /// content inside.
     pub depth: f32,
     /// For a multi-column container that lays its columns out one page row per sheet: how deep one
-    /// page row is. The page planner anchors a page sequence on such a container, so the page
+    /// page row is. The page driver lays the container out one row per sheet, so the page
     /// boundaries fall on its row boundaries instead of on the container's position on the paper.
     pub page_depth: Option<f32>,
     /// For a paged multi-column container: the distance between two page rows on the paper.
@@ -574,17 +574,6 @@ impl BreakPlan {
         }
     }
 
-    /// The far canvas line the plan paints to — the last fragmentainer's far edge — which is
-    /// how a caller sizes the picture a paged document is drawn into.
-    pub fn canvas_extent(&self) -> f32 {
-        match self.bands.last() {
-            Some(last) => match self.axis {
-                FlowAxis::Y => last.origin.y + self.stride,
-                FlowAxis::X => last.origin.x + self.stride,
-            },
-            None => 0.0,
-        }
-    }
 }
 
 impl BaseDocument {

@@ -91,7 +91,7 @@ impl BaseDocument {
         // Propagate damage flags (from mutation and restyles) up and down the tree
         let damage = self.propagate_damage_flags(root_node_id);
         if !damage.is_empty() {
-            self.invalidate_page_paint_membership();
+            self.invalidate_selection_order();
         }
         timer.record_time("damage");
 

@@ -2685,9 +2685,9 @@ impl BaseDocument {
 
         // A box that asked for more space than a page and could not be fragmented (an empty
         // body with a height, a monolithic block) still prints its overflow across the pages
-        // the v1 page plan counted: add the paper the root's own block size reaches, so page
-        // backgrounds and `:first`/`:left`/`:right` rules cover it. The pages the loop already
-        // filled count as far as each one reached; the last page carries the overflow.
+        // its extent reaches: add the paper the root's own block size and anchored boxes reach,
+        // so page backgrounds and `:first`/`:left`/`:right` rules cover it. The pages the loop
+        // already filled count as far as each one reached; the last page carries the overflow.
         let block_depth = if vertical_flow {
             start_area.width
         } else {

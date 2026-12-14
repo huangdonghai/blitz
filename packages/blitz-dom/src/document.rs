@@ -258,7 +258,7 @@ pub struct BaseDocument {
     /// Bumped whenever layout or a scroll offset can invalidate page-dependent
     /// caches such as the painted selection order. `resolve` bumps it for actual
     /// damage, not for every no-op resolve.
-    pub(crate) page_paint_epoch: u64,
+    pub(crate) selection_order_epoch: u64,
     /// Changes to the stylist [`Device`] that have been requested since the
     /// last [`resolve`](Self::resolve), to be applied (coalesced into a single
     /// device rebuild) at the start of the next resolve.
@@ -511,7 +511,7 @@ impl BaseDocument {
             fragment_tree: None,
             active_page: None,
             selection_segments: RefCell::new(None),
-            page_paint_epoch: 1,
+            selection_order_epoch: 1,
             has_margin_notes: false,
             margin_note_roots: Vec::new(),
             pending_device_changes: DeviceChanges::empty(),
@@ -632,8 +632,8 @@ impl BaseDocument {
         &self.nodes
     }
 
-    pub(crate) fn invalidate_page_paint_membership(&mut self) {
-        self.page_paint_epoch = self.page_paint_epoch.wrapping_add(1);
+    pub(crate) fn invalidate_selection_order(&mut self) {
+        self.selection_order_epoch = self.selection_order_epoch.wrapping_add(1);
     }
 
     pub fn id(&self) -> usize {
@@ -2551,7 +2551,7 @@ impl BaseDocument {
         if changes.is_empty() {
             return;
         }
-        self.invalidate_page_paint_membership();
+        self.invalidate_selection_order();
         self.pending_device_changes |= changes;
         self.shell_provider.request_redraw();
     }
@@ -2719,7 +2719,7 @@ impl BaseDocument {
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
         if scroll != self.nodes.viewport_scroll() {
-            self.invalidate_page_paint_membership();
+            self.invalidate_selection_order();
         }
         self.nodes.set_viewport_scroll(scroll);
     }

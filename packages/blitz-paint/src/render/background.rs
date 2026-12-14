@@ -1066,7 +1066,7 @@ impl ElementCx<'_, '_> {
         scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &self.clip_rect);
         for cell in header_cells {
             self.context
-                .render_node(scene, *cell, header_transform, self.clip_rect, self.frag);
+                .render_node(scene, *cell, header_transform, self.clip_rect);
         }
 
         if !footer_cells.is_empty() && body_slice > 0.0 {
@@ -1082,7 +1082,7 @@ impl ElementCx<'_, '_> {
             let footer_transform = self.transform * Affine::translate(Vec2::new(0.0, footer_top));
             for cell in footer_cells {
                 self.context
-                    .render_node(scene, *cell, footer_transform, self.clip_rect, self.frag);
+                    .render_node(scene, *cell, footer_transform, self.clip_rect);
             }
         }
         scene.pop_layer();
@@ -1104,13 +1104,13 @@ impl ElementCx<'_, '_> {
         }
         let Some((outer_id, outer)) = plans.last().copied() else {
             return (
-                self.frag.map_or(0, |frag| frag.index),
+                0,
                 self.clip_rect.height() / self.scale,
             );
         };
         if outer.stride <= 0.0 {
             return (
-                self.frag.map_or(0, |frag| frag.index),
+                0,
                 self.clip_rect.height() / self.scale,
             );
         }
@@ -1127,7 +1127,7 @@ impl ElementCx<'_, '_> {
         let stride = self.clip_rect.width() / self.scale;
         if stride <= 0.0 {
             return (
-                self.frag.map_or(0, |frag| frag.index),
+                0,
                 self.clip_rect.height() / self.scale,
             );
         }
@@ -1393,7 +1393,7 @@ impl ElementCx<'_, '_> {
     /// transparent root too, but in a paged flow every child box is painted
     /// inside its page band's clip, so the body's own paint cannot reach the
     /// page margins. Its colour still reaches the canvas through the root
-    /// colour propagation in `paint_scene`.
+    /// colour propagation in the screen painter.
     fn canvas_background_area(&self) -> Option<Rect> {
         (self.context.root_element_id == Some(self.node.id)).then(|| self.viewport_rect())
     }

@@ -298,12 +298,12 @@ fn margin_key(
 /// Build or reuse the painted-order segments for the current layout.
 fn segments(doc: &BaseDocument) -> Rc<Vec<Segment>> {
     if let Some((epoch, segments)) = doc.selection_segments.borrow().as_ref()
-        && *epoch == doc.page_paint_epoch
+        && *epoch == doc.selection_order_epoch
     {
         return Rc::clone(segments);
     }
     let segments = Rc::new(build_segments(doc));
-    *doc.selection_segments.borrow_mut() = Some((doc.page_paint_epoch, Rc::clone(&segments)));
+    *doc.selection_segments.borrow_mut() = Some((doc.selection_order_epoch, Rc::clone(&segments)));
     segments
 }
 
