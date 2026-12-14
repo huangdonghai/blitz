@@ -669,11 +669,23 @@ impl LayoutPassState<'_> {
                         // between its flex lines. A non-wrapping row is one band as tall as its
                         // tallest item: it stays whole, unless a forced break inside it asks
                         // for a page, which the planner still has to honour.
-                        let fragments_between_items = node.flex_fragments_between_items()
-                            || crate::layout::flex::subtree_has_forced_break(
-                                &*self,
-                                dom_node_id(node_id),
-                            );
+                        let lines_fragment = node.flex_fragments_between_items();
+                        let child_ids: Vec<crate::NodeId> = {
+                            let children = node.layout_children.borrow();
+                            children.as_ref().map(|children| children.to_vec()).unwrap_or_default()
+                        };
+                        // A flex container with no in-flow items has no fragmentable content of
+                        // its own: it is placed whole and overflows, like a leaf block.
+                        let has_flex_items = child_ids.iter().any(|&child| {
+                            let child = &self.nodes[child];
+                            child.taffy_display() != Display::None && !child.is_out_of_flow()
+                        });
+                        let fragments_between_items = has_flex_items
+                            && (lines_fragment
+                                || crate::layout::flex::subtree_has_forced_break(
+                                    &*self,
+                                    dom_node_id(node_id),
+                                ));
                         #[cfg(feature = "writing-mode")]
                         {
                             self.current_align_axis_is_inline = column_flex;
