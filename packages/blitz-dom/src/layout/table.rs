@@ -1361,6 +1361,46 @@ pub(crate) fn fragment_table(
         _ => 0,
     };
     let row_count = table.rows.len();
+    // Row-interior slicing is new: it runs only in the screen per-column passes, where the
+    // band painter's picture is the target. The page path keeps its row-granular cut until
+    // the print pairs are re-baselined with it.
+    let slices_rows = doc.fragmentation_v2_screen_columns
+        && fragmentainer.kind == taffy::FragmentainerKind::Column;
+    if row_count == 0 && !slices_rows {
+        return None;
+    }
+    if row_count == 0 {
+        // A table with no rows is a single box. A box taller than the fragmentainer still
+        // has to show its depth on every fragment: slice it at the fragmentainer's depth and
+        // resume from the consumed size, the way a box with no fragmentable content of its
+        // own is cut. Without rows there is no row token to resume at, so the token carries
+        // the consumed block size alone.
+        let consumed = match break_token {
+            Some(token)
+                if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy =>
+            {
+                token.consumed_block_size
+            }
+            _ => 0.0,
+        };
+        let remaining = (full_height - consumed).max(0.0);
+        if remaining > fragmentainer.block_size + 0.5 && fragmentainer.block_size > 0.5 {
+            return Some((
+                fragmentainer.block_size,
+                Some(taffy::BreakToken {
+                    kind: taffy::BreakTokenKind::Table,
+                    node: table_taffy,
+                    child_index: 0,
+                    line_index: 0,
+                    text_offset: 0,
+                    consumed_block_size: consumed + fragmentainer.block_size,
+                    forced_break: taffy::BreakBetween::Auto,
+                    page_name: None,
+                }),
+            ));
+        }
+        return Some((remaining, None));
+    }
     if start_row >= row_count {
         return None;
     }
@@ -1530,45 +1570,118 @@ pub(crate) fn fragment_table(
             ));
         }
     }
+    if !slices_rows {
+        // The established row-granular cut: a row that does not fit the room left moves to
+        // the next fragmentainer; a row that starts the fragmentainer is placed whole and
+        // overflows it rather than being split.
+        let content_depth = (fragmentainer.block_size - header_height).max(0.0);
+        let mut end_row = start_row;
+        while end_row < row_count {
+            let bottom = if end_row + 1 < row_count {
+                row_top[end_row + 1]
+            } else {
+                full_height.max(row_top[end_row])
+            };
+            let height = if start_row == 0 {
+                bottom
+            } else {
+                bottom - row_top[start_row]
+            };
+            if height > content_depth + 0.5 && end_row > start_row {
+                break;
+            }
+            end_row += 1;
+        }
+        if end_row >= row_count {
+            let height = if start_row == 0 {
+                full_height
+            } else {
+                header_height + full_height - row_top[start_row]
+            };
+            return Some((height, None));
+        }
+        let height = header_height + row_top[end_row] - row_top[start_row];
+        return Some((
+            height,
+            Some(taffy::BreakToken {
+                kind: taffy::BreakTokenKind::Table,
+                node: table_taffy,
+                child_index: end_row as u32,
+                line_index: 0,
+                text_offset: 0,
+                consumed_block_size: row_top[end_row],
+                forced_break: taffy::BreakBetween::Auto,
+                page_name: None,
+            }),
+        ));
+    }
+    // Where this fragment's content starts in the table's flow: the border box for the first
+    // fragment and the resumed row for a continuation. A token whose consumed size is past the
+    // resumed row's top is a cut inside that row, and `resumed` is the part already shown.
+    let content_start = if start_row == 0 { 0.0 } else { row_top[start_row] };
+    let resumed = match break_token {
+        Some(token)
+            if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy =>
+        {
+            (token.consumed_block_size - content_start).max(0.0)
+        }
+        _ => 0.0,
+    };
     let content_depth = (fragmentainer.block_size - header_height).max(0.0);
-    let mut end_row = start_row;
-    while end_row < row_count {
+    let limit = content_start + resumed + content_depth;
+    let row_bottom = |row: usize| -> f32 {
         // Fit the row's whole block extent, not only its top: the last row has no following
         // top to stand in for its bottom.
-        let bottom = if end_row + 1 < row_count {
-            row_top[end_row + 1]
+        if row + 1 < row_count {
+            row_top[row + 1]
         } else {
-            full_height.max(row_top[end_row])
-        };
-        let height = if start_row == 0 {
-            bottom
-        } else {
-            bottom - row_top[start_row]
-        };
-        if height > content_depth + 0.5 && end_row > start_row {
-            break;
+            full_height.max(row_top[row])
         }
+    };
+    let mut end_row = start_row;
+    while end_row < row_count && row_bottom(end_row) <= limit + 0.5 {
         end_row += 1;
     }
     if end_row >= row_count {
         // The first fragment starts at the table's border box, so it keeps the table's
-        // top insets as well as its bottom ones; a continuation starts at its resumed
-        // row and only reaches from there to the table's end.
-        let height = if start_row == 0 {
-            full_height
-        } else {
-            header_height + full_height - row_top[start_row]
-        };
+        // top insets as well as its bottom ones; a continuation starts where the previous
+        // fragment stopped and only reaches from there to the table's end.
+        let height = header_height + (full_height - content_start - resumed).max(0.0);
         return Some((height, None));
     }
-    let height = header_height + row_top[end_row] - row_top[start_row];
+    // The row at `end_row` does not fit the depth left here. A row that fits one whole
+    // fragmentainer moves to the next one whole; a row taller than a fragmentainer is split
+    // at the depth left here, so its content starts in this fragmentainer and continues in
+    // the next. A row already split in two continues where it stopped.
+    let row_height = row_bottom(end_row) - row_top[end_row];
+    let fits_one = row_height <= fragmentainer.full_block_size + 0.5;
+    let (child_index, cut) = if end_row > start_row && fits_one {
+        // It fits a fragmentainer but not the room left: move it whole.
+        (end_row, row_top[end_row])
+    } else if end_row > start_row {
+        // Taller than a fragmentainer: split it at the depth left.
+        (end_row, limit)
+    } else if resumed > 0.5 {
+        // A split row continues; show its rest up to the limit.
+        (start_row, limit)
+    } else if !fits_one {
+        // The first row this fragment holds is taller than a fragmentainer: split it.
+        (start_row, limit)
+    } else if fragmentainer.block_size < fragmentainer.full_block_size - 0.5 {
+        // It fits one fragmentainer but not the room left here: move it whole.
+        (start_row, content_start)
+    } else {
+        // It fits the fragmentainer but not under the repeated header rows: split it.
+        (start_row, limit)
+    };
+    let height = header_height + (cut - content_start - resumed).max(0.0);
     let token = taffy::BreakToken {
         kind: taffy::BreakTokenKind::Table,
         node: table_taffy,
-        child_index: end_row as u32,
+        child_index: child_index as u32,
         line_index: 0,
         text_offset: 0,
-        consumed_block_size: row_top[end_row],
+        consumed_block_size: cut,
         forced_break: taffy::BreakBetween::Auto,
         page_name: None,
     };

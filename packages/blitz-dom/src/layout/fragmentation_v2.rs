@@ -542,24 +542,13 @@ fn build_fragment_in(
             node.element_data().map(|element| &element.special_data)
         {
             let table_taffy = taffy_node_id(node_id);
-            let (start_row, token_shift) = match incoming_token {
+            let (start_row, token_shift, incoming_table_token) = match incoming_token {
                 Some(token)
                     if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
                 {
-                    (token.child_index as usize, token.consumed_block_size)
+                    (token.child_index as usize, token.consumed_block_size, true)
                 }
-                _ => (0, 0.0),
-            };
-            let end_row = match token {
-                Some(token)
-                    if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
-                {
-                    token.child_index as usize
-                }
-                // No token: every cell belongs to this fragment. `table.rows` can be empty for
-                // a table built from display: table-cell boxes (a table-cell span in a
-                // display: table div), whose cells still have row indices.
-                _ => usize::MAX,
+                _ => (0, 0.0, false),
             };
             // The table's rows stack along the flow's block axis: physical y for a horizontal
             // writing mode and physical x for a vertical one. The tokens carry the logical
@@ -580,7 +569,31 @@ fn build_fragment_in(
                     row_blocks[row] = row_blocks[row].min(block_of(&layout));
                 }
             }
-            let shift = if start_row == 0 {
+            let end_row = match token {
+                Some(token)
+                    if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
+                {
+                    let row = token.child_index as usize;
+                    // A token whose consumed size is past the resumed row's top cut inside
+                    // that row: this fragment holds the row too, and the next one resumes it.
+                    if !vertical
+                        && row < row_blocks.len()
+                        && token.consumed_block_size > row_blocks[row] + 0.5
+                    {
+                        row + 1
+                    } else {
+                        row
+                    }
+                }
+                // No token: every cell belongs to this fragment. `table.rows` can be empty for
+                // a table built from display: table-cell boxes (a table-cell span in a
+                // display: table div), whose cells still have row indices.
+                _ => usize::MAX,
+            };
+            let shift = if !vertical && incoming_table_token {
+                // A cut inside a row carries the exact flow position the fragment resumes at.
+                token_shift
+            } else if start_row == 0 {
                 0.0
             } else if start_row < row_blocks.len() && row_blocks[start_row].is_finite() {
                 row_blocks[start_row]
@@ -590,7 +603,6 @@ fn build_fragment_in(
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
-
             // A continuation repeats the header rows at the top; the body rows start below them.
             let header = if start_row > 0 && !table.repeat_header_rows.is_empty() {
                 let mut top = f32::INFINITY;

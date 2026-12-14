@@ -44,8 +44,45 @@ pub(crate) fn fragment_grid(
     if full_height <= fragmentainer.block_size + 0.5 {
         return None;
     }
-    let rows = grid_row_bands(doc, container)?;
     let container_taffy = crate::taffy_node_id(container);
+    let rows = match grid_row_bands(doc, container) {
+        Some(rows) if !rows.is_empty() => rows,
+        _ => {
+            // A grid with no items (a `display: table` box with no table structure lands
+            // here) is a single box. In the screen column passes it is sliced at the depth
+            // left, resuming from the consumed size, like a table with no rows.
+            if !(doc.fragmentation_v2_screen_columns
+                && fragmentainer.kind == taffy::FragmentainerKind::Column)
+            {
+                return None;
+            }
+            let consumed = match break_token {
+                Some(token)
+                    if token.kind == BreakTokenKind::Grid && token.node == container_taffy =>
+                {
+                    token.consumed_block_size
+                }
+                _ => 0.0,
+            };
+            let remaining = (full_height - consumed).max(0.0);
+            if remaining > fragmentainer.block_size + 0.5 && fragmentainer.block_size > 0.5 {
+                return Some((
+                    fragmentainer.block_size,
+                    Some(BreakToken {
+                        kind: BreakTokenKind::Grid,
+                        node: container_taffy,
+                        child_index: 0,
+                        line_index: 0,
+                        text_offset: 0,
+                        consumed_block_size: consumed + fragmentainer.block_size,
+                        forced_break: BreakBetween::Auto,
+                        page_name: None,
+                    }),
+                ));
+            }
+            return Some((remaining, None));
+        }
+    };
     let start = match break_token {
         Some(token)
             if token.kind == BreakTokenKind::Grid && token.node == container_taffy =>
