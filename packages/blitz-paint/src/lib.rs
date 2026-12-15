@@ -15,6 +15,8 @@ mod text;
 
 pub use selection::{SelectionEndpoint, SelectionGeometry};
 
+use selection::SelectionPaint;
+
 use std::collections::HashMap;
 
 use anyrender::{NullScenePainter, PaintScene, Scene};
@@ -53,6 +55,7 @@ pub fn paint_scene(
     paint_region(
         scene,
         doc,
+        None,
         scale,
         width,
         height,
@@ -75,6 +78,32 @@ pub fn selection_geometry(
     paint_region(
         &mut NullScenePainter,
         doc,
+        None,
+        scale,
+        width,
+        height,
+        (x_offset.into(), y_offset.into()),
+        None,
+        true,
+    )
+}
+
+/// The geometry of arbitrary ranges (persisted annotations) in a region,
+/// without touching the document's interactive text selection.
+#[allow(clippy::too_many_arguments)]
+pub fn selection_geometry_for_ranges(
+    doc: &mut BaseDocument,
+    ranges: &[(NodeId, usize, usize)],
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> SelectionGeometry {
+    paint_region(
+        &mut NullScenePainter,
+        doc,
+        Some(ranges),
         scale,
         width,
         height,
@@ -100,19 +129,37 @@ pub fn paint_page(
     let offset = doc.page_stack_origin(page).map_or((0.0, 0.0), |(x, y)| {
         (f64::from(x) * scale, f64::from(y) * scale)
     });
-    paint_region(scene, doc, scale, width, height, offset, Some(page), false);
+    paint_region(
+        scene,
+        doc,
+        None,
+        scale,
+        width,
+        height,
+        offset,
+        Some(page),
+        false,
+    );
+}
+
+/// Accumulate one page's selection geometry into [target].
+fn merge_geometry(target: &mut SelectionGeometry, source: SelectionGeometry) {
+    target.rects.extend(source.rects);
+    target.start = target.start.or(source.start);
+    target.end = source.end.or(target.end);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_region(
     scene: &mut impl PaintScene,
     doc: &mut BaseDocument,
+    ranges: Option<&[(NodeId, usize, usize)]>,
     scale: f64,
     width: u32,
     height: u32,
     offset: (f64, f64),
     page: Option<usize>,
-    _capture_selection: bool,
+    capture_selection: bool,
 ) -> SelectionGeometry {
     // A document is painted from its fragment tree, one page at a time.
     if let Some(tree) = doc.fragment_tree() {
@@ -122,6 +169,7 @@ fn paint_region(
                 Some(index) => index..index.saturating_add(1),
                 None => 0..tree.page_count(),
             };
+            let mut geometry = SelectionGeometry::default();
             // Pages stack along the flow's block axis, each on its own sheet: the stack
             // origin sums the sizes of the sheets before this one. A single-page request
             // offsets the sequence so the requested sheet sits at the surface origin.
@@ -131,9 +179,20 @@ fn paint_region(
                     f64::from(stack_x) * scale - offset.0,
                     f64::from(stack_y) * scale - offset.1,
                 );
-                crate::render::v2::paint_page(scene, doc, index, origin, scale, surface);
+                let selection = match ranges {
+                    Some(ranges) => {
+                        SelectionPaint::from_ranges(ranges, surface, capture_selection)
+                    }
+                    None => SelectionPaint::new(doc, surface, capture_selection),
+                };
+                let page_geometry = crate::render::v2::paint_page(
+                    scene, doc, index, origin, scale, surface, selection,
+                );
+                if capture_selection {
+                    merge_geometry(&mut geometry, page_geometry);
+                }
             }
-            return SelectionGeometry::default();
+            return geometry;
         }
         // A screen document's viewport is its single page. The fragments are in document
         // coordinates, so the widget's scroll offset moves them under the surface; scrolling
@@ -145,8 +204,13 @@ fn paint_region(
                 -scroll.x * scale - offset.0,
                 -scroll.y * scale - offset.1,
             );
-            crate::render::v2::paint_screen_page(scene, doc, origin, scale, surface);
-            return SelectionGeometry::default();
+            let selection = match ranges {
+                Some(ranges) => SelectionPaint::from_ranges(ranges, surface, capture_selection),
+                None => SelectionPaint::new(doc, surface, capture_selection),
+            };
+            return crate::render::v2::paint_screen_page(
+                scene, doc, origin, scale, surface, selection,
+            );
         }
     }
 

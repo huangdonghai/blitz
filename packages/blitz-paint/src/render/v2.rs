@@ -17,7 +17,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use super::background;
 use crate::color::ToColorColor;
 use crate::filters::convert_filters;
-use crate::selection::SelectionPaint;
+use crate::selection::{SelectionGeometry, SelectionPaint};
 use crate::text::{self, DrawTextContext};
 
 /// Paint one page of a fragment-tree document.
@@ -31,15 +31,16 @@ pub(crate) fn paint_page(
     origin: Vec2,
     scale: f64,
     clip: Rect,
-) {
+    selection: SelectionPaint,
+) -> SelectionGeometry {
     let Some(tree) = doc.fragment_tree() else {
-        return;
+        return SelectionGeometry::default();
     };
     let Some(fragment) = tree.page(page) else {
-        return;
+        return SelectionGeometry::default();
     };
     let Some(page_box) = doc.page_box() else {
-        return;
+        return SelectionGeometry::default();
     };
     // This page prints on the paper its context asks for, which may differ from the
     // document's starting sheet.
@@ -63,7 +64,7 @@ pub(crate) fn paint_page(
     scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
     let visible = paper.intersect(clip);
     if visible.area() <= 0.0 {
-        return;
+        return SelectionGeometry::default();
     }
 
     // A document whose root has no principal box paints no page context, exactly as the v1
@@ -100,7 +101,6 @@ pub(crate) fn paint_page(
     }
     let page_clip = page_area.intersect(clip);
     scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_clip);
-    let selection = SelectionPaint::new(doc, clip, false);
     let custom_widget_scenes = crate::CustomWidgetSceneMap::new();
     let painter = super::BlitzDomPainter::new(
         doc,
@@ -148,6 +148,7 @@ pub(crate) fn paint_page(
         &mut context,
     );
     scene.pop_layer();
+    selection.into_geometry()
 }
 
 /// Paint a screen document's single page from its fragment tree.
@@ -163,12 +164,13 @@ pub(crate) fn paint_screen_page(
     origin: Vec2,
     scale: f64,
     clip: Rect,
-) {
+    selection: SelectionPaint,
+) -> SelectionGeometry {
     let Some(tree) = doc.fragment_tree() else {
-        return;
+        return SelectionGeometry::default();
     };
     let Some(fragment) = tree.page(0) else {
-        return;
+        return SelectionGeometry::default();
     };
     let viewport = doc.viewport();
     let area_width = (viewport.window_size.0 as f64 / scale) as f32;
@@ -176,7 +178,7 @@ pub(crate) fn paint_screen_page(
     // not the viewport's corner: the visible viewport is the region the caller clipped to.
     let page_clip = clip;
     if page_clip.area() <= 0.0 {
-        return;
+        return SelectionGeometry::default();
     }
     // A document whose root has no principal box paints nothing, exactly as the printed page
     // and the v1 screen painter leave the surface to its own background.
@@ -184,7 +186,7 @@ pub(crate) fn paint_screen_page(
         .get_node(doc.root_element().id)
         .is_some_and(|node| node.taffy_display() == taffy::Display::None);
     if root_hidden {
-        return;
+        return SelectionGeometry::default();
     }
 
     // The root element's background, or the body's when the root has none, propagates to the
@@ -237,7 +239,6 @@ pub(crate) fn paint_screen_page(
         eprintln!("v2 paint screen: origin {origin:?} clip {page_clip:?}");
     }
     scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_clip);
-    let selection = SelectionPaint::new(doc, clip, false);
     let custom_widget_scenes = crate::CustomWidgetSceneMap::new();
     let painter = super::BlitzDomPainter::new(
         doc,
@@ -272,6 +273,7 @@ pub(crate) fn paint_screen_page(
         &mut context,
     );
     scene.pop_layer();
+    selection.into_geometry()
 }
 
 /// Paint the margin-note groups whose pagination places a piece on `page`.

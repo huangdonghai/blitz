@@ -64,11 +64,34 @@ impl SelectionPaint {
         }
     }
 
+    /// Builds a paint pass for arbitrary ranges without changing the
+    /// document's interactive text selection. Used for persisted annotations,
+    /// whose geometry is needed while a live selection may also exist.
+    pub(crate) fn from_ranges(
+        ranges: &[(NodeId, usize, usize)],
+        viewport: Rect,
+        capture: bool,
+    ) -> Self {
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for &(node, start, end) in ranges {
+            by_node.entry(node).or_default().push(SelectionRange {
+                start,
+                end,
+                first: false,
+                last: false,
+            });
+        }
+        Self {
+            ranges: by_node,
+            geometry: capture.then(RefCell::default),
+            viewport,
+        }
+    }
+
     pub fn ranges(&self, node: NodeId) -> &[SelectionRange] {
         self.ranges.get(&node).map_or(&[], Vec::as_slice)
     }
 
-    #[allow(dead_code)]
     pub fn into_geometry(self) -> SelectionGeometry {
         self.geometry.map_or_else(SelectionGeometry::default, RefCell::into_inner)
     }

@@ -1644,12 +1644,14 @@ impl ElementCx<'_, '_> {
             if content_clip.area() <= 0.0 {
                 return;
             }
-            crate::render::v2::paint_screen_page(
+            let selection = SelectionPaint::new(&sub_doc, content_clip, false);
+            let _ = crate::render::v2::paint_screen_page(
                 scene,
                 &sub_doc,
                 origin,
                 self.scale,
                 content_clip,
+                selection,
             );
         }
     }
