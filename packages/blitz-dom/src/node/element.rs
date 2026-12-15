@@ -21,7 +21,7 @@ use style::{
 };
 use style_dom::ElementState;
 use style_traits::ParsingMode;
-use taffy::{Cache, prelude::Layout};
+use taffy::{Cache, prelude::Layout, tree::{LayoutInput, LayoutOutput}};
 use thin_vec::ThinVec;
 use url::Url;
 
@@ -125,6 +125,10 @@ pub struct ElementData {
 #[derive(Debug, Clone)]
 pub struct LayoutData {
     pub cache: Cache,
+    /// The unfragmented table grid layout for this table root, under canonical inputs
+    /// without a fragmentainer/break token. Continuation pages reuse it and only slice
+    /// the rows for their page.
+    pub table_grid_cache: Option<(LayoutInput, LayoutOutput)>,
     pub unrounded_layout: Layout,
     pub final_layout: Layout,
     pub scroll_offset: crate::Point<f64>,
@@ -139,6 +143,7 @@ impl LayoutData {
     pub const fn new() -> Self {
         Self {
             cache: Cache::new(),
+            table_grid_cache: None,
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             scroll_offset: crate::Point::ZERO,

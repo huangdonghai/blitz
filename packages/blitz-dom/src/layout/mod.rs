@@ -566,15 +566,47 @@ impl LayoutPassState<'_> {
                     };
                     let context = Arc::clone(context);
 
-                    let mut table_wrapper = TableTreeWrapper {
-                        doc: self,
-                        ctx: context,
+                    // A continuation page slices the table without changing its grid: the
+                    // column widths, row tracks and cell layouts are the same as on the first
+                    // page. Cache the unfragmented grid layout under inputs without the
+                    // fragmentainer/break token and reuse it for every page of the table.
+                    let mut grid_inputs = inputs;
+                    if inputs.run_mode == RunMode::PerformLayout {
+                        grid_inputs.fragmentainer = None;
+                        grid_inputs.break_token = None;
+                        grid_inputs.page_name = None;
+                        grid_inputs.running_page_name = None;
+                        grid_inputs.page_has_content = false;
+                        grid_inputs.suppress_page_name_breaks = false;
+                    }
+                    let cached_grid = if inputs.run_mode == RunMode::PerformLayout {
+                        self.nodes[dom_node_id(node_id)]
+                            .layout_data()
+                            .table_grid_cache
+                            .as_ref()
+                            .and_then(|(key, output)| {
+                                (*key == grid_inputs).then(|| output.clone())
+                            })
+                    } else {
+                        None
                     };
-                    let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+                    let mut output = if let Some(output) = cached_grid {
+                        output
+                    } else {
+                        let mut table_wrapper = TableTreeWrapper {
+                            doc: self,
+                            ctx: context.clone(),
+                        };
+                        let output = compute_grid_layout(&mut table_wrapper, node_id, grid_inputs);
+                        if inputs.run_mode == RunMode::PerformLayout {
+                            self.nodes[dom_node_id(node_id)].layout_data_mut().table_grid_cache =
+                                Some((grid_inputs, output.clone()));
+                        }
+                        output
+                    };
 
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.
-                    let context = table_wrapper.ctx;
 
                     // A table taller than the fragmentainer is cut between its rows. The rows
                     // the fragment holds keep their grid geometry; the fragment tree shifts the
