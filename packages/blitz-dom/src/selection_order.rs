@@ -208,19 +208,37 @@ fn fragment_spans(doc: &BaseDocument) -> Option<HashMap<NodeId, Vec<FragmentSpan
                         }
                     })
                     .unwrap_or_default();
+                // A slice's cut edges carry no decoration: the block-start inset
+                // belongs to the first fragment and the block-end inset to the last,
+                // matching the line painter's placement of the slice.
+                let first = fragment.flags.is_first;
                 let (block_origin, inline_origin) = match text.vertical_text {
                     Some(vertical) if vertical.block_axis_starts_at_right => (
-                        fragment.offset.x + fragment.size.width
-                            - layout.border.right
-                            - layout.padding.right,
+                        fragment.offset.x
+                            + fragment.size.width
+                            - if first {
+                                layout.border.right + layout.padding.right
+                            } else {
+                                0.0
+                            },
                         fragment.offset.y + layout.border.top + layout.padding.top,
                     ),
                     Some(_) => (
-                        fragment.offset.x + layout.border.left + layout.padding.left,
+                        fragment.offset.x
+                            + if first {
+                                layout.border.left + layout.padding.left
+                            } else {
+                                0.0
+                            },
                         fragment.offset.y + layout.border.top + layout.padding.top,
                     ),
                     None => (
-                        fragment.offset.y + layout.border.top + layout.padding.top,
+                        fragment.offset.y
+                            + if first {
+                                layout.border.top + layout.padding.top
+                            } else {
+                                0.0
+                            },
                         fragment.offset.x + layout.border.left + layout.padding.left,
                     ),
                 };
