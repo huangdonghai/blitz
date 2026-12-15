@@ -1706,8 +1706,28 @@ pub(crate) fn fragment_table(
             } else {
                 bottom - row_top[start_row]
             };
-            if height > content_depth + 0.5 && end_row > start_row {
-                break;
+            if height > content_depth + 0.5 {
+                if end_row == start_row && start_row == 0 && !fragmentainer.is_first {
+                    // The table's first row fits a page but not the room left on this page:
+                    // move the whole table to the next page. A zero-size token with no
+                    // consumed depth is the block layout's signal to carry the box over.
+                    return Some((
+                        0.0,
+                        Some(taffy::BreakToken {
+                            kind: taffy::BreakTokenKind::Table,
+                            node: table_taffy,
+                            child_index: 0,
+                            line_index: 0,
+                            text_offset: 0,
+                            consumed_block_size: 0.0,
+                            forced_break: taffy::BreakBetween::Auto,
+                            page_name: None,
+                        }),
+                    ));
+                }
+                if end_row > start_row {
+                    break;
+                }
             }
             end_row += 1;
         }

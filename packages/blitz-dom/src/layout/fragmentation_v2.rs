@@ -555,6 +555,7 @@ fn build_fragment_in(
             // offset; the fragment tree's cells are physical, so the shift comes from the first
             // cell of the resumed row.
             let vertical = doc.nodes[node_id].writing_mode().is_vertical();
+            let vertical_rl = vertical && doc.nodes[node_id].writing_mode().is_vertical_rl();
             let block_of = |layout: &taffy::Layout| {
                 if vertical { layout.location.x } else { layout.location.y }
             };
@@ -667,7 +668,16 @@ fn build_fragment_in(
                 if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
                     continue;
                 }
-                let child_offset = if vertical {
+                let child_offset = if vertical_rl {
+                    // A resumed row's physical x was mirrored from its global block offset
+                    // against the page slice's width, so add the consumed flow offset back
+                    // to place it in this page's coordinates (right-aligned, like painting).
+                    let consumed = if incoming_table_token { token_shift } else { 0.0 };
+                    Point {
+                        x: offset.x + child_layout.location.x + consumed - header_height,
+                        y: offset.y + child_layout.location.y,
+                    }
+                } else if vertical {
                     Point {
                         x: offset.x + child_layout.location.x - shift + header_height,
                         y: offset.y + child_layout.location.y,
