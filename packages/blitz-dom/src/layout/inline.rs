@@ -4566,10 +4566,18 @@ impl LayoutPassState<'_> {
                             let bottom = metrics.block_max_coord / scale;
                             let first = *first_top.get_or_insert(top);
                             let height = bottom - first;
-                            // A single line taller than the fragmentainer is placed and
-                            // overflows it rather than being cut in half.
-                            if index > start_line && height > available + 0.5 {
-                                break;
+                            if height > available + 0.5 {
+                                if index > start_line {
+                                    break;
+                                }
+                                // When the room left on a page cannot hold even the first
+                                // line, carry the whole box to the next page instead of
+                                // letting the line cross the page edge. On an empty page
+                                // (or for a continuation) a single line taller than the
+                                // fragmentainer is placed and overflows rather than cut.
+                                if start_line == 0 && !fragmentainer.is_first {
+                                    break;
+                                }
                             }
                             end_line = index + 1;
                             last_bottom = bottom;
@@ -4579,7 +4587,7 @@ impl LayoutPassState<'_> {
                         // `widows`. If no cut satisfies both, the fitting cut is used rather
                         // than leaving the paragraph with no lines on this page.
                         let mut adjusted = None;
-                        if end_line < line_count {
+                        if end_line < line_count && end_line > start_line {
                             let styles = self.nodes[node_id].primary_styles();
                             let widows = styles
                                 .as_ref()
@@ -4604,7 +4612,12 @@ impl LayoutPassState<'_> {
                         // empty fragment is a carry request: the block parent moves the box
                         // whole (an empty page cannot make progress).
                         let mut move_whole = false;
-                        if adjusted.is_none()
+                        if start_line == 0
+                            && !fragmentainer.is_first
+                            && end_line == start_line
+                        {
+                            move_whole = true;
+                        } else if adjusted.is_none()
                             && end_line < line_count
                             && start_line == 0
                             && !fragmentainer.is_first
