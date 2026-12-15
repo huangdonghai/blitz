@@ -979,26 +979,30 @@ impl ElementCx<'_, '_> {
             }
         }
 
-        let header_cells: Vec<NodeId> = table
-            .cells
-            .iter()
-            .filter(|cell| table.repeat_header_rows.contains(&cell.row))
-            .map(|cell| cell.node_id)
-            .collect();
-        let footer_cells: Vec<NodeId> = table
-            .cells
-            .iter()
-            .filter(|cell| table.repeat_footer_rows.contains(&cell.row))
-            .map(|cell| cell.node_id)
-            .collect();
-        let body_height = table
-            .cells
-            .iter()
-            .filter(|cell| !cell.caption && !repeat_rows(cell.row))
-            .filter_map(|cell| cell_rect(cell.node_id))
-            .reduce(|a, b| a.union(b))
-            .map_or(0.0, |rect| rect.height());
-        self.draw_repeated_table_sections(scene, &header_cells, &footer_cells, body_height);
+        // The v2 fragment tree paints its repeated header/footer cell fragments in place.
+        // The old band painter's copy is only for the element-subtree path (no fragment).
+        if fragment.is_none() {
+            let header_cells: Vec<NodeId> = table
+                .cells
+                .iter()
+                .filter(|cell| table.repeat_header_rows.contains(&cell.row))
+                .map(|cell| cell.node_id)
+                .collect();
+            let footer_cells: Vec<NodeId> = table
+                .cells
+                .iter()
+                .filter(|cell| table.repeat_footer_rows.contains(&cell.row))
+                .map(|cell| cell.node_id)
+                .collect();
+            let body_height = table
+                .cells
+                .iter()
+                .filter(|cell| !cell.caption && !repeat_rows(cell.row))
+                .filter_map(|cell| cell_rect(cell.node_id))
+                .reduce(|a, b| a.union(b))
+                .map_or(0.0, |rect| rect.height());
+            self.draw_repeated_table_sections(scene, &header_cells, &footer_cells, body_height);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

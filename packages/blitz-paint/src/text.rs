@@ -1360,6 +1360,66 @@ fn vertical_transform(vertical: &VerticalTextPaint) -> Affine {
     ])
 }
 
+/// The parent transform [`render_element`] needs to paint an atomic child laid out inside
+/// an inline root at its own position in the current fragment.
+///
+/// The child's `unrounded_layout` is the position Taffy stored in the inline root's logical
+/// axes, including its margins and the root's padding. `render_element` expects a transform
+/// at the parent's border box and then adds `final_layout.location`, which belongs to the
+/// last layout pass (and to a whole box, not a page slice). Build the position from the
+/// unrounded child and the current fragment's Parley slice transform instead, and cancel
+/// the `final_layout.location` translation so `render_element` starts at the atom's border
+/// box.
+pub(crate) fn inline_atomic_parent_transform(
+    doc: &BaseDocument,
+    inline_root_id: NodeId,
+    atom_id: NodeId,
+    transform: Affine,
+    vertical: Option<&VerticalTextPaint>,
+    scale: f64,
+    block_offset: f64,
+) -> Option<Affine> {
+    let root = doc.get_node(inline_root_id)?.unrounded_layout();
+    let atom_node = doc.get_node(atom_id)?;
+    let atom = atom_node.unrounded_layout();
+    let container_left = f64::from(root.border.left + root.padding.left);
+    let container_top = f64::from(root.border.top + root.padding.top);
+    let inline_start = (f64::from(atom.location.x) - container_left) * scale;
+    let inline_end = inline_start + f64::from(atom.size.width) * scale;
+    let block_start = (f64::from(atom.location.y) - container_top - block_offset) * scale;
+    let block_end = block_start + f64::from(atom.size.height) * scale;
+    let (inline_coord, block_coord) = match vertical {
+        Some(vertical) => (
+            if vertical.inline_axis_needs_mirror {
+                inline_end
+            } else {
+                inline_start
+            },
+            if vertical.block_axis_starts_at_right {
+                block_end
+            } else {
+                block_start
+            },
+        ),
+        None => (inline_start, block_start),
+    };
+    let parley = match vertical {
+        Some(vertical) => transform * vertical_transform(vertical),
+        None => transform,
+    };
+    let page_origin = parley * Point::new(inline_coord, block_coord);
+    let [m11, m12, m21, m22, _, _] = transform.as_coeffs();
+    let parent = Affine::new([m11, m12, m21, m22, page_origin.x, page_origin.y]);
+    let final_loc = atom_node.final_layout().location;
+    Some(
+        parent
+            * Affine::translate((
+                -f64::from(final_loc.x) * scale,
+                -f64::from(final_loc.y) * scale,
+            )),
+    )
+}
+
 /// The extent of a line in the coordinates the painter draws its glyphs in, so
 /// it can be culled against the visible region.
 ///

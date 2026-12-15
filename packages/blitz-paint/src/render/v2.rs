@@ -1018,8 +1018,8 @@ fn draw_box(
         cx.draw_caption_bands_of(scene, fragment);
         cx.draw_inset_box_shadow(scene);
         cx.draw_table_row_backgrounds(scene, Some(fragment));
-        cx.draw_table_borders(scene);
     }
+    cx.draw_table_borders(scene, Some(fragment));
     cx.draw_border(scene, Some(fragment));
     if let Some((width, colour)) = column_rules {
         let half = width / 2.0;
@@ -1308,7 +1308,17 @@ fn draw_lines(
                             continue;
                         }
                         painted.push(id);
-                        painter.render_element(scene, id, transform, clip);
+                        if let Some(atom_transform) = text::inline_atomic_parent_transform(
+                            doc,
+                            node_id,
+                            id,
+                            transform,
+                            vertical.as_ref(),
+                            scale,
+                            f64::from(text_layout.block_offset),
+                        ) {
+                            painter.render_element(scene, id, atom_transform, clip);
+                        }
                     }
                 }
             }
@@ -1390,6 +1400,26 @@ fn draw_lines(
                 selection,
                 context,
             );
+            // Atomic boxes inside a screen margin note (an inline-block badge, a replaced
+            // image) are element boxes; the screen fragment tree does not record them because
+            // their positions are only settled when the margin note is placed. Paint them at
+            // the inline root's border-box frame, where their final layout location lives.
+            for line in group.layout.lines() {
+                for item in line.items() {
+                    let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                        continue;
+                    };
+                    if inline_box.kind != parley::InlineBoxKind::InFlow {
+                        continue;
+                    }
+                    painter.render_element(
+                        scene,
+                        NodeId::from_u64(inline_box.id),
+                        frame,
+                        clip,
+                    );
+                }
+            }
         }
     }
 }

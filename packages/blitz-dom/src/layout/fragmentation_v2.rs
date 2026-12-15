@@ -26,6 +26,23 @@ use crate::layout::LayoutPassState;
 use super::fragmentation::FlowAxis;
 use crate::{BaseDocument, NodeId, dom_node_id, taffy_node_id};
 
+/// The block-axis depth of one page of the document's paper, excluding page margins.
+fn page_block_depth(doc: &BaseDocument) -> f32 {
+    let vertical = doc.nodes[doc.root_element().id]
+        .writing_mode()
+        .is_vertical();
+    doc.page_box_size()
+        .zip(doc.page_box_margin())
+        .map(|(paper, margin)| {
+            if vertical {
+                paper.width - margin.left - margin.right
+            } else {
+                paper.height - margin.top - margin.bottom
+            }
+        })
+        .unwrap_or(f32::INFINITY)
+}
+
 /// What a fragment is, when the plain geometry does not say enough.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentFlags {
@@ -604,8 +621,20 @@ fn build_fragment_in(
             fragment.flags.is_first = !continued;
             fragment.flags.is_last = !token
                 .is_some_and(|token| is_dom_ancestor(doc, node_id, dom_node_id(token.node)));
-            // A continuation repeats the header rows at the top; the body rows start below them.
-            let header = if start_row > 0 && !table.repeat_header_rows.is_empty() {
+            // A continuation repeats the header rows at the top and every page repeats
+            // the footer rows at the bottom when they avoid breaking inside and fit the
+            // section-height budget; the body rows sit between them.
+            let container_depth = window
+                .map(|(start, end)| end - start)
+                .unwrap_or_else(|| page_block_depth(doc));
+            let footer_candidate = if doc.page_box_size().is_some() && window.is_none() {
+                super::table::repeated_footer_start(table)
+            } else {
+                None
+            };
+            let header_present = start_row > 0 && !table.repeat_header_rows.is_empty();
+            let mut header_height_raw = 0.0;
+            let header_top = if header_present {
                 let mut top = f32::INFINITY;
                 let mut bottom = f32::NEG_INFINITY;
                 for cell in &table.cells {
@@ -615,11 +644,27 @@ fn build_fragment_in(
                         bottom = bottom.max(block_of(&layout) + block_size_of(&layout));
                     }
                 }
-                top.is_finite().then_some((top, (bottom - top).max(0.0)))
+                header_height_raw = (bottom - top).max(0.0);
+                top
             } else {
-                None
+                f32::INFINITY
             };
+            let footer_height_raw = if footer_candidate.is_some() {
+                super::table::repeated_rows_height(doc, table, &table.repeat_footer_rows)
+            } else {
+                0.0
+            };
+            let (header_fits, footer_fits) = super::table::repeated_sections_fit(
+                header_height_raw,
+                footer_height_raw,
+                container_depth,
+            );
+            let header = (header_present && header_fits && header_top.is_finite())
+                .then_some((header_top, header_height_raw));
             let header_height = header.map_or(0.0, |(_, height)| height);
+            let footer_repeats = footer_candidate.is_some() && footer_fits;
+            let footer_height = if footer_repeats { footer_height_raw } else { 0.0 };
+            let footer_start = if footer_repeats { footer_candidate } else { None };
             if let Some((header_top, _)) = header {
                 for cell in &table.cells {
                     if !table.repeat_header_rows.contains(&cell.row) {
@@ -630,8 +675,11 @@ fn build_fragment_in(
                         continue;
                     }
                     let child_offset = if vertical {
+                        // A vertical table's block axis is physical x; the current pass
+                        // already mirrors the header rows into the fragment's block-start
+                        // edge, so only the fragment origin is added.
                         Point {
-                            x: offset.x + child_layout.location.x - header_top,
+                            x: offset.x + child_layout.location.x,
                             y: offset.y + child_layout.location.y,
                         }
                     } else {
@@ -660,8 +708,11 @@ fn build_fragment_in(
                 }
             }
 
+            let body_end_row = footer_start.map_or(end_row, |footer_start| {
+                end_row.min(footer_start)
+            });
             for cell in &table.cells {
-                if (cell.row as usize) < start_row || (cell.row as usize) >= end_row {
+                if (cell.row as usize) < start_row || (cell.row as usize) >= body_end_row {
                     continue;
                 }
                 let child_layout = layout_of(cell.node_id);
@@ -705,6 +756,67 @@ fn build_fragment_in(
                     physical,
                 );
                 fragment.children.push(child_fragment);
+            }
+            if let Some(footer_start) = footer_start {
+                let mut footer_top = f32::INFINITY;
+                for cell in &table.cells {
+                    if (cell.row as usize) >= footer_start {
+                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        footer_top = footer_top.min(layout.location.y);
+                    }
+                }
+                if footer_top.is_finite() {
+                    let table_block_size = if vertical {
+                        fragment.size.width
+                    } else {
+                        fragment.size.height
+                    };
+                    for cell in &table.cells {
+                        if (cell.row as usize) < footer_start {
+                            continue;
+                        }
+                        let child_layout = layout_of(cell.node_id);
+                        if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
+                            continue;
+                        }
+                        let unrounded = doc.nodes[cell.node_id].unrounded_layout();
+                        let rel = unrounded.location.y - footer_top;
+                        let block_size = unrounded.size.height;
+                        let child_offset = if vertical {
+                            let x = if vertical_rl {
+                                offset.x + footer_height - rel - block_size
+                            } else {
+                                offset.x + table_block_size - footer_height + rel
+                            };
+                            Point {
+                                x,
+                                y: offset.y + child_layout.location.y,
+                            }
+                        } else {
+                            Point {
+                                x: offset.x + child_layout.location.x,
+                                y: offset.y + table_block_size - footer_height + rel,
+                            }
+                        };
+                        let block = if vertical { child_offset.x } else { child_offset.y };
+                        if !reaches(block, block + block_size_of(&child_layout)) {
+                            continue;
+                        }
+                        let child_fragment = build_fragment_in(
+                            doc,
+                            cell.node_id,
+                            fragmentainer,
+                            child_offset,
+                            &child_layout,
+                            None,
+                            None,
+                            line_starts,
+                            window,
+                            physical,
+                        );
+                        fragment.children.push(child_fragment);
+                    }
+                }
             }
             if doc.page_box_size().is_none() {
                 attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
@@ -1735,7 +1847,17 @@ fn build_multicol_fragment_at(
                         header_bottom =
                             header_bottom.max(top + cell_layout.size.height);
                     }
-                    let header_height = (header_bottom - header_top).max(0.0);
+                    let computed_header_height = (header_bottom - header_top).max(0.0);
+                    let (header_fits, _) = super::table::repeated_sections_fit(
+                        computed_header_height,
+                        0.0,
+                        band_depth,
+                    );
+                    let header_height = if header_fits {
+                        computed_header_height
+                    } else {
+                        0.0
+                    };
                     // The band's own depth: a band whose cut reserved room for this header
                     // reaches its fragmentainer's edge, so the header and the rows after it
                     // both fit inside it.

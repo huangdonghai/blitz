@@ -2,6 +2,7 @@ use anyrender::PaintScene;
 use blitz_dom::node::SpecialElementData;
 use blitz_dom::local_name;
 use blitz_traits::node_id::NodeId;
+use std::collections::HashMap;
 use kurbo::{
     Affine, BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2,
 };
@@ -989,7 +990,11 @@ impl ElementCx<'_, '_> {
         resolve_border_candidates(&candidates, prefer_after)
     }
 
-    pub(crate) fn draw_table_borders(&self, scene: &mut impl PaintScene) {
+    pub(crate) fn draw_table_borders(
+        &self,
+        scene: &mut impl PaintScene,
+        fragment: Option<&blitz_dom::Fragment>,
+    ) {
         let SpecialElementData::TableRoot(table) = &self.element.special_data else {
             return;
         };
@@ -1004,34 +1009,102 @@ impl ElementCx<'_, '_> {
         let writing_mode = self.node.writing_mode();
         let vertical = writing_mode.is_vertical();
         let layout = *self.node.final_layout();
-        let captions: Vec<(bool, Rect)> = table
-            .cells
-            .iter()
-            .filter(|cell| cell.caption)
-            .filter_map(|cell| {
-                let layout = self.context.dom.get_node(cell.node_id)?.final_layout();
-                Some((
-                    cell.caption_top,
-                    Rect::new(
-                        layout.location.x as f64,
-                        layout.location.y as f64,
-                        (layout.location.x + layout.size.width) as f64,
-                        (layout.location.y + layout.size.height) as f64,
-                    ),
-                ))
-            })
-            .collect();
-        let geometry = table_grid_geometry(
-            &self.element.special_data,
-            grid_info,
-            vertical,
-            writing_mode.is_vertical_rl(),
-            layout.size,
-            &captions,
-            layout.border,
-        );
-        let x_tracks: Vec<_> = geometry.x.iter().map(|track| track.line).collect();
-        let y_tracks: Vec<_> = geometry.y.iter().map(|track| track.line).collect();
+        // A sliced table fragment holds one page's rows; the live node layouts belong to the
+        // last layout pass, and the full grid's row positions run past this page. Build the
+        // slice's tracks from the cell fragments it actually holds instead.
+        let sliced_fragment = fragment
+            .filter(|fragment| !(fragment.flags.is_first && fragment.flags.is_last));
+        let (x_tracks, y_tracks) = if let Some(fragment) = sliced_fragment {
+            let cell_rows: HashMap<NodeId, (usize, bool)> = table
+                .cells
+                .iter()
+                .map(|cell| (cell.node_id, (cell.row as usize, cell.caption)))
+                .collect();
+            let mut row_spans: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
+            for child in &fragment.children {
+                let Some(&(row, caption)) = cell_rows.get(&child.node) else {
+                    continue;
+                };
+                if caption {
+                    continue;
+                }
+                let x0 = f64::from(child.offset.x - fragment.offset.x);
+                let y0 = f64::from(child.offset.y - fragment.offset.y);
+                let x1 = x0 + f64::from(child.size.width);
+                let y1 = y0 + f64::from(child.size.height);
+                let (start, end) = if vertical { (x0, x1) } else { (y0, y1) };
+                if end - start <= 0.0 {
+                    continue;
+                }
+                row_spans.entry(row).or_default().push((start, end));
+            }
+            let mut row_tracks = Vec::new();
+            for (index, mut spans) in row_spans {
+                spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut merged: Vec<(f64, f64)> = Vec::new();
+                for (start, end) in spans {
+                    if let Some(last) = merged.last_mut()
+                        && start <= last.1 + 0.5
+                    {
+                        last.1 = last.1.max(end);
+                    } else {
+                        merged.push((start, end));
+                    }
+                }
+                for (start, end) in merged {
+                    row_tracks.push(TableGridTrack {
+                        line: taffy::Line {
+                            start: start as f32,
+                            end: end as f32,
+                        },
+                        index,
+                    });
+                }
+            }
+            row_tracks.sort_by(|left, right| left.line.start.total_cmp(&right.line.start));
+            let column_tracks: Vec<TableGridTrack> =
+                PhysicalTracks::from_tracks(&grid_info.columns)
+                    .iter_indexed()
+                    .map(|(index, line)| TableGridTrack { line, index })
+                    .collect();
+            if vertical {
+                (row_tracks, column_tracks)
+            } else {
+                (column_tracks, row_tracks)
+            }
+        } else {
+            let captions: Vec<(bool, Rect)> = table
+                .cells
+                .iter()
+                .filter(|cell| cell.caption)
+                .filter_map(|cell| {
+                    let layout = self.context.dom.get_node(cell.node_id)?.final_layout();
+                    Some((
+                        cell.caption_top,
+                        Rect::new(
+                            layout.location.x as f64,
+                            layout.location.y as f64,
+                            (layout.location.x + layout.size.width) as f64,
+                            (layout.location.y + layout.size.height) as f64,
+                        ),
+                    ))
+                })
+                .collect();
+            let geometry = table_grid_geometry(
+                &self.element.special_data,
+                grid_info,
+                vertical,
+                writing_mode.is_vertical_rl(),
+                layout.size,
+                &captions,
+                layout.border,
+            );
+            (geometry.x, geometry.y)
+        };
+        let x_indices: Vec<usize> = x_tracks.iter().map(|track| track.index).collect();
+        let y_indices: Vec<usize> = y_tracks.iter().map(|track| track.index).collect();
+        let x_tracks: Vec<_> = x_tracks.iter().map(|track| track.line).collect();
+        let y_tracks: Vec<_> = y_tracks.iter().map(|track| track.line).collect();
         if x_tracks.is_empty() || y_tracks.is_empty() {
             return;
         }
@@ -1049,26 +1122,29 @@ impl ElementCx<'_, '_> {
         } else {
             TableAxis::Row
         };
-        let x_indices: Vec<usize> = geometry.x.iter().map(|track| track.index).collect();
-        let y_indices: Vec<usize> = geometry.y.iter().map(|track| track.index).collect();
 
         let mut row_cell_start = vec![None; table.rows.len()];
-        for cell in table.cells.iter().filter(|cell| !cell.caption) {
-            if let Some(layout) = self
-                .context
-                .dom
-                .get_node(cell.node_id)
-                .map(|node| node.final_layout())
-            {
-                // A table-cell that is a direct child of the table (no row box)
-                // can carry a row index with no entry in `table.rows`; its row
-                // start is unknown for the border-outside check.
-                if let Some(start) = row_cell_start.get_mut(cell.row as usize) {
-                    start.get_or_insert(layout.location.y);
+        if sliced_fragment.is_none() {
+            for cell in table.cells.iter().filter(|cell| !cell.caption) {
+                if let Some(layout) = self
+                    .context
+                    .dom
+                    .get_node(cell.node_id)
+                    .map(|node| node.final_layout())
+                {
+                    // A table-cell that is a direct child of the table (no row box)
+                    // can carry a row index with no entry in `table.rows`; its row
+                    // start is unknown for the border-outside check.
+                    if let Some(start) = row_cell_start.get_mut(cell.row as usize) {
+                        start.get_or_insert(layout.location.y);
+                    }
                 }
             }
         }
         let row_outside = |index: usize| {
+            if sliced_fragment.is_some() {
+                return false;
+            }
             let Some(track) = y_tracks.get(index) else {
                 return false;
             };
@@ -1131,8 +1207,25 @@ impl ElementCx<'_, '_> {
         if let Some(clip) = table_clip {
             scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &clip);
         }
+        let slice_bounds = sliced_fragment.map(|fragment| {
+            Rect::new(
+                0.0,
+                0.0,
+                fragment.size.width as f64,
+                fragment.size.height as f64,
+            )
+        });
         let mut fill = |x0: f64, y0: f64, x1: f64, y1: f64, color: Color| {
-            let shape = Rect::new(x0, y0, x1, y1).scale_from_origin(self.scale);
+            let mut rect = Rect::new(x0, y0, x1, y1);
+            if let Some(bounds) = slice_bounds {
+                // A slice owns only the part of the grid that falls inside its own box; the
+                // outer border strip at a page cut lies past the box and belongs to no page.
+                rect = rect.intersect(bounds);
+                if rect.width() <= 0.0 || rect.height() <= 0.0 {
+                    return;
+                }
+            }
+            let shape = rect.scale_from_origin(self.scale);
             scene.fill(Fill::NonZero, self.transform, color, None, &shape);
         };
 

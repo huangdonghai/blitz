@@ -26,7 +26,7 @@ use crate::{
             ConstructionTaskResultData, LayoutChildren, build_inline_layout_into,
             collect_layout_children,
         },
-        damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
+        damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, ONLY_RELAYOUT},
     },
     node::TextBrush,
 };
@@ -74,6 +74,7 @@ impl BaseDocument {
 
         // Apply any device changes (viewport resize, zoom, color-scheme, etc)
         // accumulated since the last resolve as a single device rebuild.
+        let device_changed = !self.pending_device_changes.is_empty();
         self.flush_pending_device_changes();
 
         // we need to resolve stylist first since it will need to drive our layout bits
@@ -93,6 +94,15 @@ impl BaseDocument {
         if !damage.is_empty() {
             self.invalidate_selection_order();
         }
+        // A fresh fragment tree is only needed when layout-affecting damage arrived, the
+        // device changed, or no tree exists yet. Re-running the paged layout on every paint
+        // was re-laying out large tables once per frame (and once per page turn).
+        let needs_layout = self.fragment_tree.is_none()
+            || device_changed
+            || damage.contains(style::selector_parser::RestyleDamage::RELAYOUT)
+            || damage.intersects(
+                ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT,
+            );
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
@@ -110,16 +120,20 @@ impl BaseDocument {
 
         // The page box is read before layout: in paged media it is the page area, not the window,
         // that is the root box's containing block.
-        self.resolve_page_box();
-        timer.record_time("page");
+        if needs_layout {
+            self.resolve_page_box();
+            timer.record_time("page");
 
-        // Next we resolve layout with the data resolved by stlist
-        self.resolve_layout();
-        timer.record_time("layout");
+            // Next we resolve layout with the data resolved by stlist
+            self.resolve_layout();
+            timer.record_time("layout");
 
-        crate::layout::margin::resolve_margin_notes(self);
-        timer.record_time("margin_notes");
-        self.nodes.bump_geometry_generation();
+            crate::layout::margin::resolve_margin_notes(self);
+            timer.record_time("margin_notes");
+        }
+        if needs_layout || !damage.is_empty() {
+            self.nodes.bump_geometry_generation();
+        }
 
         // Resolve transforms
         self.resolve_transforms(root_node_id);

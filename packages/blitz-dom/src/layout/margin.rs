@@ -1350,6 +1350,8 @@ pub(crate) fn place_margin_note_groups(
     }
     drop(font_ctx);
 
+    let root_taffy = crate::taffy_node_id(doc.root_element().id);
+    let round_layout = doc.round_layout;
     let mut pass = crate::layout::LayoutPassState::new(doc);
     let mut plans = Vec::with_capacity(pending.len());
     for mut note in pending {
@@ -1596,7 +1598,6 @@ pub(crate) fn place_margin_note_groups(
             scale,
             plan.root.vertical,
         );
-
         let group = MarginNoteGroup {
             node_id: plan.note_id,
             side: plan.side,
@@ -1636,6 +1637,20 @@ pub(crate) fn place_margin_note_groups(
             border: plan.border,
         });
         occupied = start + plan.outer_block;
+    }
+
+    // Placing the note's inline boxes writes their logical layouts into `unrounded_layout`;
+    // physicalise once more so their `final_layout` (which the painter reads) carries the
+    // same position without needing a second resolve pass.
+    if !placed_groups.is_empty() {
+        #[cfg(feature = "writing-mode")]
+        pass.physicalise_and_round_layout(root_taffy, round_layout);
+        #[cfg(not(feature = "writing-mode"))]
+        if round_layout {
+            taffy::round_layout(&mut pass, root_taffy);
+        } else {
+            pass.copy_unrounded_layout(root_taffy);
+        }
     }
 
     placed_groups

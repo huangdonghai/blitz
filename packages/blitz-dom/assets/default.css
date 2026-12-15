@@ -589,11 +589,13 @@ tbody {
 thead {
     display: table-header-group;
     vertical-align: middle;
+    break-inside: avoid;
 }
 
 tfoot {
     display: table-footer-group;
     vertical-align: middle;
+    break-inside: avoid;
 }
 
 /* for XHTML tables without tbody */

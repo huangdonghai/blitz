@@ -450,6 +450,7 @@ pub(crate) fn build_table_context(
                 styles.clone_break_inside(),
                 style::values::computed::BreakWithin::Avoid
                     | style::values::computed::BreakWithin::AvoidPage
+                    | style::values::computed::BreakWithin::AvoidColumn
             );
             (styles.clone_display().inside() == inside
                 && avoids)
@@ -1433,6 +1434,67 @@ pub(crate) fn forced_break_after(
     })
 }
 
+/// Whether repeated header and footer rows fit the CSS Tables 3 §6.2 limits for a
+/// fragmentainer of `container_depth`: each group may take up to one quarter of the
+/// fragmentainer, and the two together must stay under half of it. Returns whether the
+/// header and the footer respectively fit; an absent section has height zero.
+pub(crate) fn repeated_sections_fit(
+    header_height: f32,
+    footer_height: f32,
+    container_depth: f32,
+) -> (bool, bool) {
+    if !container_depth.is_finite() || container_depth <= 0.0 {
+        return (false, false);
+    }
+    let quarter = container_depth * 0.25;
+    let header_fits = header_height <= quarter + 0.5;
+    let footer_fits = footer_height <= quarter + 0.5;
+    if header_fits
+        && footer_fits
+        && header_height + footer_height > container_depth * 0.5 + 0.5
+    {
+        (false, false)
+    } else {
+        (header_fits, footer_fits)
+    }
+}
+
+/// The first row of a trailing footer group that repeats on every fragment, when the
+/// footer rows are the contiguous suffix of the table's rows.
+pub(crate) fn repeated_footer_start(table: &TableContext) -> Option<usize> {
+    let first = *table.repeat_footer_rows.iter().min()? as usize;
+    let row_count = table.rows.len();
+    if first >= row_count
+        || table.repeat_footer_rows.len() != row_count - first
+        || !(first..row_count).all(|row| table.repeat_footer_rows.contains(&(row as u16)))
+    {
+        return None;
+    }
+    Some(first)
+}
+
+/// Block-axis height of the cells in `rows`, from the logical layouts Taffy kept.
+pub(crate) fn repeated_rows_height(
+    doc: &BaseDocument,
+    table: &TableContext,
+    rows: &[u16],
+) -> f32 {
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for cell in &table.cells {
+        if rows.contains(&cell.row) {
+            let layout = doc.nodes[cell.node_id].unrounded_layout();
+            top = top.min(layout.location.y);
+            bottom = bottom.max(layout.location.y + layout.size.height);
+        }
+    }
+    if top.is_finite() {
+        (bottom - top).max(0.0)
+    } else {
+        0.0
+    }
+}
+
 pub(crate) fn fragment_table(
     doc: &BaseDocument,
     table: &TableContext,
@@ -1630,29 +1692,40 @@ pub(crate) fn fragment_table(
         ));
     }
 
-    // A continuation repeats the table's header rows at the top. Their height comes off the
-    // fragmentainer before the body rows are fitted.
-    let header_height = if start_row > 0 && !table.repeat_header_rows.is_empty() {
-        let mut top = f32::INFINITY;
-        let mut bottom = f32::NEG_INFINITY;
-        for cell in &table.cells {
-            if table.repeat_header_rows.contains(&cell.row) {
-                let layout = doc.nodes[cell.node_id].unrounded_layout();
-                top = top.min(layout.location.y);
-                bottom = bottom.max(layout.location.y + layout.size.height);
-            }
-        }
-        if top.is_finite() {
-            (bottom - top).max(0.0)
-        } else {
-            0.0
-        }
+    // A continuation repeats the table's header rows at the top and every page repeats
+    // its footer rows at the bottom when they avoid breaking inside and fit the
+    // section-height budget. Their heights come off the fragmentainer before the body
+    // rows are fitted.
+    let footer_start = if !slices_rows && fragmentainer.kind == taffy::FragmentainerKind::Page {
+        repeated_footer_start(table)
+    } else {
+        None
+    };
+    let header_present = start_row > 0 && !table.repeat_header_rows.is_empty();
+    let header_raw = if header_present {
+        repeated_rows_height(doc, table, &table.repeat_header_rows)
     } else {
         0.0
     };
+    let footer_raw = if footer_start.is_some() {
+        repeated_rows_height(doc, table, &table.repeat_footer_rows)
+    } else {
+        0.0
+    };
+    let (header_fits, footer_fits) =
+        repeated_sections_fit(header_raw, footer_raw, fragmentainer.block_size);
+    let header_height = if header_present && header_fits {
+        header_raw
+    } else {
+        0.0
+    };
+    let footer_repeats = footer_start.is_some() && footer_fits;
+    let footer_height = if footer_repeats { footer_raw } else { 0.0 };
+    let footer_start = if footer_repeats { footer_start } else { None };
+    let body_end = footer_start.unwrap_or(row_count);
     // A forced break between rows is taken even when the next row would fit: the author asked
     // for the page to end there (table-page-break-inside-avoid-5's `tr { break-before }`).
-    for row in (start_row + 1)..row_count {
+    for row in (start_row + 1)..body_end {
         let node = &doc.nodes[table.rows[row].node_id];
         let forced = node.primary_styles().is_some_and(|styles| {
             matches!(
@@ -1673,7 +1746,7 @@ pub(crate) fn fragment_table(
                 .any(|cell| subtree_has_forced_break(doc, cell.node_id, true));
         if forced {
             let cut = row_top[row];
-            let height = header_height + cut - row_top[start_row];
+            let height = header_height + footer_height + cut - row_top[start_row];
             return Some((
                 height,
                 Some(taffy::BreakToken {
@@ -1693,9 +1766,9 @@ pub(crate) fn fragment_table(
         // The established row-granular cut: a row that does not fit the room left moves to
         // the next fragmentainer; a row that starts the fragmentainer is placed whole and
         // overflows it rather than being split.
-        let content_depth = (fragmentainer.block_size - header_height).max(0.0);
+        let content_depth = (fragmentainer.block_size - header_height - footer_height).max(0.0);
         let mut end_row = start_row;
-        while end_row < row_count {
+        while end_row < body_end {
             let bottom = if end_row + 1 < row_count {
                 row_top[end_row + 1]
             } else {
@@ -1731,15 +1804,22 @@ pub(crate) fn fragment_table(
             }
             end_row += 1;
         }
-        if end_row >= row_count {
-            let height = if start_row == 0 {
+        if end_row >= body_end {
+            let body_height = if footer_start.is_some() {
+                if start_row == 0 {
+                    row_top[body_end] - row_top[0]
+                } else {
+                    row_top[body_end] - row_top[start_row]
+                }
+            } else if start_row == 0 {
                 full_height
             } else {
-                header_height + full_height - row_top[start_row]
+                full_height - row_top[start_row]
             };
+            let height = header_height + body_height + footer_height;
             return Some((height, None));
         }
-        let height = header_height + row_top[end_row] - row_top[start_row];
+        let height = header_height + row_top[end_row] - row_top[start_row] + footer_height;
         return Some((
             height,
             Some(taffy::BreakToken {
