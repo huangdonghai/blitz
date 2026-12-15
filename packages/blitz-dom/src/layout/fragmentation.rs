@@ -1067,8 +1067,8 @@ fn page_box(doc: &BaseDocument) -> PageBox {
     // so the unnamed rules go first and the page's own name after them; within each group a
     // `:first` or `:right` selector outranks a bare one, which is what sorting by specificity
     // does.
-    let mut sheet_for = |pseudos: style::stylesheets::PagePseudoClassFlags,
-                         name: Option<&style::Atom>|
+    let sheet_for = |pseudos: style::stylesheets::PagePseudoClassFlags,
+                     name: Option<&style::Atom>|
      -> PageSheet {
         let mut sheet = PageSheet {
             size: window_size,

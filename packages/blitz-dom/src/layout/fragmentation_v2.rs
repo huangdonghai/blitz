@@ -722,7 +722,7 @@ fn build_fragment_in(
             let footer_repeats = footer_candidate.is_some() && footer_fits;
             let footer_height = if footer_repeats { footer_height_raw } else { 0.0 };
             let footer_start = if footer_repeats { footer_candidate } else { None };
-            if let Some((header_top, _)) = header {
+            if header.is_some() {
                 for cell in &table.cells {
                     if !table.repeat_header_rows.contains(&cell.row) {
                         continue;

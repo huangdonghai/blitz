@@ -1094,7 +1094,7 @@ fn draw_lines(
     painter: &super::BlitzDomPainter<'_, '_>,
     node_id: NodeId,
     lines: LineRange,
-    fragment_x: f32,
+    _fragment_x: f32,
     fragment_width: f32,
     first_fragment: bool,
     last_fragment: bool,
@@ -1225,7 +1225,7 @@ fn draw_lines(
     #[cfg(debug_assertions)]
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
         eprintln!(
-            "v2 draw {node_id:?} lines {}..{} fragment_x {fragment_x} first_top {first_line_top}",
+            "v2 draw {node_id:?} lines {}..{} fragment_x {_fragment_x} first_top {first_line_top}",
             lines.start, lines.end
         );
     }

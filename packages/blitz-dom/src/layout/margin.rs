@@ -54,7 +54,7 @@ impl From<Rect> for MarginNoteRect {
 }
 
 #[derive(Clone, Copy)]
-struct RootGeometry {
+pub(crate) struct RootGeometry {
     border_x: f32,
     border_y: f32,
     content_x: f32,
