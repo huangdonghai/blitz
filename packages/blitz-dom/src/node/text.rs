@@ -640,10 +640,19 @@ impl TextLayout {
                 let Some(source) = self.inline_notes.get(fragment.source_index) else {
                     continue;
                 };
-                // The composition advances one em, but its contents keep their natural width
-                // and may overflow it (an inline-block badge, a long run); a pointer on that
-                // overflow is on the note too.
-                let hit_width = inline_box.width.max(source.layout.width());
+                // The composition reserves the balanced subline width; a row may still
+                // overflow it (an inline-block badge, a long unbreakable run), and a pointer
+                // on that overflow is on the note too. Measure the overflow from this
+                // fragment's rows: the source layout is the unsplit note and can be much
+                // wider than the two sublines printed inside the box, which would sweep up
+                // the body text that follows the note.
+                let row_advance = fragment.first_advance.max(fragment.second_advance);
+                let origin_edge = if source.layout.is_rtl() {
+                    fragment.inline_end_edge
+                } else {
+                    fragment.inline_start_edge
+                };
+                let hit_width = inline_box.width.max(row_advance + origin_edge);
                 if note_x < inline_box.x
                     || note_x > inline_box.x + hit_width
                     || note_y < inline_box.y
