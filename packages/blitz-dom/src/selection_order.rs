@@ -179,12 +179,10 @@ struct FragmentSpan {
 /// Collect every inline-root fragment's page and page-local placement.
 fn fragment_spans(doc: &BaseDocument) -> Option<HashMap<NodeId, Vec<FragmentSpan>>> {
     let tree = doc.fragment_tree()?;
-    let page_box = doc.page_box()?;
-    let area = page_box.area();
+    doc.page_box()?;
     fn walk(
         doc: &BaseDocument,
         fragment: &crate::Fragment,
-        area_width: f32,
         spans: &mut HashMap<NodeId, Vec<FragmentSpan>>,
     ) {
         if let Some(lines) = fragment.lines {
@@ -202,11 +200,19 @@ fn fragment_spans(doc: &BaseDocument) -> Option<HashMap<NodeId, Vec<FragmentSpan
                     .unwrap_or(block_start);
                 let layout = doc
                     .get_node(fragment.node)
-                    .map(|node| *node.unrounded_layout())
+                    .map(|node| {
+                        if text.vertical_text.is_some() || doc.page_box.is_none() {
+                            *node.final_layout()
+                        } else {
+                            *node.unrounded_layout()
+                        }
+                    })
                     .unwrap_or_default();
                 let (block_origin, inline_origin) = match text.vertical_text {
                     Some(vertical) if vertical.block_axis_starts_at_right => (
-                        area_width,
+                        fragment.offset.x + fragment.size.width
+                            - layout.border.right
+                            - layout.padding.right,
                         fragment.offset.y + layout.border.top + layout.padding.top,
                     ),
                     Some(_) => (
@@ -231,13 +237,13 @@ fn fragment_spans(doc: &BaseDocument) -> Option<HashMap<NodeId, Vec<FragmentSpan
             }
         }
         for child in &fragment.children {
-            walk(doc, child, area_width, spans);
+            walk(doc, child, spans);
         }
     }
     let mut spans: HashMap<NodeId, Vec<FragmentSpan>> = HashMap::new();
     for index in 0..tree.page_count() {
         if let Some(page) = tree.page(index) {
-            walk(doc, page, area.width, &mut spans);
+            walk(doc, page, &mut spans);
         }
     }
     for list in spans.values_mut() {
