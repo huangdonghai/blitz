@@ -580,13 +580,42 @@ fn build_fragment_in(
                 if vertical { layout.size.width } else { layout.size.height }
             };
             let mut row_blocks = vec![f32::INFINITY; table.rows.len()];
+            let mut logical_row_tops = vec![f32::INFINITY; table.rows.len()];
+            let mut logical_row_bottoms = vec![f32::NEG_INFINITY; table.rows.len()];
             for cell in &table.cells {
                 let row = cell.row as usize;
                 if row < row_blocks.len() {
                     let layout = layout_of(cell.node_id);
                     row_blocks[row] = row_blocks[row].min(block_of(&layout));
                 }
+                if row < logical_row_tops.len() {
+                    let layout = doc.nodes[cell.node_id].unrounded_layout();
+                    logical_row_tops[row] =
+                        logical_row_tops[row].min(layout.location.y);
+                    logical_row_bottoms[row] = logical_row_bottoms[row]
+                        .max(layout.location.y + layout.size.height);
+                }
             }
+            let outgoing_split = token.and_then(|token| {
+                if token.kind == BreakTokenKind::Table && token.node == table_taffy {
+                    let row = token.child_index as usize;
+                    if row < logical_row_tops.len()
+                        && logical_row_tops[row].is_finite()
+                        && token.consumed_block_size > logical_row_tops[row] + 0.5
+                    {
+                        Some((
+                            row,
+                            token
+                                .consumed_block_size
+                                .min(logical_row_bottoms[row]),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
             let end_row = match token {
                 Some(token)
                     if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
@@ -594,9 +623,9 @@ fn build_fragment_in(
                     let row = token.child_index as usize;
                     // A token whose consumed size is past the resumed row's top cut inside
                     // that row: this fragment holds the row too, and the next one resumes it.
-                    if !vertical
-                        && row < row_blocks.len()
-                        && token.consumed_block_size > row_blocks[row] + 0.5
+                    if row < logical_row_tops.len()
+                        && logical_row_tops[row].is_finite()
+                        && token.consumed_block_size > logical_row_tops[row] + 0.5
                     {
                         row + 1
                     } else {
@@ -608,6 +637,17 @@ fn build_fragment_in(
                 // display: table div), whose cells still have row indices.
                 _ => usize::MAX,
             };
+            let incoming_split_row = if incoming_table_token
+                && start_row < logical_row_tops.len()
+                && logical_row_tops[start_row].is_finite()
+                && token_shift > logical_row_tops[start_row] + 0.5
+            {
+                Some(start_row)
+            } else {
+                None
+            };
+            let slice_start = if incoming_table_token { token_shift } else { 0.0 };
+            let slice_end = outgoing_split.map_or(f32::INFINITY, |(_, cut)| cut);
             let shift = if !vertical && incoming_table_token {
                 // A cut inside a row carries the exact flow position the fragment resumes at.
                 token_shift
@@ -661,7 +701,24 @@ fn build_fragment_in(
             );
             let header = (header_present && header_fits && header_top.is_finite())
                 .then_some((header_top, header_height_raw));
-            let header_height = header.map_or(0.0, |(_, height)| height);
+            let header_advance = if header.is_some() {
+                let last_header = table
+                    .repeat_header_rows
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0) as usize;
+                if last_header + 1 < logical_row_tops.len()
+                    && logical_row_tops[last_header + 1].is_finite()
+                {
+                    logical_row_tops[last_header + 1].max(header_height_raw)
+                } else {
+                    header_height_raw
+                }
+            } else {
+                0.0
+            };
+            let header_height = header_advance;
             let footer_repeats = footer_candidate.is_some() && footer_fits;
             let footer_height = if footer_repeats { footer_height_raw } else { 0.0 };
             let footer_start = if footer_repeats { footer_candidate } else { None };
@@ -674,19 +731,11 @@ fn build_fragment_in(
                     if child_layout.size.width <= 0.0 && child_layout.size.height <= 0.0 {
                         continue;
                     }
-                    let child_offset = if vertical {
-                        // A vertical table's block axis is physical x; the current pass
-                        // already mirrors the header rows into the fragment's block-start
-                        // edge, so only the fragment origin is added.
-                        Point {
-                            x: offset.x + child_layout.location.x,
-                            y: offset.y + child_layout.location.y,
-                        }
-                    } else {
-                        Point {
-                            x: offset.x + child_layout.location.x,
-                            y: offset.y + child_layout.location.y - header_top,
-                        }
+                    // The repeated header keeps the table's block-start inset before it,
+                    // matching the first fragment's cell geometry in both axes.
+                    let child_offset = Point {
+                        x: offset.x + child_layout.location.x,
+                        y: offset.y + child_layout.location.y,
                     };
                     let block = if vertical { child_offset.x } else { child_offset.y };
                     if !reaches(block, block + block_size_of(&child_layout)) {
@@ -712,7 +761,38 @@ fn build_fragment_in(
                 end_row.min(footer_start)
             });
             for cell in &table.cells {
-                if (cell.row as usize) < start_row || (cell.row as usize) >= body_end_row {
+                let row = cell.row as usize;
+                if row < start_row || row >= body_end_row {
+                    continue;
+                }
+                let split_row = incoming_split_row == Some(row)
+                    || outgoing_split.is_some_and(|(split, _)| split == row);
+                if split_row {
+                    let layout = doc.nodes[cell.node_id].unrounded_layout();
+                    if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
+                        continue;
+                    }
+                    let table_block_size = if vertical {
+                        fragment.size.width
+                    } else {
+                        fragment.size.height
+                    };
+                    if let Some(child_fragment) = build_sliced_table_subtree(
+                        doc,
+                        cell.node_id,
+                        fragmentainer,
+                        offset,
+                        table_block_size,
+                        vertical,
+                        vertical_rl,
+                        header_height,
+                        slice_start,
+                        slice_end,
+                        layout.location.y,
+                        layout.location.x,
+                    ) {
+                        fragment.children.push(child_fragment);
+                    }
                     continue;
                 }
                 let child_layout = layout_of(cell.node_id);
@@ -1140,6 +1220,124 @@ fn build_fragment_in(
     attach_hoisted_out_of_flow(doc, node_id, &mut fragment, offset, line_starts, physical);
 
     fragment
+}
+
+/// Build one fragment of a table cell's subtree for a page slice along the table's
+/// block axis. A grid lays the cells out once at the table's full size; when a row is
+/// taller than a page, its slice clips both the cell box and the block-start/block-end
+/// edges of its content, and the line ranges keep only the lines that fit this slice.
+#[allow(clippy::too_many_arguments)]
+fn build_sliced_table_subtree(
+    doc: &BaseDocument,
+    node_id: crate::NodeId,
+    fragmentainer: u32,
+    table_offset: Point<f32>,
+    table_block_size: f32,
+    vertical: bool,
+    vertical_rl: bool,
+    header_height: f32,
+    slice_start: f32,
+    slice_end: f32,
+    abs_block_top: f32,
+    abs_inline: f32,
+) -> Option<Fragment> {
+    let node = &doc.nodes[node_id];
+    let layout = *node.unrounded_layout();
+    let node_top = abs_block_top;
+    let node_bottom = node_top + layout.size.height;
+    let vis_top = node_top.max(slice_start);
+    let vis_bottom = node_bottom.min(slice_end);
+    if vis_bottom <= vis_top + 0.05 {
+        return None;
+    }
+    let display_start = header_height + (vis_top - slice_start);
+    let display_end = header_height + (vis_bottom - slice_start);
+    let (offset, size) = if vertical {
+        let block_x = if vertical_rl {
+            table_block_size - display_end
+        } else {
+            display_start
+        };
+        (
+            Point {
+                x: table_offset.x + block_x,
+                y: table_offset.y + abs_inline,
+            },
+            Size {
+                width: vis_bottom - vis_top,
+                height: layout.size.width,
+            },
+        )
+    } else {
+        (
+            Point {
+                x: table_offset.x + abs_inline,
+                y: table_offset.y + display_start,
+            },
+            Size {
+                width: layout.size.width,
+                height: vis_bottom - vis_top,
+            },
+        )
+    };
+    let mut fragment = Fragment::new(node_id, fragmentainer, offset, size);
+    fragment.flags.is_first = vis_top <= node_top + 0.5;
+    fragment.flags.is_last = vis_bottom >= node_bottom - 0.5;
+
+    let text = node
+        .element_data()
+        .and_then(|element| element.inline_layout_data.as_ref());
+    if let Some(text) = text {
+        let scale = text.layout.scale();
+        let content_top = node_top + layout.border.top + layout.padding.top;
+        let mut first_line = None;
+        let mut end_line = 0usize;
+        for (index, line) in text.layout.lines().enumerate() {
+            let end_abs = content_top + line.metrics().block_max_coord / scale;
+            if end_abs > slice_start + 0.5 && end_abs <= slice_end + 0.5 {
+                if first_line.is_none() {
+                    first_line = Some(index);
+                }
+                end_line = index + 1;
+            }
+        }
+        if let Some(start_line) = first_line {
+            fragment.lines = Some(LineRange {
+                start: start_line as u32,
+                end: end_line as u32,
+            });
+            fragment.margin_anchors = text.margin_anchors.clone();
+        }
+        // Inline boxes and notes inside the cell are painted with the line range.
+        return Some(fragment);
+    }
+
+    if let Some(children) = node.layout_children.borrow().as_ref() {
+        for &child_id in children.iter() {
+            let child = &doc.nodes[child_id];
+            if child.taffy_display() == Display::None || child.is_out_of_flow() {
+                continue;
+            }
+            let child_layout = *child.unrounded_layout();
+            if let Some(child_fragment) = build_sliced_table_subtree(
+                doc,
+                child_id,
+                fragmentainer,
+                table_offset,
+                table_block_size,
+                vertical,
+                vertical_rl,
+                header_height,
+                slice_start,
+                slice_end,
+                node_top + child_layout.location.y,
+                abs_inline + child_layout.location.x,
+            ) {
+                fragment.children.push(child_fragment);
+            }
+        }
+    }
+    Some(fragment)
 }
 
 /// The paint sort key of one child, in the order the v1 painter uses (see

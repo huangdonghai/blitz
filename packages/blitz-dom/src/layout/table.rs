@@ -1502,21 +1502,37 @@ pub(crate) fn fragment_table(
     full_height: f32,
     fragmentainer: taffy::Fragmentainer,
     break_token: Option<taffy::BreakToken>,
+    block_margin_start: f32,
 ) -> Option<(f32, Option<taffy::BreakToken>)> {
     let table_taffy = crate::taffy_node_id(table_node);
-    let start_row = match break_token {
+    let (start_row, token_consumed) = match break_token {
         Some(token) if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy => {
-            token.child_index as usize
+            (token.child_index as usize, token.consumed_block_size)
         }
-        _ => 0,
+        _ => (0, 0.0),
+    };
+    let starts_here = start_row == 0 && token_consumed <= 0.5;
+    // A page fragment's block-start margin is paid before its border box; the parent
+    // block layout offsets the box by that margin, so the border box must fit in what
+    // the page has left after it.
+    let available_block_size = if fragmentainer.kind == taffy::FragmentainerKind::Page
+        && starts_here
+    {
+        (fragmentainer.block_size - block_margin_start).max(0.0)
+    } else {
+        fragmentainer.block_size
     };
     let row_count = table.rows.len();
-    // Row-interior slicing is new: it runs only in the screen per-column passes, where the
-    // band painter's picture is the target. The page path keeps its row-granular cut until
-    // the print pairs are re-baselined with it.
-    let slices_rows = doc.fragmentation_v2_screen_columns
+    // Rows taller than the fragmentainer are sliced across pages for tables whose
+    // repeated header would otherwise be left alone on a page and its row overflow the
+    // next one. Other page tables keep the established row-granular cut so the print
+    // pairs built on it stay unchanged.
+    let row_less_slicing = doc.fragmentation_v2_screen_columns
         && fragmentainer.kind == taffy::FragmentainerKind::Column;
-    if row_count == 0 && !slices_rows {
+    let slices_rows = row_less_slicing
+        || (fragmentainer.kind == taffy::FragmentainerKind::Page
+            && !table.repeat_header_rows.is_empty());
+    if row_count == 0 && !row_less_slicing {
         return None;
     }
     if row_count == 0 {
@@ -1674,7 +1690,7 @@ pub(crate) fn fragment_table(
     let carry_to_next_page = !fragmentainer.is_first
         && start_row == 0
         && (first_row_forced
-            || (table_avoids && full_height > fragmentainer.block_size + 0.5)
+            || (table_avoids && full_height > available_block_size + 0.5)
             || (first_group_avoids && first_group_height > fragmentainer.block_size + 0.5));
     if carry_to_next_page {
         return Some((
@@ -1696,7 +1712,7 @@ pub(crate) fn fragment_table(
     // its footer rows at the bottom when they avoid breaking inside and fit the
     // section-height budget. Their heights come off the fragmentainer before the body
     // rows are fitted.
-    let footer_start = if !slices_rows && fragmentainer.kind == taffy::FragmentainerKind::Page {
+    let footer_start = if fragmentainer.kind == taffy::FragmentainerKind::Page {
         repeated_footer_start(table)
     } else {
         None
@@ -1714,8 +1730,20 @@ pub(crate) fn fragment_table(
     };
     let (header_fits, footer_fits) =
         repeated_sections_fit(header_raw, footer_raw, fragmentainer.block_size);
+    // A repeated header keeps the table's block-start inset before it and the gutter
+    // between it and the body; the body continues after the header's original row end.
     let header_height = if header_present && header_fits {
-        header_raw
+        let last_header = table
+            .repeat_header_rows
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0) as usize;
+        if last_header + 1 < row_count && row_top[last_header + 1].is_finite() {
+            row_top[last_header + 1].max(header_raw)
+        } else {
+            header_raw
+        }
     } else {
         0.0
     };
@@ -1766,7 +1794,7 @@ pub(crate) fn fragment_table(
         // The established row-granular cut: a row that does not fit the room left moves to
         // the next fragmentainer; a row that starts the fragmentainer is placed whole and
         // overflows it rather than being split.
-        let content_depth = (fragmentainer.block_size - header_height - footer_height).max(0.0);
+        let content_depth = (available_block_size - header_height - footer_height).max(0.0);
         let mut end_row = start_row;
         while end_row < body_end {
             let bottom = if end_row + 1 < row_count {
@@ -1846,7 +1874,8 @@ pub(crate) fn fragment_table(
         }
         _ => 0.0,
     };
-    let content_depth = (fragmentainer.block_size - header_height).max(0.0);
+    let content_depth =
+        (available_block_size - header_height - footer_height).max(0.0);
     let limit = content_start + resumed + content_depth;
     let row_bottom = |row: usize| -> f32 {
         // Fit the row's whole block extent, not only its top: the last row has no following
@@ -1858,14 +1887,22 @@ pub(crate) fn fragment_table(
         }
     };
     let mut end_row = start_row;
-    while end_row < row_count && row_bottom(end_row) <= limit + 0.5 {
+    while end_row < body_end && row_bottom(end_row) <= limit + 0.5 {
         end_row += 1;
     }
-    if end_row >= row_count {
+    if end_row >= body_end {
         // The first fragment starts at the table's border box, so it keeps the table's
         // top insets as well as its bottom ones; a continuation starts where the previous
-        // fragment stopped and only reaches from there to the table's end.
-        let height = header_height + (full_height - content_start - resumed).max(0.0);
+        // fragment stopped and only reaches from there to the table's end. A repeated
+        // footer sits after the body rows, outside the body depth accounted above.
+        let body_end = if footer_start.is_some() {
+            row_top[body_end]
+        } else {
+            full_height
+        };
+        let height = header_height
+            + (body_end - content_start - resumed).max(0.0)
+            + footer_height;
         return Some((height, None));
     }
     // The row at `end_row` does not fit the depth left here. A row that fits one whole
@@ -1873,7 +1910,14 @@ pub(crate) fn fragment_table(
     // at the depth left here, so its content starts in this fragmentainer and continues in
     // the next. A row already split in two continues where it stopped.
     let row_height = row_bottom(end_row) - row_top[end_row];
-    let fits_one = row_height <= fragmentainer.full_block_size + 0.5;
+    let full_available = if fragmentainer.kind == taffy::FragmentainerKind::Page
+        && starts_here
+    {
+        (fragmentainer.full_block_size - block_margin_start).max(0.0)
+    } else {
+        fragmentainer.full_block_size
+    };
+    let fits_one = row_height <= full_available + 0.5;
     let (child_index, cut) = if end_row > start_row && fits_one {
         // It fits a fragmentainer but not the room left: move it whole.
         (end_row, row_top[end_row])
@@ -1893,7 +1937,8 @@ pub(crate) fn fragment_table(
         // It fits the fragmentainer but not under the repeated header rows: split it.
         (start_row, limit)
     };
-    let height = header_height + (cut - content_start - resumed).max(0.0);
+    let height =
+        header_height + (cut - content_start - resumed).max(0.0) + footer_height;
     let token = taffy::BreakToken {
         kind: taffy::BreakTokenKind::Table,
         node: table_taffy,

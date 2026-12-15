@@ -613,6 +613,10 @@ impl LayoutPassState<'_> {
                     // continuation by the token's consumed block size.
                     if inputs.run_mode == RunMode::PerformLayout {
                         if let Some(fragmentainer) = inputs.fragmentainer {
+                            let table_margin = context
+                                .style
+                                .margin
+                                .resolve_or_zero(inputs.parent_size, resolve_calc_value);
                             if let Some((height, token)) =
                                 crate::layout::table::fragment_table(
                                     self,
@@ -621,6 +625,7 @@ impl LayoutPassState<'_> {
                                     output.size.height,
                                     fragmentainer,
                                     inputs.break_token,
+                                    table_margin.top,
                                 )
                             {
                                 output.size.height = height;

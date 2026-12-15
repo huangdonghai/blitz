@@ -697,6 +697,8 @@ fn draw_fragment(
                 lines,
                 fragment.offset.x + page_area_x,
                 fragment.size.width,
+                fragment.flags.is_first,
+                fragment.flags.is_last,
                 content_frame,
                 paper_origin,
                 scale,
@@ -1094,6 +1096,8 @@ fn draw_lines(
     lines: LineRange,
     fragment_x: f32,
     fragment_width: f32,
+    first_fragment: bool,
+    last_fragment: bool,
     frame: Affine,
     paper_origin: Vec2,
     scale: f64,
@@ -1116,27 +1120,60 @@ fn draw_lines(
     };
 
     let layout = painted_layout(doc, node_id);
-    // The frame is at the fragment's border-box origin; text hangs off its content box.
-    let content_frame = frame
-        * Affine::translate((
-            f64::from(layout.border.left + layout.padding.left) * scale,
-            f64::from(layout.border.top + layout.padding.top) * scale,
-        ));
-
     #[cfg(feature = "writing-mode")]
     let vertical = crate::text::vertical_text(doc, node_id, scale);
     #[cfg(not(feature = "writing-mode"))]
     let vertical = None;
 
-    // How wide the fragment's content box is along the block axis. A vertical flow's
-    // fragment box holds the slice of its block axis that printed on this page, while
-    // Parley's block coordinates still run across the whole inline root.
-    let content_block_width = (fragment_width
-        - layout.border.left
-        - layout.border.right
-        - layout.padding.left
-        - layout.padding.right)
-        .max(0.0);
+    // The frame is at the fragment's border-box origin; text hangs off its content box.
+    // A later fragment of a split box begins at the cut and pays only the decoration at
+    // the far edge it still reaches: the block-start inset belongs to the first fragment
+    // and the block-end inset to the last one.
+    let (origin_x, origin_y, content_block_width) = match vertical.as_ref() {
+        #[cfg(feature = "writing-mode")]
+        Some(vertical) => {
+            let border_left = layout.border.left + layout.padding.left;
+            let border_right = layout.border.right + layout.padding.right;
+            let (left, right) = if vertical.block_axis_starts_at_right {
+                (
+                    if last_fragment { border_left } else { 0.0 },
+                    if first_fragment { border_right } else { 0.0 },
+                )
+            } else {
+                (
+                    if first_fragment { border_left } else { 0.0 },
+                    if last_fragment { border_right } else { 0.0 },
+                )
+            };
+            (
+                left,
+                layout.border.top + layout.padding.top,
+                (fragment_width - left - right).max(0.0),
+            )
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        Some(_) => unreachable!(),
+        None => {
+            let top = if first_fragment {
+                layout.border.top + layout.padding.top
+            } else {
+                0.0
+            };
+            let block_width = (fragment_width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            (
+                layout.border.left + layout.padding.left,
+                top,
+                block_width,
+            )
+        }
+    };
+    let content_frame = frame
+        * Affine::translate((f64::from(origin_x) * scale, f64::from(origin_y) * scale));
 
     // The fragment's content box starts at its first line's block-start. Parley places later
     // lines relative to the layout origin, so shift the origin back by the first line's own
