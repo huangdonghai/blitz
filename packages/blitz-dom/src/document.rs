@@ -3044,6 +3044,34 @@ impl BaseDocument {
         find_text_in_fragment(self, tree.page(page)?, x, y)
     }
 
+    /// Find the exact text cluster under a point on `page`, with `x` and `y`
+    /// relative to the paper's top-left corner in CSS pixels.
+    ///
+    /// Unlike [`find_text_position_on_page`], which snaps to the nearest caret,
+    /// this only answers when the point is inside a body glyph cluster, and
+    /// returns that cluster's byte range. Notes are separate layouts and answer
+    /// through [`find_text_position_on_page`] instead.
+    pub fn find_text_cluster_on_page(
+        &self,
+        page: usize,
+        x: f32,
+        y: f32,
+    ) -> Option<(NodeId, usize, usize)> {
+        let page_box = self.page_box.as_ref()?;
+        let tree = self.fragment_tree.as_ref()?;
+        let sheet = self.page_sheet(page).unwrap_or(crate::layout::fragmentation::PageSheet {
+            size: page_box.size,
+            margin: page_box.margin,
+        });
+        let area = sheet.area();
+        let x = x - sheet.margin.left;
+        let y = y - sheet.margin.top;
+        if x < 0.0 || y < 0.0 || x > area.width || y > area.height {
+            return None;
+        }
+        find_text_cluster_in_fragment(self, tree.page(page)?, x, y)
+    }
+
     /// Find a text position at a document-space point in a screen document's single page.
     ///
     /// The page's fragments are in document coordinates and the pointer arrives in the same
@@ -3995,6 +4023,58 @@ fn find_text_in_fragment(
     x: f32,
     y: f32,
 ) -> Option<(NodeId, usize)> {
+    find_text_in_fragment_with(doc, fragment, x, y, &mut |node_id, text, lines, point_x, point_y| {
+        // Inline and interline notes are separate layouts, so the
+        // paragraph's own hit test cannot see them; the same
+        // content-relative point reads their boxes first, as the
+        // continuous path does.
+        if let Some(hit) = text.note_text_position_at_point(point_x, point_y, lines.clone()) {
+            return Some(hit);
+        }
+        let node = doc.get_node(node_id)?;
+        node.text_offset_at_point_in_lines(point_x, point_y, lines.start, lines.end)
+            .map(|offset| (node_id, offset))
+    })
+}
+
+fn find_text_cluster_in_fragment(
+    doc: &BaseDocument,
+    fragment: &crate::Fragment,
+    x: f32,
+    y: f32,
+) -> Option<(NodeId, usize, usize)> {
+    find_text_in_fragment_with(doc, fragment, x, y, &mut |node_id, text, lines, point_x, point_y| {
+        // A note owns the point when it sits inside the paragraph's line;
+        // do not let the body glyph behind its slot answer instead.
+        if text.note_text_position_at_point(point_x, point_y, lines.clone()).is_some() {
+            return None;
+        }
+        let (layout_x, layout_y) = text.layout_point(point_x, point_y);
+        let scale = text.layout.scale();
+        let (cluster, _) = Cluster::from_point_exact(
+            &text.layout,
+            layout_x * scale,
+            layout_y * scale,
+        )?;
+        let line = cluster.path().line_index();
+        if line < lines.start || line >= lines.end {
+            return None;
+        }
+        let range = cluster.text_range();
+        (range.start < range.end).then_some((node_id, range.start, range.end))
+    })
+}
+
+/// Walk the fragment subtree, invoking `hit` for every inline-root fragment
+/// whose box holds the point with its point mapped to the root's content
+/// coordinates and the fragment's line range.
+fn find_text_in_fragment_with<T>(
+    doc: &BaseDocument,
+    fragment: &crate::Fragment,
+    x: f32,
+    y: f32,
+    hit: &mut impl FnMut(NodeId, &crate::node::TextLayout, std::ops::Range<usize>, f32, f32) -> Option<T>,
+) -> Option<T> {
     // A placement is only on screen inside its band; the lines it holds where another
     // column shows them belong to that column's placement.
     if let Some(clip) = fragment.clip
@@ -4063,31 +4143,21 @@ fn find_text_in_fragment(
                         }
                         None => (x - content_x, y - content_y + first_top),
                     };
-                    // Inline and interline notes are separate layouts, so the
-                    // paragraph's own hit test cannot see them; the same
-                    // content-relative point reads their boxes first, as the
-                    // continuous path does.
-                    if let Some(hit) = text.note_text_position_at_point(
-                        point_x,
-                        point_y,
+                    if let Some(found) = hit(
+                        fragment.node,
+                        text,
                         lines.start as usize..lines.end as usize,
-                    ) {
-                        return Some(hit);
-                    }
-                    if let Some(offset) = node.text_offset_at_point_in_lines(
                         point_x,
                         point_y,
-                        lines.start as usize,
-                        lines.end as usize,
                     ) {
-                        return Some((fragment.node, offset));
+                        return Some(found);
                     }
                 }
             }
         }
     }
     for child in &fragment.children {
-        if let Some(hit) = find_text_in_fragment(doc, child, x, y) {
+        if let Some(hit) = find_text_in_fragment_with(doc, child, x, y, hit) {
             return Some(hit);
         }
     }
