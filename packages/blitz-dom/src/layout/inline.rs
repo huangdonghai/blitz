@@ -2485,10 +2485,30 @@ impl LayoutPassState<'_> {
             }
             _ => 0,
         };
-        if start_line >= inline_layout.layout.len() {
+        let raw_line_count = inline_layout.layout.len();
+        if start_line >= raw_line_count {
             return None;
         }
-        let line_count = inline_layout.layout.len();
+        // A forced break at the end of the inline content does not start a new line box.
+        // Parley still emits an empty trailing line for editors; it is excluded from the
+        // box's measured height, so it must not count as content when cutting fragments
+        // either (otherwise a box that fits can look like it needs a split or a carry).
+        let line_count = if raw_line_count >= 2
+            && let (Some(prev_line), Some(last_line)) = (
+                inline_layout.layout.get(raw_line_count - 2),
+                inline_layout.layout.get(raw_line_count - 1),
+            )
+            && prev_line.break_reason() == BreakReason::Explicit
+            && last_line.text_range().is_empty()
+            && last_line.items().next().is_none()
+        {
+            raw_line_count - 1
+        } else {
+            raw_line_count
+        };
+        if start_line >= line_count {
+            return None;
+        }
         let scale = self.viewport.scale() as f32;
         // A line's fragment starts at the interlinear slot that belongs to
         // it, not at the line box itself: an interline note painted in that
@@ -2503,7 +2523,13 @@ impl LayoutPassState<'_> {
         let mut first_top = None;
         let mut last_bottom = 0.0;
         let mut end_line = start_line;
-        for (index, line) in inline_layout.layout.lines().enumerate().skip(start_line) {
+        for (index, line) in inline_layout
+            .layout
+            .lines()
+            .enumerate()
+            .skip(start_line)
+            .take(line_count - start_line)
+        {
             let metrics = line.metrics();
             let top = line_starts
                 .get(index)
