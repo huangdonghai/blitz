@@ -590,8 +590,8 @@ impl LayoutPassState<'_> {
                     } else {
                         None
                     };
-                    let mut output = if let Some(output) = cached_grid {
-                        output
+                    let (mut output, rebuilt_grid) = if let Some(output) = cached_grid {
+                        (output, false)
                     } else {
                         let mut table_wrapper = TableTreeWrapper {
                             doc: self,
@@ -602,8 +602,19 @@ impl LayoutPassState<'_> {
                             self.nodes[dom_node_id(node_id)].layout_data_mut().table_grid_cache =
                                 Some((grid_inputs, output.clone()));
                         }
-                        output
+                        (output, inputs.run_mode == RunMode::PerformLayout)
                     };
+                    if inputs.run_mode == RunMode::PerformLayout
+                        && (rebuilt_grid || context.pagination_plan.borrow().is_none())
+                    {
+                        let plan = crate::layout::table::TablePaginationPlan::build(
+                            self,
+                            &context,
+                            dom_node_id(node_id),
+                            output.size.height,
+                        );
+                        *context.pagination_plan.borrow_mut() = Some(Arc::new(plan));
+                    }
 
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.

@@ -239,6 +239,11 @@ impl Node {
             layout_data.cache.clear();
             layout_data.table_grid_cache = None;
         }
+        if let Some(element) = self.element_data_mut()
+            && let crate::node::SpecialElementData::TableRoot(table) = &element.special_data
+        {
+            table.clear_pagination_plan();
+        }
     }
 
     /// Clear this node's taffy layout cache and any cached inline

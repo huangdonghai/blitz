@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 use style::logical_geometry::WritingMode;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
@@ -60,6 +60,9 @@ pub struct TableContext {
     pub repeat_extra_height: f32,
     pub columns: Vec<TableColumn>,
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+    /// Page-break data derived once from the unfragmented grid and the styles of the
+    /// table's rows and cells. Invalidated with the table node's layout cache.
+    pub(crate) pagination_plan: AtomicRefCell<Option<Arc<TablePaginationPlan>>>,
     /// The slice of the table's own flow contained by each multicol band.
     /// `None` until the surrounding fragmentation pass records it.
     pub fragment_slices: AtomicRefCell<Vec<TableFragmentSlice>>,
@@ -170,6 +173,12 @@ pub struct TableRow {
     pub is_constrained: bool,
     /// An empty grid row standing for a table box with no body rows.
     pub synthetic: bool,
+}
+
+impl TableContext {
+    pub(crate) fn clear_pagination_plan(&self) {
+        *self.pagination_plan.borrow_mut() = None;
+    }
 }
 
 /// The used width of one border side: border widths are not adjusted for
@@ -750,6 +759,7 @@ pub(crate) fn build_table_context(
             repeat_extra_height,
             columns,
             computed_grid_info: AtomicRefCell::new(None),
+            pagination_plan: AtomicRefCell::new(None),
             fragment_slices: AtomicRefCell::new(Vec::new()),
             border_collapse,
             border_style: first_cell_border,
@@ -1396,13 +1406,21 @@ pub(crate) fn forced_break_after(
         return None;
     };
     let forced_after = table
-        .cells
-        .iter()
-        .any(|cell| subtree_has_forced_break(doc, cell.node_id, false))
-        || table
-            .rows
-            .iter()
-            .any(|row| subtree_has_forced_break(doc, row.node_id, false));
+        .pagination_plan
+        .borrow()
+        .as_ref()
+        .and_then(|plan| plan.static_plan.as_ref())
+        .map(|plan| plan.has_forced_after)
+        .unwrap_or_else(|| {
+            table
+                .cells
+                .iter()
+                .any(|cell| subtree_has_forced_break(doc, cell.node_id, false))
+                || table
+                    .rows
+                    .iter()
+                    .any(|row| subtree_has_forced_break(doc, row.node_id, false))
+        });
     if !forced_after {
         return None;
     }
@@ -1511,17 +1529,6 @@ pub(crate) fn fragment_table(
         }
         _ => (0, 0.0),
     };
-    let starts_here = start_row == 0 && token_consumed <= 0.5;
-    // A page fragment's block-start margin is paid before its border box; the parent
-    // block layout offsets the box by that margin, so the border box must fit in what
-    // the page has left after it.
-    let available_block_size = if fragmentainer.kind == taffy::FragmentainerKind::Page
-        && starts_here
-    {
-        (fragmentainer.block_size - block_margin_start).max(0.0)
-    } else {
-        fragmentainer.block_size
-    };
     let row_count = table.rows.len();
     // Rows taller than the fragmentainer are sliced across pages for tables whose
     // repeated header would otherwise be left alone on a page and its row overflow the
@@ -1529,9 +1536,6 @@ pub(crate) fn fragment_table(
     // pairs built on it stay unchanged.
     let row_less_slicing = doc.fragmentation_v2_screen_columns
         && fragmentainer.kind == taffy::FragmentainerKind::Column;
-    let slices_rows = row_less_slicing
-        || (fragmentainer.kind == taffy::FragmentainerKind::Page
-            && !table.repeat_header_rows.is_empty());
     if row_count == 0 && !row_less_slicing {
         return None;
     }
@@ -1593,361 +1597,582 @@ pub(crate) fn fragment_table(
         return None;
     }
 
-    // The cell locations are relative to the table's border box and already carry the table's
-    // insets. A row starts where its first cell starts.
-    let mut row_top = vec![f32::INFINITY; row_count];
-    for cell in &table.cells {
-        if doc.nodes[cell.node_id]
-            .attr(local_name!("rowspan"))
-            .and_then(|value| value.trim().parse::<u16>().ok())
-            .is_some_and(|span| span != 1)
-        {
-            return None;
+    let plan = match table.pagination_plan.borrow().clone() {
+        Some(plan) => plan,
+        None => Arc::new(TablePaginationPlan::build(doc, table, table_node, full_height)),
+    };
+    let static_plan = plan.static_plan.as_ref()?;
+    let geometry = TableCutGeometry::new(
+        fragmentainer,
+        block_margin_start,
+        doc.fragmentation_v2_screen_columns,
+    );
+    let cut = plan.cut(static_plan, geometry, start_row, token_consumed)?;
+    let token = cut.next.map(|next| taffy::BreakToken {
+        kind: taffy::BreakTokenKind::Table,
+        node: table_taffy,
+        child_index: next.child_index,
+        line_index: 0,
+        text_offset: 0,
+        consumed_block_size: next.consumed_block_size,
+        forced_break: next.forced_break,
+        page_name: None,
+    });
+    Some((cut.height, token))
+}
+
+/// A table's page-cut data built once from the unfragmented grid.
+///
+/// The static half holds geometry and style facts that are the same on every page:
+/// logical row tops, row -> cell indices, forced-break positions and repeated
+/// header/footer measurements. The cut map fills a chain of continuation pages for one
+/// fragmentainer geometry in a single sweep, so later pages only look up their resume
+/// state instead of rescanning the table.
+#[derive(Debug)]
+pub(crate) struct TablePaginationPlan {
+    pub(crate) static_plan: Option<TableStaticPlan>,
+    cuts: AtomicRefCell<HashMap<TableCutKey, TablePageCut>>,
+}
+
+/// Grid- and style-derived facts shared by every page of one table. Logical coordinates:
+/// cells keep their Taffy placements, independent of the page a fragment lands on.
+#[derive(Debug)]
+pub(crate) struct TableStaticPlan {
+    pub(crate) full_height: f32,
+    pub(crate) row_count: usize,
+    /// Top of each row's first cell in the table's logical block axis.
+    pub(crate) row_tops: Vec<f32>,
+    /// Furthest block end among each row's cells (the build path clips split rows with it).
+    pub(crate) row_cell_bottoms: Vec<f32>,
+    /// Indices into `TableContext::cells` for each row, preserving cell order within the row.
+    pub(crate) cells_by_row: Vec<Vec<u32>>,
+    /// Whether the original cell list is already ordered by row. When false, page builders
+    /// sort the rows of a page by original cell index to keep paint order exact.
+    pub(crate) cells_row_ordered: bool,
+    pub(crate) header_cells: Vec<u32>,
+    pub(crate) footer_cells: Vec<u32>,
+    pub(crate) footer_start: Option<usize>,
+    pub(crate) header_raw: f32,
+    pub(crate) footer_raw: f32,
+    /// Header height including the block-start inset and gutter, as consumed by the body.
+    pub(crate) header_advance: f32,
+    pub(crate) has_repeat_header: bool,
+    pub(crate) table_avoids: bool,
+    pub(crate) first_row_forced: bool,
+    pub(crate) first_group_avoids: bool,
+    pub(crate) first_group_height: f32,
+    /// `next_forced_before[i]` is the first row at or after `i` whose own or a cell
+    /// descendant's `break-before` is forced; `row_count` when there is none.
+    pub(crate) next_forced_before: Vec<usize>,
+    pub(crate) has_forced_after: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TableCutGeometry {
+    is_page: bool,
+    is_column: bool,
+    is_first: bool,
+    screen_columns: bool,
+    block_size: u32,
+    full_block_size: u32,
+    block_margin_start: u32,
+}
+
+type TableCutKey = (TableCutGeometry, usize, u32);
+
+#[derive(Clone, Copy, Debug)]
+struct TablePageCut {
+    height: f32,
+    next: Option<TableNextCut>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TableNextCut {
+    child_index: u32,
+    consumed_block_size: f32,
+    forced_break: taffy::BreakBetween,
+}
+
+const MAX_TABLE_PLAN_PAGES: usize = 4096;
+
+impl TableCutGeometry {
+    fn new(
+        fragmentainer: taffy::Fragmentainer,
+        block_margin_start: f32,
+        screen_columns: bool,
+    ) -> Self {
+        Self {
+            is_page: fragmentainer.kind == taffy::FragmentainerKind::Page,
+            is_column: fragmentainer.kind == taffy::FragmentainerKind::Column,
+            is_first: fragmentainer.is_first,
+            screen_columns,
+            block_size: fragmentainer.block_size.to_bits(),
+            full_block_size: fragmentainer.full_block_size.to_bits(),
+            block_margin_start: block_margin_start.to_bits(),
         }
-        let layout = doc.nodes[cell.node_id].unrounded_layout();
-        let row = cell.row as usize;
-        if row >= row_count {
-            return None;
-        }
-        row_top[row] = row_top[row].min(layout.location.y);
     }
-    if row_top.iter().any(|top| !top.is_finite()) {
-        return None;
+}
+
+impl TablePaginationPlan {
+    pub(crate) fn build(
+        doc: &BaseDocument,
+        table: &TableContext,
+        table_node: NodeId,
+        full_height: f32,
+    ) -> Self {
+        let static_plan = Self::build_static(doc, table, table_node, full_height);
+        Self {
+            static_plan,
+            cuts: AtomicRefCell::new(HashMap::new()),
+        }
     }
 
-    // A table or row group that asks not to be broken inside moves to the next page when it
-    // does not fit the room left here; it is sliced there if it is taller than a page. The
-    // first row's forced break-before moves the whole table the same way.
-    let table_avoids = doc.nodes[table_node].primary_styles().is_some_and(|styles| {
-        matches!(
-            styles.clone_break_inside(),
-            style::values::computed::BreakWithin::Avoid
-                | style::values::computed::BreakWithin::AvoidPage
-        )
-    });
-    let avoids = |node: NodeId| {
-        doc.nodes[node].primary_styles().is_some_and(|styles| {
-            matches!(
-                styles.clone_break_inside(),
-                style::values::computed::BreakWithin::Avoid
-                    | style::values::computed::BreakWithin::AvoidPage
-            )
-        })
-    };
-    let first_row_forced = start_row == 0
-        && (table.rows.first().is_some_and(|row| {
-            doc.nodes[row.node_id].primary_styles().is_some_and(|styles| {
-                matches!(
-                    styles.clone_break_before(),
-                    style::values::computed::BreakBetween::Always
-                        | style::values::computed::BreakBetween::Page
-                        | style::values::computed::BreakBetween::Left
-                        | style::values::computed::BreakBetween::Right
-                        | style::values::computed::BreakBetween::Column
-                        | style::values::computed::BreakBetween::Region
-                )
-            })
-        }) || table
+    fn build_static(
+        doc: &BaseDocument,
+        table: &TableContext,
+        table_node: NodeId,
+        full_height: f32,
+    ) -> Option<TableStaticPlan> {
+        let row_count = table.rows.len();
+        if row_count == 0 {
+            return None;
+        }
+
+        // A rowspan cell's geometry can be redistributed across rows; the granular page
+        // cutter does not handle that case (and its caller expects no table fragment plan).
+        let mut row_tops = vec![f32::INFINITY; row_count];
+        let mut row_cell_bottoms = vec![f32::NEG_INFINITY; row_count];
+        for cell in &table.cells {
+            if doc.nodes[cell.node_id]
+                .attr(local_name!("rowspan"))
+                .and_then(|value| value.trim().parse::<u16>().ok())
+                .is_some_and(|span| span != 1)
+            {
+                return None;
+            }
+            let layout = doc.nodes[cell.node_id].unrounded_layout();
+            let row = cell.row as usize;
+            if row >= row_count {
+                return None;
+            }
+            row_tops[row] = row_tops[row].min(layout.location.y);
+            row_cell_bottoms[row] =
+                row_cell_bottoms[row].max(layout.location.y + layout.size.height);
+        }
+        if row_tops.iter().any(|top| !top.is_finite()) {
+            return None;
+        }
+
+        let mut cells_by_row = vec![Vec::new(); row_count];
+        for (index, cell) in table.cells.iter().enumerate() {
+            cells_by_row[cell.row as usize].push(index as u32);
+        }
+        let cells_row_ordered = table
             .cells
-            .iter()
-            .any(|cell| subtree_has_forced_break(doc, cell.node_id, true)));
-    let first_group = table.rows.first().and_then(|row| row.group);
-    let mut first_group_last = 0usize;
-    while first_group.is_some()
-        && first_group_last + 1 < row_count
-        && table.rows[first_group_last + 1].group == first_group
-    {
-        first_group_last += 1;
-    }
-    // A forced break between the group's rows overrides its avoid: the group is allowed to
-    // split there (rowgroup-page-break-inside-avoid-8's `.bb` row).
-    let first_group_has_forced = (1..=first_group_last).any(|row| {
-        doc.nodes[table.rows[row].node_id]
-            .primary_styles()
-            .is_some_and(|styles| {
-                matches!(
-                    styles.clone_break_before(),
-                    style::values::computed::BreakBetween::Always
-                        | style::values::computed::BreakBetween::Page
-                        | style::values::computed::BreakBetween::Left
-                        | style::values::computed::BreakBetween::Right
-                        | style::values::computed::BreakBetween::Column
-                        | style::values::computed::BreakBetween::Region
-                )
-            })
-    });
-    let first_group_avoids = first_group.is_some_and(avoids) && !first_group_has_forced;
-    let first_group_height = if first_group.is_some() {
-        let bottom = if first_group_last + 1 < row_count {
-            row_top[first_group_last + 1]
-        } else {
-            full_height
-        };
-        (bottom - row_top[0]).max(0.0)
-    } else {
-        0.0
-    };
-    let carry_to_next_page = !fragmentainer.is_first
-        && start_row == 0
-        && (first_row_forced
-            || (table_avoids && full_height > available_block_size + 0.5)
-            || (first_group_avoids && first_group_height > fragmentainer.block_size + 0.5));
-    if carry_to_next_page {
-        return Some((
-            0.0,
-            Some(taffy::BreakToken {
-                kind: taffy::BreakTokenKind::Table,
-                node: table_taffy,
-                child_index: 0,
-                line_index: 0,
-                text_offset: 0,
-                consumed_block_size: 0.0,
-                forced_break: taffy::BreakBetween::Page,
-                page_name: None,
-            }),
-        ));
-    }
+            .windows(2)
+            .all(|pair| pair[0].row <= pair[1].row);
 
-    // A continuation repeats the table's header rows at the top and every page repeats
-    // its footer rows at the bottom when they avoid breaking inside and fit the
-    // section-height budget. Their heights come off the fragmentainer before the body
-    // rows are fitted.
-    let footer_start = if fragmentainer.kind == taffy::FragmentainerKind::Page {
-        repeated_footer_start(table)
-    } else {
-        None
-    };
-    let header_present = start_row > 0 && !table.repeat_header_rows.is_empty();
-    let header_raw = if header_present {
-        repeated_rows_height(doc, table, &table.repeat_header_rows)
-    } else {
-        0.0
-    };
-    let footer_raw = if footer_start.is_some() {
-        repeated_rows_height(doc, table, &table.repeat_footer_rows)
-    } else {
-        0.0
-    };
-    let (header_fits, footer_fits) =
-        repeated_sections_fit(header_raw, footer_raw, fragmentainer.block_size);
-    // A repeated header keeps the table's block-start inset before it and the gutter
-    // between it and the body; the body continues after the header's original row end.
-    let header_height = if header_present && header_fits {
-        let last_header = table
-            .repeat_header_rows
+        let header_rows = &table.repeat_header_rows;
+        let footer_rows = &table.repeat_footer_rows;
+        let footer_start = repeated_footer_start(table);
+        let has_repeat_header = !header_rows.is_empty();
+        let mut header_cells = Vec::new();
+        let mut footer_cells = Vec::new();
+        let mut header_top = f32::INFINITY;
+        let mut header_bottom = f32::NEG_INFINITY;
+        let mut footer_top = f32::INFINITY;
+        let mut footer_bottom = f32::NEG_INFINITY;
+        for (index, cell) in table.cells.iter().enumerate() {
+            let layout = doc.nodes[cell.node_id].unrounded_layout();
+            if header_rows.contains(&cell.row) {
+                header_cells.push(index as u32);
+                header_top = header_top.min(layout.location.y);
+                header_bottom = header_bottom.max(layout.location.y + layout.size.height);
+            }
+            if let Some(footer_start) = footer_start {
+                if cell.row as usize >= footer_start {
+                    footer_cells.push(index as u32);
+                }
+                if footer_rows.contains(&cell.row) {
+                    footer_top = footer_top.min(layout.location.y);
+                    footer_bottom =
+                        footer_bottom.max(layout.location.y + layout.size.height);
+                }
+            }
+        }
+        let repeated_rows_height = |top: f32, bottom: f32| -> f32 {
+            if top.is_finite() {
+                (bottom - top).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let header_raw = repeated_rows_height(header_top, header_bottom);
+        let footer_raw = if footer_start.is_some() {
+            repeated_rows_height(footer_top, footer_bottom)
+        } else {
+            0.0
+        };
+        let last_header = header_rows
             .iter()
             .copied()
             .max()
             .unwrap_or(0) as usize;
-        if last_header + 1 < row_count && row_top[last_header + 1].is_finite() {
-            row_top[last_header + 1].max(header_raw)
+        let header_advance = if has_repeat_header {
+            if last_header + 1 < row_count && row_tops[last_header + 1].is_finite() {
+                row_tops[last_header + 1].max(header_raw)
+            } else {
+                header_raw
+            }
         } else {
             header_raw
-        }
-    } else {
-        0.0
-    };
-    let footer_repeats = footer_start.is_some() && footer_fits;
-    let footer_height = if footer_repeats { footer_raw } else { 0.0 };
-    let footer_start = if footer_repeats { footer_start } else { None };
-    let body_end = footer_start.unwrap_or(row_count);
-    // A forced break between rows is taken even when the next row would fit: the author asked
-    // for the page to end there (table-page-break-inside-avoid-5's `tr { break-before }`).
-    for row in (start_row + 1)..body_end {
-        let node = &doc.nodes[table.rows[row].node_id];
-        let forced = node.primary_styles().is_some_and(|styles| {
-            matches!(
-                styles.clone_break_before(),
-                style::values::computed::BreakBetween::Always
-                    | style::values::computed::BreakBetween::Page
-                    | style::values::computed::BreakBetween::Left
-                    | style::values::computed::BreakBetween::Right
-                    | style::values::computed::BreakBetween::Column
-                    | style::values::computed::BreakBetween::Region
-            )
-        });
-        let forced = forced
+        };
+
+        let avoids = |node: NodeId| {
+            doc.nodes[node].primary_styles().is_some_and(|styles| {
+                matches!(
+                    styles.clone_break_inside(),
+                    style::values::computed::BreakWithin::Avoid
+                        | style::values::computed::BreakWithin::AvoidPage
+                )
+            })
+        };
+        let row_forces_before = |node: NodeId| {
+            doc.nodes[node].primary_styles().is_some_and(|styles| {
+                matches!(
+                    styles.clone_break_before(),
+                    style::values::computed::BreakBetween::Always
+                        | style::values::computed::BreakBetween::Page
+                        | style::values::computed::BreakBetween::Left
+                        | style::values::computed::BreakBetween::Right
+                        | style::values::computed::BreakBetween::Column
+                        | style::values::computed::BreakBetween::Region
+                )
+            })
+        };
+        let table_avoids = avoids(table_node);
+        let first_row_forced = table
+            .rows
+            .first()
+            .is_some_and(|row| row_forces_before(row.node_id))
             || table
                 .cells
                 .iter()
-                .filter(|cell| cell.row as usize == row)
                 .any(|cell| subtree_has_forced_break(doc, cell.node_id, true));
-        if forced {
-            let cut = row_top[row];
-            let height = header_height + footer_height + cut - row_top[start_row];
-            return Some((
+        let first_group = table.rows.first().and_then(|row| row.group);
+        let mut first_group_last = 0usize;
+        while first_group.is_some()
+            && first_group_last + 1 < row_count
+            && table.rows[first_group_last + 1].group == first_group
+        {
+            first_group_last += 1;
+        }
+        let first_group_has_forced = (1..=first_group_last)
+            .any(|row| row_forces_before(table.rows[row].node_id));
+        let first_group_avoids = first_group.is_some_and(avoids) && !first_group_has_forced;
+        let first_group_height = if first_group.is_some() {
+            let bottom = if first_group_last + 1 < row_count {
+                row_tops[first_group_last + 1]
+            } else {
+                full_height
+            };
+            (bottom - row_tops[0]).max(0.0)
+        } else {
+            0.0
+        };
+
+        let mut next_forced_before = vec![row_count; row_count + 1];
+        let mut nearest_for_forced = row_count;
+        for row in (0..row_count).rev() {
+            let forced = row_forces_before(table.rows[row].node_id)
+                || cells_by_row[row].iter().any(|&index| {
+                    subtree_has_forced_break(
+                        doc,
+                        table.cells[index as usize].node_id,
+                        true,
+                    )
+                });
+            if forced {
+                nearest_for_forced = row;
+            }
+            next_forced_before[row] = nearest_for_forced;
+        }
+        let has_forced_after = table
+            .cells
+            .iter()
+            .any(|cell| subtree_has_forced_break(doc, cell.node_id, false));
+        let has_forced_after = has_forced_after
+            || table
+                .rows
+                .iter()
+                .any(|row| subtree_has_forced_break(doc, row.node_id, false));
+
+        Some(TableStaticPlan {
+            full_height,
+            row_count,
+            row_tops,
+            row_cell_bottoms,
+            cells_by_row,
+            cells_row_ordered,
+            header_cells,
+            footer_cells,
+            footer_start,
+            header_raw,
+            footer_raw,
+            header_advance,
+            has_repeat_header,
+            table_avoids,
+            first_row_forced,
+            first_group_avoids,
+            first_group_height,
+            next_forced_before,
+            has_forced_after,
+        })
+    }
+
+    /// The table's registered pagination plan, if it has one.
+    pub(crate) fn for_table(table: &TableContext) -> Option<Arc<TablePaginationPlan>> {
+        table.pagination_plan.borrow().clone()
+    }
+
+    fn cut(
+        &self,
+        plan: &TableStaticPlan,
+        geometry: TableCutGeometry,
+        start_row: usize,
+        token_consumed: f32,
+    ) -> Option<TablePageCut> {
+        let initial_key = (geometry, start_row, token_consumed.to_bits());
+        if let Some(cut) = self.cuts.borrow().get(&initial_key) {
+            return Some(*cut);
+        }
+        let mut cuts = self.cuts.borrow_mut();
+        let mut row = start_row;
+        let mut consumed = token_consumed;
+        for _ in 0..MAX_TABLE_PLAN_PAGES {
+            let key = (geometry, row, consumed.to_bits());
+            if cuts.contains_key(&key) {
+                break;
+            }
+            let Some(cut) = Self::compute_cut(plan, geometry, row, consumed) else {
+                break;
+            };
+            cuts.insert(key, cut);
+            match cut.next {
+                Some(next) => {
+                    let next_row = next.child_index as usize;
+                    let next_consumed = next.consumed_block_size;
+                    if next_row == row && next_consumed.to_bits() == consumed.to_bits() {
+                        break;
+                    }
+                    row = next_row;
+                    consumed = next_consumed;
+                }
+                None => break,
+            }
+        }
+        cuts.get(&initial_key).copied()
+    }
+
+    fn compute_cut(
+        plan: &TableStaticPlan,
+        geometry: TableCutGeometry,
+        start_row: usize,
+        token_consumed: f32,
+    ) -> Option<TablePageCut> {
+        let row_count = plan.row_count;
+        if start_row >= row_count {
+            return None;
+        }
+        let is_first = geometry.is_first;
+        let block_size = f32::from_bits(geometry.block_size);
+        let full_block_size = f32::from_bits(geometry.full_block_size);
+        let block_margin_start = f32::from_bits(geometry.block_margin_start);
+        let is_page = geometry.is_page;
+        let starts_here = start_row == 0 && token_consumed <= 0.5;
+        let available_block_size = if is_page && starts_here {
+            (block_size - block_margin_start).max(0.0)
+        } else {
+            block_size
+        };
+        let row_less_slicing = geometry.screen_columns && geometry.is_column;
+        let slices_rows = row_less_slicing || (is_page && plan.has_repeat_header);
+        let row_top = |row: usize| -> f32 { plan.row_tops[row] };
+        let row_bottom = |row: usize| -> f32 {
+            if row + 1 < row_count {
+                plan.row_tops[row + 1]
+            } else {
+                plan.full_height.max(plan.row_tops[row])
+            }
+        };
+
+        let carry_to_next_page = !is_first
+            && start_row == 0
+            && (plan.first_row_forced
+                || (plan.table_avoids && plan.full_height > available_block_size + 0.5)
+                || (plan.first_group_avoids && plan.first_group_height > block_size + 0.5));
+        if carry_to_next_page {
+            return Some(TablePageCut {
+                height: 0.0,
+                next: Some(TableNextCut {
+                    child_index: 0,
+                    consumed_block_size: 0.0,
+                    forced_break: taffy::BreakBetween::Page,
+                }),
+            });
+        }
+
+        let footer_candidate = if is_page { plan.footer_start } else { None };
+        let header_present = start_row > 0 && plan.has_repeat_header;
+        let header_raw = if header_present {
+            plan.header_raw
+        } else {
+            0.0
+        };
+        let footer_raw = if footer_candidate.is_some() {
+            plan.footer_raw
+        } else {
+            0.0
+        };
+        let (header_fits, footer_fits) =
+            repeated_sections_fit(header_raw, footer_raw, block_size);
+        let header_height = if header_present && header_fits {
+            plan.header_advance
+        } else {
+            0.0
+        };
+        let footer_repeats = footer_candidate.is_some() && footer_fits;
+        let footer_height = if footer_repeats { footer_raw } else { 0.0 };
+        let footer_start = if footer_repeats { footer_candidate } else { None };
+        let body_end = footer_start.unwrap_or(row_count);
+
+        // Forced breaks between rows end the page before the forced row. The first forced
+        // row after the resume point comes from the precomputed row index.
+        let forced_row = plan.next_forced_before[start_row + 1];
+        if forced_row < body_end {
+            let cut = row_top(forced_row);
+            let height = header_height + footer_height + cut - row_top(start_row);
+            return Some(TablePageCut {
                 height,
-                Some(taffy::BreakToken {
-                    kind: taffy::BreakTokenKind::Table,
-                    node: table_taffy,
-                    child_index: row as u32,
-                    line_index: 0,
-                    text_offset: 0,
+                next: Some(TableNextCut {
+                    child_index: forced_row as u32,
                     consumed_block_size: cut,
                     forced_break: taffy::BreakBetween::Page,
-                    page_name: None,
                 }),
-            ));
+            });
         }
-    }
-    if !slices_rows {
-        // The established row-granular cut: a row that does not fit the room left moves to
-        // the next fragmentainer; a row that starts the fragmentainer is placed whole and
-        // overflows it rather than being split.
-        let content_depth = (available_block_size - header_height - footer_height).max(0.0);
-        let mut end_row = start_row;
-        while end_row < body_end {
-            let bottom = if end_row + 1 < row_count {
-                row_top[end_row + 1]
-            } else {
-                full_height.max(row_top[end_row])
-            };
-            let height = if start_row == 0 {
-                bottom
-            } else {
-                bottom - row_top[start_row]
-            };
-            if height > content_depth + 0.5 {
-                if end_row == start_row && start_row == 0 && !fragmentainer.is_first {
-                    // The table's first row fits a page but not the room left on this page:
-                    // move the whole table to the next page. A zero-size token with no
-                    // consumed depth is the block layout's signal to carry the box over.
-                    return Some((
-                        0.0,
-                        Some(taffy::BreakToken {
-                            kind: taffy::BreakTokenKind::Table,
-                            node: table_taffy,
-                            child_index: 0,
-                            line_index: 0,
-                            text_offset: 0,
-                            consumed_block_size: 0.0,
-                            forced_break: taffy::BreakBetween::Auto,
-                            page_name: None,
-                        }),
-                    ));
+
+        if !slices_rows {
+            // Row-granular cut: a row that does not fit moves whole; a row that starts the
+            // fragmentainer overflows rather than splitting.
+            let content_depth = (available_block_size - header_height - footer_height).max(0.0);
+            let mut end_row = start_row;
+            while end_row < body_end {
+                let bottom = row_bottom(end_row);
+                let height = if start_row == 0 {
+                    bottom
+                } else {
+                    bottom - row_top(start_row)
+                };
+                if height > content_depth + 0.5 {
+                    if end_row == start_row && start_row == 0 && !is_first {
+                        return Some(TablePageCut {
+                            height: 0.0,
+                            next: Some(TableNextCut {
+                                child_index: 0,
+                                consumed_block_size: 0.0,
+                                forced_break: taffy::BreakBetween::Auto,
+                            }),
+                        });
+                    }
+                    if end_row > start_row {
+                        break;
+                    }
                 }
-                if end_row > start_row {
-                    break;
-                }
+                end_row += 1;
             }
+            if end_row >= body_end {
+                let body_height = if footer_start.is_some() {
+                    if start_row == 0 {
+                        row_top(body_end) - row_top(0)
+                    } else {
+                        row_top(body_end) - row_top(start_row)
+                    }
+                } else if start_row == 0 {
+                    plan.full_height
+                } else {
+                    plan.full_height - row_top(start_row)
+                };
+                let height = header_height + body_height + footer_height;
+                return Some(TablePageCut { height, next: None });
+            }
+            let height =
+                header_height + row_top(end_row) - row_top(start_row) + footer_height;
+            return Some(TablePageCut {
+                height,
+                next: Some(TableNextCut {
+                    child_index: end_row as u32,
+                    consumed_block_size: row_top(end_row),
+                    forced_break: taffy::BreakBetween::Auto,
+                }),
+            });
+        }
+
+        // Where this fragment's content starts in the table's flow: the border box for the
+        // first fragment and the resumed row for a continuation. A token consumed past the
+        // resumed row's top is a cut inside that row.
+        let content_start = if start_row == 0 {
+            0.0
+        } else {
+            row_top(start_row)
+        };
+        let resumed = (token_consumed - content_start).max(0.0);
+        let content_depth = (available_block_size - header_height - footer_height).max(0.0);
+        let limit = content_start + resumed + content_depth;
+        let mut end_row = start_row;
+        while end_row < body_end && row_bottom(end_row) <= limit + 0.5 {
             end_row += 1;
         }
         if end_row >= body_end {
-            let body_height = if footer_start.is_some() {
-                if start_row == 0 {
-                    row_top[body_end] - row_top[0]
-                } else {
-                    row_top[body_end] - row_top[start_row]
-                }
-            } else if start_row == 0 {
-                full_height
+            let body_end_offset = if footer_start.is_some() {
+                row_top(body_end)
             } else {
-                full_height - row_top[start_row]
+                plan.full_height
             };
-            let height = header_height + body_height + footer_height;
-            return Some((height, None));
+            let height = header_height
+                + (body_end_offset - content_start - resumed).max(0.0)
+                + footer_height;
+            return Some(TablePageCut { height, next: None });
         }
-        let height = header_height + row_top[end_row] - row_top[start_row] + footer_height;
-        return Some((
-            height,
-            Some(taffy::BreakToken {
-                kind: taffy::BreakTokenKind::Table,
-                node: table_taffy,
-                child_index: end_row as u32,
-                line_index: 0,
-                text_offset: 0,
-                consumed_block_size: row_top[end_row],
-                forced_break: taffy::BreakBetween::Auto,
-                page_name: None,
-            }),
-        ));
-    }
-    // Where this fragment's content starts in the table's flow: the border box for the first
-    // fragment and the resumed row for a continuation. A token whose consumed size is past the
-    // resumed row's top is a cut inside that row, and `resumed` is the part already shown.
-    let content_start = if start_row == 0 { 0.0 } else { row_top[start_row] };
-    let resumed = match break_token {
-        Some(token)
-            if token.kind == taffy::BreakTokenKind::Table && token.node == table_taffy =>
-        {
-            (token.consumed_block_size - content_start).max(0.0)
-        }
-        _ => 0.0,
-    };
-    let content_depth =
-        (available_block_size - header_height - footer_height).max(0.0);
-    let limit = content_start + resumed + content_depth;
-    let row_bottom = |row: usize| -> f32 {
-        // Fit the row's whole block extent, not only its top: the last row has no following
-        // top to stand in for its bottom.
-        if row + 1 < row_count {
-            row_top[row + 1]
+        let row_height = row_bottom(end_row) - row_top(end_row);
+        let full_available = if is_page && starts_here {
+            (full_block_size - block_margin_start).max(0.0)
         } else {
-            full_height.max(row_top[row])
-        }
-    };
-    let mut end_row = start_row;
-    while end_row < body_end && row_bottom(end_row) <= limit + 0.5 {
-        end_row += 1;
-    }
-    if end_row >= body_end {
-        // The first fragment starts at the table's border box, so it keeps the table's
-        // top insets as well as its bottom ones; a continuation starts where the previous
-        // fragment stopped and only reaches from there to the table's end. A repeated
-        // footer sits after the body rows, outside the body depth accounted above.
-        let body_end = if footer_start.is_some() {
-            row_top[body_end]
-        } else {
-            full_height
+            full_block_size
         };
-        let height = header_height
-            + (body_end - content_start - resumed).max(0.0)
-            + footer_height;
-        return Some((height, None));
+        let fits_one = row_height <= full_available + 0.5;
+        let (child_index, cut) = if end_row > start_row && fits_one {
+            (end_row, row_top(end_row))
+        } else if end_row > start_row {
+            (end_row, limit)
+        } else if resumed > 0.5 {
+            (start_row, limit)
+        } else if !fits_one {
+            (start_row, limit)
+        } else if block_size < full_block_size - 0.5 {
+            (start_row, content_start)
+        } else {
+            (start_row, limit)
+        };
+        let height =
+            header_height + (cut - content_start - resumed).max(0.0) + footer_height;
+        Some(TablePageCut {
+            height,
+            next: Some(TableNextCut {
+                child_index: child_index as u32,
+                consumed_block_size: cut,
+                forced_break: taffy::BreakBetween::Auto,
+            }),
+        })
     }
-    // The row at `end_row` does not fit the depth left here. A row that fits one whole
-    // fragmentainer moves to the next one whole; a row taller than a fragmentainer is split
-    // at the depth left here, so its content starts in this fragmentainer and continues in
-    // the next. A row already split in two continues where it stopped.
-    let row_height = row_bottom(end_row) - row_top[end_row];
-    let full_available = if fragmentainer.kind == taffy::FragmentainerKind::Page
-        && starts_here
-    {
-        (fragmentainer.full_block_size - block_margin_start).max(0.0)
-    } else {
-        fragmentainer.full_block_size
-    };
-    let fits_one = row_height <= full_available + 0.5;
-    let (child_index, cut) = if end_row > start_row && fits_one {
-        // It fits a fragmentainer but not the room left: move it whole.
-        (end_row, row_top[end_row])
-    } else if end_row > start_row {
-        // Taller than a fragmentainer: split it at the depth left.
-        (end_row, limit)
-    } else if resumed > 0.5 {
-        // A split row continues; show its rest up to the limit.
-        (start_row, limit)
-    } else if !fits_one {
-        // The first row this fragment holds is taller than a fragmentainer: split it.
-        (start_row, limit)
-    } else if fragmentainer.block_size < fragmentainer.full_block_size - 0.5 {
-        // It fits one fragmentainer but not the room left here: move it whole.
-        (start_row, content_start)
-    } else {
-        // It fits the fragmentainer but not under the repeated header rows: split it.
-        (start_row, limit)
-    };
-    let height =
-        header_height + (cut - content_start - resumed).max(0.0) + footer_height;
-    let token = taffy::BreakToken {
-        kind: taffy::BreakTokenKind::Table,
-        node: table_taffy,
-        child_index: child_index as u32,
-        line_index: 0,
-        text_offset: 0,
-        consumed_block_size: cut,
-        forced_break: taffy::BreakBetween::Auto,
-        page_name: None,
-    };
-    Some((height, Some(token)))
 }

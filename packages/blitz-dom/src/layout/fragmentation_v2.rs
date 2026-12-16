@@ -559,6 +559,8 @@ fn build_fragment_in(
             node.element_data().map(|element| &element.special_data)
         {
             let table_taffy = taffy_node_id(node_id);
+            let plan = super::table::TablePaginationPlan::for_table(table);
+            let static_plan = plan.as_deref().and_then(|plan| plan.static_plan.as_ref());
             let (start_row, token_shift, incoming_table_token) = match incoming_token {
                 Some(token)
                     if token.kind == BreakTokenKind::Table && token.node == table_taffy =>
@@ -567,6 +569,9 @@ fn build_fragment_in(
                 }
                 _ => (0, 0.0, false),
             };
+            // Page fragments place cells from the cached grid's logical layouts, so
+            // continuation pages do not need to re-physicalise the whole table grid.
+            let logical_table_geometry = doc.page_box_size().is_some() && window.is_none();
             // The table's rows stack along the flow's block axis: physical y for a horizontal
             // writing mode and physical x for a vertical one. The tokens carry the logical
             // offset; the fragment tree's cells are physical, so the shift comes from the first
@@ -579,23 +584,41 @@ fn build_fragment_in(
             let block_size_of = |layout: &taffy::Layout| {
                 if vertical { layout.size.width } else { layout.size.height }
             };
-            let mut row_blocks = vec![f32::INFINITY; table.rows.len()];
-            let mut logical_row_tops = vec![f32::INFINITY; table.rows.len()];
-            let mut logical_row_bottoms = vec![f32::NEG_INFINITY; table.rows.len()];
-            for cell in &table.cells {
-                let row = cell.row as usize;
-                if row < row_blocks.len() {
-                    let layout = layout_of(cell.node_id);
-                    row_blocks[row] = row_blocks[row].min(block_of(&layout));
+            let mut row_blocks = Vec::new();
+            let mut fallback_row_tops = Vec::new();
+            let mut fallback_row_bottoms = Vec::new();
+            if static_plan.is_none() || !logical_table_geometry {
+                let row_count = table.rows.len();
+                if static_plan.is_none() {
+                    fallback_row_tops = vec![f32::INFINITY; row_count];
+                    fallback_row_bottoms = vec![f32::NEG_INFINITY; row_count];
                 }
-                if row < logical_row_tops.len() {
-                    let layout = doc.nodes[cell.node_id].unrounded_layout();
-                    logical_row_tops[row] =
-                        logical_row_tops[row].min(layout.location.y);
-                    logical_row_bottoms[row] = logical_row_bottoms[row]
-                        .max(layout.location.y + layout.size.height);
+                if !logical_table_geometry {
+                    row_blocks = vec![f32::INFINITY; row_count];
+                }
+                for cell in &table.cells {
+                    let row = cell.row as usize;
+                    if !logical_table_geometry && row < row_blocks.len() {
+                        let layout = layout_of(cell.node_id);
+                        row_blocks[row] = row_blocks[row].min(block_of(&layout));
+                    }
+                    if static_plan.is_none() && row < fallback_row_tops.len() {
+                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        fallback_row_tops[row] =
+                            fallback_row_tops[row].min(layout.location.y);
+                        fallback_row_bottoms[row] = fallback_row_bottoms[row]
+                            .max(layout.location.y + layout.size.height);
+                    }
                 }
             }
+            let logical_row_tops: &[f32] = match static_plan {
+                Some(plan) => &plan.row_tops,
+                None => &fallback_row_tops,
+            };
+            let logical_row_bottoms: &[f32] = match static_plan {
+                Some(plan) => &plan.row_cell_bottoms,
+                None => &fallback_row_bottoms,
+            };
             let outgoing_split = token.and_then(|token| {
                 if token.kind == BreakTokenKind::Table && token.node == table_taffy {
                     let row = token.child_index as usize;
@@ -668,21 +691,32 @@ fn build_fragment_in(
                 .map(|(start, end)| end - start)
                 .unwrap_or_else(|| page_block_depth(doc));
             let footer_candidate = if doc.page_box_size().is_some() && window.is_none() {
-                super::table::repeated_footer_start(table)
+                static_plan
+                    .map_or_else(|| super::table::repeated_footer_start(table), |plan| plan.footer_start)
             } else {
                 None
+            };
+            let header_cells: Vec<&super::table::TableCell> = match static_plan {
+                Some(plan) => plan
+                    .header_cells
+                    .iter()
+                    .filter_map(|&index| table.cells.get(index as usize))
+                    .collect(),
+                None => table
+                    .cells
+                    .iter()
+                    .filter(|cell| table.repeat_header_rows.contains(&cell.row))
+                    .collect(),
             };
             let header_present = start_row > 0 && !table.repeat_header_rows.is_empty();
             let mut header_height_raw = 0.0;
             let header_top = if header_present {
                 let mut top = f32::INFINITY;
                 let mut bottom = f32::NEG_INFINITY;
-                for cell in &table.cells {
-                    if table.repeat_header_rows.contains(&cell.row) {
-                        let layout = layout_of(cell.node_id);
-                        top = top.min(block_of(&layout));
-                        bottom = bottom.max(block_of(&layout) + block_size_of(&layout));
-                    }
+                for cell in &header_cells {
+                    let layout = layout_of(cell.node_id);
+                    top = top.min(block_of(&layout));
+                    bottom = bottom.max(block_of(&layout) + block_size_of(&layout));
                 }
                 header_height_raw = (bottom - top).max(0.0);
                 top
@@ -690,7 +724,10 @@ fn build_fragment_in(
                 f32::INFINITY
             };
             let footer_height_raw = if footer_candidate.is_some() {
-                super::table::repeated_rows_height(doc, table, &table.repeat_footer_rows)
+                static_plan.map_or_else(
+                    || super::table::repeated_rows_height(doc, table, &table.repeat_footer_rows),
+                    |plan| plan.footer_raw,
+                )
             } else {
                 0.0
             };
@@ -722,19 +759,13 @@ fn build_fragment_in(
             let footer_repeats = footer_candidate.is_some() && footer_fits;
             let footer_height = if footer_repeats { footer_height_raw } else { 0.0 };
             let footer_start = if footer_repeats { footer_candidate } else { None };
-            // Page fragments place cells from the cached grid's logical layouts, so
-            // continuation pages do not need to re-physicalise the whole table grid.
-            let logical_table_geometry = doc.page_box_size().is_some() && window.is_none();
             let table_block_size = if vertical {
                 fragment.size.width
             } else {
                 fragment.size.height
             };
             if header.is_some() {
-                for cell in &table.cells {
-                    if !table.repeat_header_rows.contains(&cell.row) {
-                        continue;
-                    }
+                for cell in header_cells {
                     if logical_table_geometry {
                         let layout = doc.nodes[cell.node_id].unrounded_layout();
                         if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
@@ -791,11 +822,41 @@ fn build_fragment_in(
             let body_end_row = footer_start.map_or(end_row, |footer_start| {
                 end_row.min(footer_start)
             });
-            for cell in &table.cells {
-                let row = cell.row as usize;
-                if row < start_row || row >= body_end_row {
-                    continue;
+            let mut body_page_cells: Vec<&super::table::TableCell> = Vec::new();
+            if let Some(plan) = static_plan {
+                let row_count = table.rows.len();
+                let row_start = start_row.min(row_count);
+                let row_end = body_end_row.min(row_count);
+                if plan.cells_row_ordered {
+                    for row in row_start..row_end {
+                        for &index in &plan.cells_by_row[row] {
+                            if let Some(cell) = table.cells.get(index as usize) {
+                                body_page_cells.push(cell);
+                            }
+                        }
+                    }
+                } else {
+                    let mut indices = Vec::new();
+                    for row in row_start..row_end {
+                        indices.extend_from_slice(&plan.cells_by_row[row]);
+                    }
+                    indices.sort_unstable();
+                    for index in indices {
+                        if let Some(cell) = table.cells.get(index as usize) {
+                            body_page_cells.push(cell);
+                        }
+                    }
                 }
+            } else {
+                for cell in &table.cells {
+                    let row = cell.row as usize;
+                    if row >= start_row && row < body_end_row {
+                        body_page_cells.push(cell);
+                    }
+                }
+            }
+            for cell in body_page_cells {
+                let row = cell.row as usize;
                 let split_row = incoming_split_row == Some(row)
                     || outgoing_split.is_some_and(|(split, _)| split == row);
                 if logical_table_geometry || split_row {
@@ -864,12 +925,22 @@ fn build_fragment_in(
                 fragment.children.push(child_fragment);
             }
             if let Some(footer_start) = footer_start {
+                let footer_cells: Vec<&super::table::TableCell> = match static_plan {
+                    Some(plan) if plan.footer_start == Some(footer_start) => plan
+                        .footer_cells
+                        .iter()
+                        .filter_map(|&index| table.cells.get(index as usize))
+                        .collect(),
+                    _ => table
+                        .cells
+                        .iter()
+                        .filter(|cell| (cell.row as usize) >= footer_start)
+                        .collect(),
+                };
                 let mut footer_top = f32::INFINITY;
-                for cell in &table.cells {
-                    if (cell.row as usize) >= footer_start {
-                        let layout = doc.nodes[cell.node_id].unrounded_layout();
-                        footer_top = footer_top.min(layout.location.y);
-                    }
+                for cell in &footer_cells {
+                    let layout = doc.nodes[cell.node_id].unrounded_layout();
+                    footer_top = footer_top.min(layout.location.y);
                 }
                 if footer_top.is_finite() {
                     let table_block_size = if vertical {
@@ -877,10 +948,7 @@ fn build_fragment_in(
                     } else {
                         fragment.size.height
                     };
-                    for cell in &table.cells {
-                        if (cell.row as usize) < footer_start {
-                            continue;
-                        }
+                    for cell in footer_cells {
                         if logical_table_geometry {
                             let unrounded = doc.nodes[cell.node_id].unrounded_layout();
                             if unrounded.size.width <= 0.0 && unrounded.size.height <= 0.0 {
