@@ -3076,37 +3076,6 @@ impl BaseDocument {
         find_text_in_fragment(self, tree.page(0)?, x, y)
     }
 
-    /// The innermost atomic box of a note at a document point.
-    fn note_atomic_box_in(&self, id: NodeId, x: f32, y: f32) -> Option<(NodeId, usize)> {
-        let node = self.get_node(id)?;
-        for &child in &node.children {
-            if let Some(hit) = self.note_atomic_box_in(child, x, y) {
-                return Some(hit);
-            }
-        }
-        let child_node = &self.nodes[id];
-        // Text nodes have no layout box of their own.
-        if child_node.element_data().is_none()
-            || child_node.taffy_display() == taffy::Display::None
-            || id == self.root_element().id
-        {
-            return None;
-        }
-        let layout = *child_node.unrounded_layout();
-        if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
-            return None;
-        }
-        let position = child_node.absolute_position(0.0, 0.0);
-        if x < position.x
-            || y < position.y
-            || x > position.x + layout.size.width
-            || y > position.y + layout.size.height
-        {
-            return None;
-        }
-        Some((id, 0))
-    }
-
     /// A note's text position at a document point, for an inline root whose inline or
     /// interline notes are separate Parley layouts from the body text.
     fn screen_note_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
@@ -3126,50 +3095,12 @@ impl BaseDocument {
             let origin_x = position.x + layout.border.left + layout.padding.left;
             let origin_y = position.y + layout.border.top + layout.padding.top;
             let local = (x - origin_x, y - origin_y);
-            // An atomic box inside a note (an inline-block badge) is an element child of the
-            // note. The note's own pass places it, so its absolute box is where it is painted.
-            let note_ids = text
-                .inline_notes
-                .iter()
-                .map(|source| source.node_id)
-                .chain(
-                    text.interline
-                        .iter()
-                        .flat_map(|stream| stream.sources.iter())
-                        .filter(|source| source.active)
-                        .map(|source| source.node_id),
-                );
-            for note_id in note_ids {
-                if let Some(hit) = self.note_atomic_box_in(note_id, x, y) {
-                    return Some(hit);
-                }
+            let (layout_x, layout_y) = text.layout_point(local.0, local.1);
+            if let Some(hit) = atomic_inline_hit(self, node.id, text, layout_x, layout_y) {
+                return Some(hit);
             }
             if let Some(hit) = text.note_text_position_at_point(local.0, local.1, 0..text.layout.len()) {
                 return Some(hit);
-            }
-            // An atomic box inside an interline note is an inline box of the shared note
-            // stream, not a glyph run; its element box is what the pointer lands on.
-            if let Some(stream) = text.interline.as_ref() {
-                let (layout_x, layout_y) = text.layout_point(local.0, local.1);
-                let scale = text.layout.scale();
-                let (note_x, note_y) = (layout_x * scale, layout_y * scale);
-                for line in stream.layout.lines() {
-                    let metrics = line.metrics();
-                    if note_y < metrics.block_min_coord || note_y >= metrics.block_max_coord {
-                        continue;
-                    }
-                    for item in line.items() {
-                        let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
-                            continue;
-                        };
-                        if inline_box.kind != parley::InlineBoxKind::InFlow {
-                            continue;
-                        }
-                        if note_x >= inline_box.x && note_x < inline_box.x + inline_box.width {
-                            return Some((NodeId::from_u64(inline_box.id), 0));
-                        }
-                    }
-                }
             }
         }
         None
@@ -4063,6 +3994,13 @@ fn find_text_in_fragment(
                         }
                         None => (x - content_x, y - content_y + first_top),
                     };
+                    // Atomic inline boxes (inline-block badges) paint their own
+                    // element boxes, including boxes inside inline and interline
+                    // notes; test them before the surrounding glyph runs.
+                    let (layout_x, layout_y) = text.layout_point(point_x, point_y);
+                    if let Some(hit) = atomic_inline_hit(doc, fragment.node, text, layout_x, layout_y) {
+                        return Some(hit);
+                    }
                     // Inline and interline notes are separate layouts, so the
                     // paragraph's own hit test cannot see them; the same
                     // content-relative point reads their boxes first, as the
@@ -4135,6 +4073,125 @@ fn margin_note_atomic_offset(
         }
     }
     None
+}
+
+/// Test the atomic inline boxes of `parent_id` at a point in the inline
+/// root's Parley logical CSS coordinates (relative to its content box).
+///
+/// Notes paint over body lines and atomic boxes paint over the glyphs around
+/// them, so note atoms are tested first, then the shared interline stream,
+/// then the body's own inline boxes.
+fn atomic_inline_hit(
+    doc: &BaseDocument,
+    parent_id: NodeId,
+    parent_text: &crate::node::TextLayout,
+    logical_x: f32,
+    logical_y: f32,
+) -> Option<(NodeId, usize)> {
+    let parent = doc.get_node(parent_id)?;
+    let parent_root = *parent.unrounded_layout();
+    let mut tried = Vec::new();
+    let mut try_atom = |id: NodeId| -> Option<(NodeId, usize)> {
+        if tried.contains(&id) {
+            return None;
+        }
+        tried.push(id);
+        let atom = doc.get_node(id)?;
+        let layout = atom
+            .element_data()?
+            .inline_layout_data
+            .as_ref()?;
+        let offset = atomic_inline_child_offset(
+            &parent_root,
+            parent_text.block_offset,
+            atom.unrounded_layout(),
+            layout,
+            logical_x,
+            logical_y,
+        )?;
+        Some((id, offset))
+    };
+    for source in &parent_text.inline_notes {
+        for segment in &source.segments {
+            for unit in &segment.units {
+                if let Some(raw) = unit.atomic_node_id {
+                    if let Some(hit) = try_atom(NodeId::from_u64(raw)) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(stream) = parent_text.interline.as_ref() {
+        for line in stream.layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::InlineBox(inline_box) = item else {
+                    continue;
+                };
+                if inline_box.kind == parley::InlineBoxKind::InFlow {
+                    if let Some(hit) = try_atom(NodeId::from_u64(inline_box.id)) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    for line in parent_text.layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::InlineBox(inline_box) = item else {
+                continue;
+            };
+            if inline_box.kind == parley::InlineBoxKind::InFlow {
+                if let Some(hit) = try_atom(NodeId::from_u64(inline_box.id)) {
+                    return Some(hit);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the caret inside an atomic inline box placed in `parent_root`.
+///
+/// The atom's `unrounded_layout` is positioned by the inline layout pass in
+/// the root's logical axes relative to its border box. The point is already
+/// in those logical axes (CSS pixels relative to the content box), so the
+/// per-page transform and writing-mode mirroring cancel out.
+fn atomic_inline_child_offset(
+    parent_root: &taffy::Layout,
+    parent_block_offset: f32,
+    atom_box: &taffy::Layout,
+    atom_layout: &crate::node::TextLayout,
+    logical_x: f32,
+    logical_y: f32,
+) -> Option<usize> {
+    let container_left = parent_root.border.left + parent_root.padding.left;
+    let container_top = parent_root.border.top + parent_root.padding.top;
+    let left = atom_box.location.x - container_left;
+    let top = atom_box.location.y - container_top - parent_block_offset;
+    let width = atom_box.size.width;
+    let height = atom_box.size.height;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    if logical_x < left - 0.5
+        || logical_x > left + width + 0.5
+        || logical_y < top - 0.5
+        || logical_y > top + height + 0.5
+    {
+        return None;
+    }
+    let x = (logical_x - left).clamp(0.0, width);
+    let y = (logical_y - top).clamp(0.0, height);
+    let content_x = x - atom_box.border.left - atom_box.padding.left;
+    let content_y = y - atom_box.border.top - atom_box.padding.top - atom_layout.block_offset;
+    let scale = atom_layout.layout.scale();
+    let caret = Cursor::from_point(
+        &atom_layout.layout,
+        content_x * scale,
+        content_y * scale,
+    );
+    Some(caret.index().min(atom_layout.text.len()))
 }
 
 fn atomic_child_offset(node: &Node, x: f32, y: f32) -> Option<usize> {
