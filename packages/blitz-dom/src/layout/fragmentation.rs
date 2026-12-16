@@ -634,9 +634,10 @@ impl BaseDocument {
 
     /// Number of page fragmentainers in the current print flow.
     pub fn page_count(&self) -> usize {
-        self.fragment_tree
-            .as_ref()
-            .map_or(0, |tree| tree.page_count())
+        self.fragment_tree.as_ref().map_or_else(
+            || self.counted_page_count.unwrap_or(0),
+            |tree| tree.page_count(),
+        )
     }
 
     /// Whether the page sequence advances horizontally, as it does for a

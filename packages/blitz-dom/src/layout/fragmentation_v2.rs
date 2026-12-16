@@ -722,9 +722,40 @@ fn build_fragment_in(
             let footer_repeats = footer_candidate.is_some() && footer_fits;
             let footer_height = if footer_repeats { footer_height_raw } else { 0.0 };
             let footer_start = if footer_repeats { footer_candidate } else { None };
+            // Page fragments place cells from the cached grid's logical layouts, so
+            // continuation pages do not need to re-physicalise the whole table grid.
+            let logical_table_geometry = doc.page_box_size().is_some() && window.is_none();
+            let table_block_size = if vertical {
+                fragment.size.width
+            } else {
+                fragment.size.height
+            };
             if header.is_some() {
                 for cell in &table.cells {
                     if !table.repeat_header_rows.contains(&cell.row) {
+                        continue;
+                    }
+                    if logical_table_geometry {
+                        let layout = doc.nodes[cell.node_id].unrounded_layout();
+                        if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
+                            continue;
+                        }
+                        if let Some(child_fragment) = build_sliced_table_subtree(
+                            doc,
+                            cell.node_id,
+                            fragmentainer,
+                            offset,
+                            table_block_size,
+                            vertical,
+                            vertical_rl,
+                            0.0,
+                            f32::NEG_INFINITY,
+                            f32::INFINITY,
+                            layout.location.y,
+                            layout.location.x,
+                        ) {
+                            fragment.children.push(child_fragment);
+                        }
                         continue;
                     }
                     let child_layout = layout_of(cell.node_id);
@@ -767,16 +798,11 @@ fn build_fragment_in(
                 }
                 let split_row = incoming_split_row == Some(row)
                     || outgoing_split.is_some_and(|(split, _)| split == row);
-                if split_row {
+                if logical_table_geometry || split_row {
                     let layout = doc.nodes[cell.node_id].unrounded_layout();
                     if layout.size.width <= 0.0 && layout.size.height <= 0.0 {
                         continue;
                     }
-                    let table_block_size = if vertical {
-                        fragment.size.width
-                    } else {
-                        fragment.size.height
-                    };
                     if let Some(child_fragment) = build_sliced_table_subtree(
                         doc,
                         cell.node_id,
@@ -785,7 +811,7 @@ fn build_fragment_in(
                         table_block_size,
                         vertical,
                         vertical_rl,
-                        header_height,
+                        header_height - slice_start,
                         slice_start,
                         slice_end,
                         layout.location.y,
@@ -853,6 +879,30 @@ fn build_fragment_in(
                     };
                     for cell in &table.cells {
                         if (cell.row as usize) < footer_start {
+                            continue;
+                        }
+                        if logical_table_geometry {
+                            let unrounded = doc.nodes[cell.node_id].unrounded_layout();
+                            if unrounded.size.width <= 0.0 && unrounded.size.height <= 0.0 {
+                                continue;
+                            }
+                            let display_offset = table_block_size - footer_height - footer_top;
+                            if let Some(child_fragment) = build_sliced_table_subtree(
+                                doc,
+                                cell.node_id,
+                                fragmentainer,
+                                offset,
+                                table_block_size,
+                                vertical,
+                                vertical_rl,
+                                display_offset,
+                                f32::NEG_INFINITY,
+                                f32::INFINITY,
+                                unrounded.location.y,
+                                unrounded.location.x,
+                            ) {
+                                fragment.children.push(child_fragment);
+                            }
                             continue;
                         }
                         let child_layout = layout_of(cell.node_id);
@@ -1235,7 +1285,7 @@ fn build_sliced_table_subtree(
     table_block_size: f32,
     vertical: bool,
     vertical_rl: bool,
-    header_height: f32,
+    display_offset: f32,
     slice_start: f32,
     slice_end: f32,
     abs_block_top: f32,
@@ -1250,8 +1300,10 @@ fn build_sliced_table_subtree(
     if vis_bottom <= vis_top + 0.05 {
         return None;
     }
-    let display_start = header_height + (vis_top - slice_start);
-    let display_end = header_height + (vis_bottom - slice_start);
+    // `display_offset` maps table logical block coordinates to this fragment's
+    // displayed flow: the repeated-header shift minus the slice start.
+    let display_start = vis_top + display_offset;
+    let display_end = vis_bottom + display_offset;
     let (offset, size) = if vertical {
         let block_x = if vertical_rl {
             table_block_size - display_end
@@ -1327,7 +1379,7 @@ fn build_sliced_table_subtree(
                 table_block_size,
                 vertical,
                 vertical_rl,
-                header_height,
+                display_offset,
                 slice_start,
                 slice_end,
                 node_top + child_layout.location.y,
@@ -2849,11 +2901,15 @@ impl BaseDocument {
     /// return break tokens.
     pub(crate) fn resolve_paged_fragmentation_v2(&mut self) {
         self.fragment_tree = None;
+        let count_only = self.page_count_only_layout;
         let Some(page_box) = self.page_box.clone() else {
             return;
         };
         let start_area = page_box.area();
         if start_area.width <= 1.0 || start_area.height <= 1.0 {
+            if count_only {
+                self.counted_page_count = Some(0);
+            }
             return;
         }
         // The page the flow starts on is the name its first content asks for.
@@ -2893,7 +2949,9 @@ impl BaseDocument {
                 if blank_page_needed(token.forced_break, page_index) {
                     let mut blank = Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO);
                     blank.flags.is_blank = true;
-                    attach_root_out_of_flow(self, root, &mut blank, page_index, &line_starts);
+                    if !count_only {
+                        attach_root_out_of_flow(self, root, &mut blank, page_index, &line_starts);
+                    }
                     tree.push_page(blank);
                     continue;
                 }
@@ -2976,29 +3034,40 @@ impl BaseDocument {
             // The layouts the page produced are in the flow's logical axes; the fragment tree
             // and painter read physical page coordinates, exactly like the v1 path's
             // physicalise step.
-            #[cfg(feature = "writing-mode")]
-            state.physicalise_and_round_layout(root_taffy, round_layout);
-            let layout = if vertical_flow {
-                *state.nodes[root].final_layout()
+            let mut fragment = if count_only {
+                // Page counting needs only the break tokens and consumed depth; skip the
+                // whole-tree physicalisation and fragment construction.
+                let mut fragment =
+                    Fragment::new(root, page_index as u32, Point::ZERO, Size::ZERO);
+                fragment.flags.is_first = content_page == 0;
+                fragment.page_name = sheet_name;
+                fragment
             } else {
-                *state.nodes[root].unrounded_layout()
+                #[cfg(feature = "writing-mode")]
+                state.physicalise_and_round_layout(root_taffy, round_layout);
+                let layout = if vertical_flow {
+                    *state.nodes[root].final_layout()
+                } else {
+                    *state.nodes[root].unrounded_layout()
+                };
+                let mut fragment = build_fragment_in(
+                    &state,
+                    root,
+                    page_index as u32,
+                    layout.location,
+                    &layout,
+                    token,
+                    next_token,
+                    &line_starts,
+                    None,
+                    vertical_flow,
+                );
+                fragment.flags.is_first = content_page == 0;
+                // The page prints under the name its first content asks for; the running
+                // name the layout returns decides whether the next page starts a new sequence.
+                fragment.page_name = sheet_name;
+                fragment
             };
-            let mut fragment = build_fragment_in(
-                &state,
-                root,
-                page_index as u32,
-                layout.location,
-                &layout,
-                token,
-                next_token,
-                &line_starts,
-                None,
-                vertical_flow,
-            );
-            fragment.flags.is_first = content_page == 0;
-            // The page prints under the name its first content asks for; the running
-            // name the layout returns decides whether the next page starts a new sequence.
-            fragment.page_name = sheet_name;
             last_page_name = page_name;
             // Keep the boxes whose first fragment lands here and those continuing from the
             // previous page; a fitting box that the page pass merely re-laid is not attached.
@@ -3047,7 +3116,9 @@ impl BaseDocument {
             for node in &state.oof_laid_out {
                 placed_oof.insert(*node);
             }
-            attach_root_out_of_flow_fragments(&state, root, &mut fragment, page_index, &line_starts);
+            if !count_only {
+                attach_root_out_of_flow_fragments(&state, root, &mut fragment, page_index, &line_starts);
+            }
             tree.push_page(fragment);
             content_page += 1;
 
@@ -3106,6 +3177,17 @@ impl BaseDocument {
             far
         }
         let root_reach = consumed_block.max(anchored_extent(self, root));
+        if count_only {
+            let mut pages = tree.page_count();
+            if root_reach > 0.0 {
+                let pages_for_root = (root_reach / block_depth).ceil() as usize;
+                pages = pages.max(pages_for_root);
+            }
+            self.counted_page_count = Some(pages);
+            self.fragment_tree = None;
+            self.nodes[root].break_plan = None;
+            return;
+        }
         if root_reach > 0.0 {
             let pages_for_root = (root_reach / block_depth).ceil() as usize;
             // The overflow is the last content page's continuation, so each extra sheet

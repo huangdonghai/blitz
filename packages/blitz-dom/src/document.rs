@@ -245,6 +245,12 @@ pub struct BaseDocument {
     pub(crate) page_box: Option<crate::layout::fragmentation::PageBox>,
     /// The fragment tree produced by layout.
     pub(crate) fragment_tree: Option<crate::layout::fragmentation_v2::FragmentTree>,
+    /// Page count produced without building a fragment tree.
+    pub(crate) counted_page_count: Option<usize>,
+    /// Clamp the next paged layout to counting pages, skipping fragment construction.
+    pub(crate) page_count_only_layout: bool,
+    /// Table roots whose grid children have already been physicalised in this layout pass.
+    pub(crate) physicalised_tables: std::collections::HashSet<NodeId>,
     /// The page whose fragments pointer hit testing should read. Set by a paged frontend before
     /// dispatching pointer events; `None` uses the continuous layout.
     pub(crate) active_page: Option<usize>,
@@ -512,6 +518,9 @@ impl BaseDocument {
             media_type,
             page_box: None,
             fragment_tree: None,
+            counted_page_count: None,
+            page_count_only_layout: false,
+            physicalised_tables: std::collections::HashSet::new(),
             active_page: None,
             selection_segments: RefCell::new(None),
             selection_order_epoch: 1,

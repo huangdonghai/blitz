@@ -5323,7 +5323,8 @@ impl LayoutPassState<'_> {
             .all(|inline_box| {
                 matches!(
                     inline_box.kind,
-                    parley::InlineBoxKind::CustomInFlow
+                    parley::InlineBoxKind::InFlow
+                        | parley::InlineBoxKind::CustomInFlow
                         | parley::InlineBoxKind::CustomInFlowCentered
                         | parley::InlineBoxKind::OutOfFlow
                         | parley::InlineBoxKind::HangBoundary
@@ -5337,8 +5338,6 @@ impl LayoutPassState<'_> {
             && first_fragment
             && !context_has_floats
             && atomic_break_token.is_none()
-            && inline_layout.interline.is_none()
-            && inline_layout.margin_anchors.is_empty()
             && oof_candidates.is_empty()
             && plain_inline_boxes;
         if can_cache {

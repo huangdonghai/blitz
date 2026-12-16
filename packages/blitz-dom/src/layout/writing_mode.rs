@@ -563,10 +563,19 @@ impl LayoutPassState<'_> {
         // this node on a later layout, and only `final_layout` is read downstream.
         self.set_final_layout(node_id, &layout);
 
-        let wm = self.layout_wm_of(dom_node_id(node_id));
+        let dom_id = dom_node_id(node_id);
+        let wm = self.layout_wm_of(dom_id);
         self.node_from_id_mut(node_id)
             .layout_data_mut()
             .writing_mode = wm;
+        // A table's grid is cached once; later pages rebuild their fragments from the
+        // grid's unrounded cell layouts, so physicalising every cell again is wasted work.
+        let skip_table_children = self.nodes[dom_id].flags.is_table_root()
+            && self.nodes[dom_id].layout_data().table_grid_cache.is_some()
+            && !self.physicalised_tables.insert(dom_id);
+        if skip_table_children {
+            return;
+        }
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {

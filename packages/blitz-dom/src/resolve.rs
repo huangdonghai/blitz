@@ -96,14 +96,30 @@ impl BaseDocument {
         }
         // A fresh fragment tree is only needed when layout-affecting damage arrived, the
         // device changed, or no tree exists yet. Re-running the paged layout on every paint
-        // was re-laying out large tables once per frame (and once per page turn).
-        let needs_layout = self.fragment_tree.is_none()
-            || device_changed
+        // was re-laying out large tables once per frame (and once per page turn). A
+        // page-count-only pass also treats a saved count as satisfying the missing tree.
+        let layout_damage = device_changed
             || damage.contains(style::selector_parser::RestyleDamage::RELAYOUT)
             || damage.intersects(
                 ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT,
             );
+        let needs_layout = layout_damage
+            || (self.fragment_tree.is_none()
+                && !(self.page_count_only_layout && self.counted_page_count.is_some()));
         timer.record_time("damage");
+
+        // A repeated page-count-only resolve with the count already computed and no
+        // layout damage has nothing left to update; keep any non-layout damage for the
+        // next real resolve.
+        if self.page_count_only_layout
+            && self.fragment_tree.is_none()
+            && self.counted_page_count.is_some()
+            && !needs_layout
+        {
+            return;
+        }
+        let count_only_layout =
+            self.page_count_only_layout && needs_layout && self.fragment_tree.is_none();
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
         self.resolve_layout_children();
@@ -128,28 +144,38 @@ impl BaseDocument {
             self.resolve_layout();
             timer.record_time("layout");
 
-            crate::layout::margin::resolve_margin_notes(self);
-            timer.record_time("margin_notes");
+            if !count_only_layout {
+                crate::layout::margin::resolve_margin_notes(self);
+                timer.record_time("margin_notes");
+            }
         }
-        if needs_layout || !damage.is_empty() {
+        if !count_only_layout && (needs_layout || !damage.is_empty()) {
             self.nodes.bump_geometry_generation();
         }
 
-        // Resolve transforms
-        self.resolve_transforms(root_node_id);
-        timer.record_time("transform");
+        if !count_only_layout {
+            // Resolve transforms
+            self.resolve_transforms(root_node_id);
+            timer.record_time("transform");
 
-        // Build paint children / stacking contexts for damaged subtrees. Runs
-        // after layout and transforms so that stacking-context roots created by
-        // this frame's transforms are picked up, and before damage is cleared.
-        self.build_paint_tree(root_node_id);
-        timer.record_time("paint_tree");
+            // Build paint children / stacking contexts for damaged subtrees. Runs
+            // after layout and transforms so that stacking-context roots created by
+            // this frame's transforms are picked up, and before damage is cleared.
+            self.build_paint_tree(root_node_id);
+            timer.record_time("paint_tree");
+        }
 
         // Clear all damage and dirty flags, walking only subtrees which are
         // marked as (potentially) containing damage.
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);
         timer.record_time("c_damage");
+
+        if count_only_layout {
+            self.subdoc_is_animating = false;
+            timer.print_times(&format!("Resolve({}): ", self.id()));
+            return;
+        }
 
         // Re-resolve the hover node from the pointer position against the fresh
         // layout. This must run *after* the damage/dirty flags are cleared
@@ -450,13 +476,26 @@ impl BaseDocument {
 
     pub fn resolve_layout(&mut self) {
         self.inline_fragment_cache.borrow_mut().clear();
+        self.physicalised_tables.clear();
+        self.counted_page_count = None;
         // Every document is laid out through the fragment-tree driver: a printed document runs
         // one page per fragmentainer, and a screen document records its continuous flow as a
         // single page.
         if self.page_box.is_some() {
             self.resolve_paged_fragmentation_v2();
+        } else if self.page_count_only_layout {
+            // A screen document is always one page; no fragment tree is needed to count it.
+            self.fragment_tree = None;
+            self.counted_page_count = Some(1);
         } else {
             self.resolve_screen_fragmentation_v2();
         }
+    }
+
+    /// Mark the next layout as page-count-only. Used by frontends that only need
+    /// [`Self::page_count`]: the page sequence is computed without physicalising
+    /// layouts, building fragments, placing notes or transforms.
+    pub fn set_page_count_only_layout(&mut self, enabled: bool) {
+        self.page_count_only_layout = enabled;
     }
 }
