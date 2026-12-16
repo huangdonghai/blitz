@@ -676,22 +676,6 @@ impl TextLayout {
                 ) {
                     return Some((source.node_id, offset));
                 }
-                // An atomic box inside the composition (an inline-block badge) is an inline
-                // box of the note's own row, not a glyph run: answer with the element box.
-                if !source.layout.is_rtl() {
-                    let target = note_x - (inline_box.x + fragment.inline_start_edge);
-                    for item in source_line.items() {
-                        let PositionedLayoutItem::InlineBox(box_item) = item else {
-                            continue;
-                        };
-                        if box_item.kind != parley::InlineBoxKind::InFlow {
-                            continue;
-                        }
-                        if target >= box_item.x && target < box_item.x + box_item.width {
-                            return Some((NodeId::from_u64(box_item.id), 0));
-                        }
-                    }
-                }
             }
         }
 
