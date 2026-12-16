@@ -345,6 +345,24 @@ fn build_fragment(
 /// reach into it. The window travels down unchanged because every descendant's offset is
 /// already absolute on the page, so one rectangle describes the whole subtree. A flow without a
 /// window builds every descendant it has.
+/// The layout children in the order Taffy's block item list counts them.
+///
+/// Taffy enumerates a container's children after filtering out `display: none` boxes, so a
+/// `BreakToken`'s `child_index` counts only those laid-out children. The fragment builder
+/// must use the same list when it maps a token back to the children it covers; indexing the
+/// unfiltered list shifts every cut after a hidden child, attaching later pages' boxes to
+/// this page and leaving the pages they came from empty.
+fn token_indexed_children(doc: &BaseDocument, node_id: crate::NodeId) -> Option<Vec<NodeId>> {
+    let children = doc.nodes[node_id].layout_children.borrow();
+    children.as_ref().map(|children| {
+        children
+            .iter()
+            .copied()
+            .filter(|&child_id| doc.nodes[child_id].taffy_display() != Display::None)
+            .collect()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_fragment_in(
     doc: &BaseDocument,
@@ -1237,8 +1255,7 @@ fn build_fragment_in(
         }
     }
 
-    let children = node.layout_children.borrow();
-    let Some(children) = children.as_ref() else {
+    let Some(children) = token_indexed_children(doc, node_id) else {
         fragment.flags.is_first = true;
         fragment.flags.is_last = true;
         if doc.page_box_size().is_none() {
@@ -2474,8 +2491,7 @@ pub(crate) fn build_column_placement(
         line_starts.insert(dom_node_id(token.node), token.line_index);
     }
 
-    let children = node.layout_children.borrow();
-    let Some(children) = children.as_ref() else {
+    let Some(children) = token_indexed_children(doc, container) else {
         return placement;
     };
     // Children before the incoming token's resume point were placed in an earlier column; the
