@@ -449,6 +449,7 @@ impl BaseDocument {
     }
 
     pub fn resolve_layout(&mut self) {
+        self.inline_fragment_cache.borrow_mut().clear();
         // Every document is laid out through the fragment-tree driver: a printed document runs
         // one page per fragmentainer, and a screen document records its continuous flow as a
         // single page.

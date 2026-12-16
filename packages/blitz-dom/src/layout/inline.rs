@@ -25,9 +25,35 @@ use crate::layout::LayoutPassState;
 use crate::node::{TextOrientation, VerticalTextPaint};
 use crate::node::{
     InlineNoteFragment, InlineNoteSource, InterlineAnchor, InterlineLine, InterlineNoteStream,
-    InterlinePart, RubyPair, RubyPlacement, RubySide, TextBrush,
+    InterlinePart, RubyPair, RubyPlacement, RubySide, TextBrush, TextLayout,
 };
 use crate::stylo_to_parley;
+
+#[derive(Clone)]
+pub(crate) struct InlineFragmentCache {
+    inputs: taffy::tree::LayoutInput,
+    scale_bits: u32,
+    base_final_size: Size<f32>,
+    content_box_inset: taffy::Rect<f32>,
+    first_baseline: Option<f32>,
+    last_baseline: Option<f32>,
+    scrollable_overflow_rect: taffy::Rect<f32>,
+    oof_position_inset: taffy::Rect<f32>,
+    has_styles_preventing_being_collapsed_through: bool,
+    measured_height: f32,
+}
+
+/// Layout inputs that determine the pre-fragmentation inline layout, without the
+/// page-dependent fragmentainer/break-token fields.
+fn canonical_inline_inputs(mut inputs: taffy::tree::LayoutInput) -> taffy::tree::LayoutInput {
+    inputs.fragmentainer = None;
+    inputs.break_token = None;
+    inputs.page_name = None;
+    inputs.running_page_name = None;
+    inputs.page_has_content = false;
+    inputs.suppress_page_name_breaks = false;
+    inputs
+}
 
 #[cfg(feature = "writing-mode")]
 fn text_orientation(sideways: bool, upright: bool) -> TextOrientation {
@@ -2437,6 +2463,240 @@ impl LayoutPassState<'_> {
         StyleFlags::empty()
     }
 
+    /// Cut an inline root's broken lines into one fragmentainer, mutating its
+    /// border-box height and returning the token for the next fragment.
+    #[allow(clippy::too_many_arguments)]
+    fn fragment_inline_lines(
+        &self,
+        node_id: NodeId,
+        inline_layout: &TextLayout,
+        final_size: &mut Size<f32>,
+        fragmentainer: taffy::Fragmentainer,
+        incoming_token: Option<BreakToken>,
+        content_box_inset: taffy::Rect<f32>,
+        page_name: Option<u64>,
+    ) -> Option<BreakToken> {
+        let start_line = match incoming_token {
+            Some(token)
+                if token.kind == BreakTokenKind::Inline
+                    && token.node == crate::taffy_node_id(node_id) =>
+            {
+                token.line_index as usize
+            }
+            _ => 0,
+        };
+        if start_line >= inline_layout.layout.len() {
+            return None;
+        }
+        let line_count = inline_layout.layout.len();
+        let scale = self.viewport.scale() as f32;
+        // A line's fragment starts at the interlinear slot that belongs to
+        // it, not at the line box itself: an interline note painted in that
+        // slot must move to the next page with the line it annotates.
+        let line_starts = inline_layout.line_block_starts();
+        // The first fragment pays the box's top decoration; every later one
+        // begins where the previous one cut and pays none. The bottom edge is
+        // paid only by the fragment that holds the last line.
+        let top_inset = if start_line == 0 { content_box_inset.top } else { 0.0 };
+        let available =
+            (fragmentainer.block_size - top_inset - content_box_inset.bottom).max(0.0);
+        let mut first_top = None;
+        let mut last_bottom = 0.0;
+        let mut end_line = start_line;
+        for (index, line) in inline_layout.layout.lines().enumerate().skip(start_line) {
+            let metrics = line.metrics();
+            let top = line_starts
+                .get(index)
+                .copied()
+                .unwrap_or(metrics.block_min_coord)
+                / scale;
+            let bottom = metrics.block_max_coord / scale;
+            let first = *first_top.get_or_insert(top);
+            let height = bottom - first;
+            if height > available + 0.5 {
+                if index > start_line {
+                    break;
+                }
+                // When the room left on a page cannot hold even the first
+                // line, carry the whole box to the next page instead of
+                // letting the line cross the page edge. On an empty page
+                // (or for a continuation) a single line taller than the
+                // fragmentainer is placed and overflows rather than cut.
+                if start_line == 0 && !fragmentainer.is_first {
+                    break;
+                }
+            }
+            end_line = index + 1;
+            last_bottom = bottom;
+        }
+        // `widows`/`orphans` move the cut earlier: the fragment left behind
+        // keeps at least `orphans` lines and the next one receives at least
+        // `widows`. If no cut satisfies both, the fitting cut is used rather
+        // than leaving the paragraph with no lines on this page.
+        let mut adjusted = None;
+        if end_line < line_count && end_line > start_line {
+            let styles = self.nodes[node_id].primary_styles();
+            let widows = styles
+                .as_ref()
+                .map_or(1, |styles| styles.clone_widows().max(1) as usize);
+            let orphans = styles
+                .as_ref()
+                .map_or(1, |styles| styles.clone_orphans().max(1) as usize);
+            adjusted = (start_line + 1..=end_line)
+                .rev()
+                .find(|&end| end - start_line >= orphans && line_count - end >= widows);
+            if let Some(end) = adjusted {
+                end_line = end;
+                if let Some(line) = inline_layout.layout.get(end - 1) {
+                    last_bottom = line.metrics().block_max_coord / scale;
+                }
+            }
+        }
+
+        // When even the first line would violate `orphans` and the whole
+        // paragraph fits one page, leave the paragraph for the next page
+        // rather than printing one or two lines and carrying the rest. The
+        // empty fragment is a carry request: the block parent moves the box
+        // whole (an empty page cannot make progress).
+        let mut move_whole = false;
+        if start_line == 0 && !fragmentainer.is_first && end_line == start_line {
+            move_whole = true;
+        } else if adjusted.is_none()
+            && end_line < line_count
+            && start_line == 0
+            && !fragmentainer.is_first
+        {
+            let first = line_starts.first().copied().unwrap_or(0.0) / scale;
+            let last = inline_layout
+                .layout
+                .get(line_count - 1)
+                .map_or(0.0, |line| line.metrics().block_max_coord / scale);
+            let full = top_inset
+                + (last - first).max(0.0)
+                + content_box_inset.bottom;
+            move_whole = full <= fragmentainer.full_block_size + 0.5;
+        }
+
+        if move_whole {
+            final_size.height = 0.0;
+            Some(BreakToken {
+                kind: BreakTokenKind::Inline,
+                node: crate::taffy_node_id(node_id),
+                child_index: 0,
+                line_index: 0,
+                text_offset: 0,
+                consumed_block_size: 0.0,
+                forced_break: taffy::BreakBetween::Auto,
+                page_name,
+            })
+        } else {
+            let content_height: f32 = (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
+            if end_line < line_count {
+                final_size.height = top_inset + content_height;
+                Some(BreakToken {
+                    kind: BreakTokenKind::Inline,
+                    node: crate::taffy_node_id(node_id),
+                    child_index: 0,
+                    line_index: end_line as u32,
+                    text_offset: 0,
+                    consumed_block_size: content_height,
+                    forced_break: taffy::BreakBetween::Auto,
+                    page_name,
+                })
+            } else {
+                if start_line > 0 {
+                    final_size.height =
+                        top_inset + content_height + content_box_inset.bottom;
+                }
+                None
+            }
+        }
+    }
+
+    /// Reuse an inline root's pre-fragmentation layout on a continuation page,
+    /// running only the fragmentainer cut and rebuilding the layout output.
+    fn finish_cached_inline_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        mut inline_layout: Box<TextLayout>,
+        cache: InlineFragmentCache,
+        page_name: Option<u64>,
+    ) -> LayoutOutput {
+        let mut final_size = cache.base_final_size;
+        let break_token = match inputs.fragmentainer {
+            Some(fragmentainer) => self.fragment_inline_lines(
+                node_id,
+                &inline_layout,
+                &mut final_size,
+                fragmentainer,
+                inputs.break_token,
+                cache.content_box_inset,
+                page_name,
+            ),
+            None => None,
+        };
+
+        inline_layout.margin_note_groups.clear();
+        #[cfg(feature = "writing-mode")]
+        {
+            let wm = self.layout_wm_of(node_id);
+            inline_layout.vertical_text = if wm.is_vertical() {
+                Some(VerticalTextPaint {
+                    block_extent: final_size.height
+                        - cache.content_box_inset.vertical_axis_sum(),
+                    block_axis_starts_at_right: !wm.is_vertical_lr(),
+                    inline_extent: final_size.width
+                        - cache.content_box_inset.horizontal_axis_sum(),
+                    inline_axis_needs_mirror: wm.is_inline_tb() != wm.is_bidi_ltr(),
+                    text_orientation: text_orientation(wm.is_sideways(), wm.is_upright()),
+                })
+            } else {
+                None
+            };
+        }
+
+        let has_page_content = inline_layout.layout.len() > 0;
+        let output_page_name = if has_page_content { page_name } else { None };
+        self.nodes[node_id]
+            .data
+            .downcast_element_mut()
+            .unwrap()
+            .inline_layout_data = Some(inline_layout);
+
+        let oof_position_inset = cache.oof_position_inset;
+        LayoutOutput {
+            size: final_size,
+            scrollable_overflow_rect: cache.scrollable_overflow_rect,
+            baselines: taffy::Baselines {
+                first: cache.first_baseline,
+                last: cache.last_baseline,
+            },
+            top_margin: CollapsibleMarginSet::ZERO,
+            bottom_margin: CollapsibleMarginSet::ZERO,
+            margins_can_collapse_through: !cache
+                .has_styles_preventing_being_collapsed_through
+                && final_size.height == 0.0
+                && cache.measured_height == 0.0,
+            oof_candidates: taffy::OofCandidates::new(),
+            oof_positioning_area: Some(OofPositioningArea {
+                size: final_size - oof_position_inset.sum_axes(),
+                offset: Point {
+                    x: oof_position_inset.left,
+                    y: oof_position_inset.top,
+                },
+            }),
+            break_token,
+            consumed_block_size: if inputs.fragmentainer.is_some() {
+                final_size.height
+            } else {
+                0.0
+            },
+            page_name: output_page_name,
+            has_page_content,
+        }
+    }
+
     fn compute_inline_layout_inner(
         &mut self,
         node_id: NodeId,
@@ -2467,6 +2727,40 @@ impl LayoutPassState<'_> {
             .unwrap()
             .take_inline_layout()
             .unwrap();
+
+        #[cfg(feature = "floats")]
+        let context_has_floats = block_ctx.has_floats();
+        #[cfg(not(feature = "floats"))]
+        let context_has_floats = false;
+        if inputs.run_mode == RunMode::PerformLayout
+            && inputs.fragmentainer.is_some()
+            && inputs.known_dimensions.height.is_none()
+            && !context_has_floats
+            && let Some(token) = inputs.break_token
+            && token.kind == BreakTokenKind::Inline
+            && token.node == crate::taffy_node_id(node_id)
+            && token.line_index > 0
+        {
+            let key = canonical_inline_inputs(inputs);
+            let cached = {
+                let cache = self.inline_fragment_cache.borrow();
+                cache
+                    .get(&node_id)
+                    .filter(|entry| {
+                        entry.inputs == key && entry.scale_bits == scale.to_bits()
+                    })
+                    .cloned()
+            };
+            if let Some(cached) = cached {
+                return self.finish_cached_inline_layout(
+                    node_id,
+                    inputs,
+                    inline_layout,
+                    cached,
+                    page_name,
+                );
+            }
+        }
 
         let note_ids: std::collections::HashSet<_> = inline_layout
             .inline_notes
@@ -4522,154 +4816,23 @@ impl LayoutPassState<'_> {
         // Fragmentation: this inline root holds the lines that fit its fragmentainer, and the
         // token names the first line the next fragmentainer continues at. A line box is atomic;
         // the cut never falls inside one, so a line belongs to exactly one fragment.
-        let mut break_token = None;
-        if atomic_break_token.is_some() {
-            break_token = atomic_break_token;
+        let base_final_size = final_size;
+        let mut break_token = atomic_break_token;
+        if inputs.run_mode == RunMode::PerformLayout
+            && inputs.known_dimensions.height.is_none()
+            && let Some(fragmentainer) = inputs.fragmentainer
+            && let Some(token) = self.fragment_inline_lines(
+                node_id,
+                &inline_layout,
+                &mut final_size,
+                fragmentainer,
+                inputs.break_token,
+                content_box_inset,
+                page_name,
+            )
+        {
+            break_token = Some(token);
         }
-        if inputs.run_mode == RunMode::PerformLayout {
-            if let Some(fragmentainer) = inputs.fragmentainer {
-                if inputs.known_dimensions.height.is_none() {
-                    let start_line = match inputs.break_token {
-                        Some(token)
-                            if token.kind == BreakTokenKind::Inline
-                                && token.node == crate::taffy_node_id(node_id) =>
-                        {
-                            token.line_index as usize
-                        }
-                        _ => 0,
-                    };
-                    if start_line < inline_layout.layout.len() {
-                        let line_count = inline_layout.layout.len();
-                        let scale = scale as f32;
-                        // A line's fragment starts at the interlinear slot that belongs to
-                        // it, not at the line box itself: an interline note painted in that
-                        // slot must move to the next page with the line it annotates.
-                        let line_starts = inline_layout.line_block_starts();
-                        // The first fragment pays the box's top decoration; every later one
-                        // begins where the previous one cut and pays none. The bottom edge is
-                        // paid only by the fragment that holds the last line.
-                        let top_inset = if start_line == 0 { content_box_inset.top } else { 0.0 };
-                        let available = (fragmentainer.block_size
-                            - top_inset
-                            - content_box_inset.bottom)
-                            .max(0.0);
-                        let mut first_top = None;
-                        let mut last_bottom = 0.0;
-                        let mut end_line = start_line;
-                        for (index, line) in inline_layout.layout.lines().enumerate().skip(start_line) {
-                            let metrics = line.metrics();
-                            let top = line_starts
-                                .get(index)
-                                .copied()
-                                .unwrap_or(metrics.block_min_coord)
-                                / scale;
-                            let bottom = metrics.block_max_coord / scale;
-                            let first = *first_top.get_or_insert(top);
-                            let height = bottom - first;
-                            if height > available + 0.5 {
-                                if index > start_line {
-                                    break;
-                                }
-                                // When the room left on a page cannot hold even the first
-                                // line, carry the whole box to the next page instead of
-                                // letting the line cross the page edge. On an empty page
-                                // (or for a continuation) a single line taller than the
-                                // fragmentainer is placed and overflows rather than cut.
-                                if start_line == 0 && !fragmentainer.is_first {
-                                    break;
-                                }
-                            }
-                            end_line = index + 1;
-                            last_bottom = bottom;
-                        }
-                        // `widows`/`orphans` move the cut earlier: the fragment left behind
-                        // keeps at least `orphans` lines and the next one receives at least
-                        // `widows`. If no cut satisfies both, the fitting cut is used rather
-                        // than leaving the paragraph with no lines on this page.
-                        let mut adjusted = None;
-                        if end_line < line_count && end_line > start_line {
-                            let styles = self.nodes[node_id].primary_styles();
-                            let widows = styles
-                                .as_ref()
-                                .map_or(1, |styles| styles.clone_widows().max(1) as usize);
-                            let orphans = styles
-                                .as_ref()
-                                .map_or(1, |styles| styles.clone_orphans().max(1) as usize);
-                            adjusted = (start_line + 1..=end_line).rev().find(|&end| {
-                                end - start_line >= orphans && line_count - end >= widows
-                            });
-                            if let Some(end) = adjusted {
-                                end_line = end;
-                                if let Some(line) = inline_layout.layout.get(end - 1) {
-                                    last_bottom = line.metrics().block_max_coord / scale;
-                                }
-                            }
-                        }
-
-                        // When even the first line would violate `orphans` and the whole
-                        // paragraph fits one page, leave the paragraph for the next page
-                        // rather than printing one or two lines and carrying the rest. The
-                        // empty fragment is a carry request: the block parent moves the box
-                        // whole (an empty page cannot make progress).
-                        let mut move_whole = false;
-                        if start_line == 0
-                            && !fragmentainer.is_first
-                            && end_line == start_line
-                        {
-                            move_whole = true;
-                        } else if adjusted.is_none()
-                            && end_line < line_count
-                            && start_line == 0
-                            && !fragmentainer.is_first
-                        {
-                            let first = line_starts.first().copied().unwrap_or(0.0) / scale;
-                            let last = inline_layout
-                                .layout
-                                .get(line_count - 1)
-                                .map_or(0.0, |line| line.metrics().block_max_coord / scale);
-                            let full = top_inset
-                                + (last - first).max(0.0)
-                                + content_box_inset.bottom;
-                            move_whole = full <= fragmentainer.full_block_size + 0.5;
-                        }
-
-                        if move_whole {
-                            final_size.height = 0.0;
-                            break_token = Some(BreakToken {
-                                kind: BreakTokenKind::Inline,
-                                node: crate::taffy_node_id(node_id),
-                                child_index: 0,
-                                line_index: 0,
-                                text_offset: 0,
-                                consumed_block_size: 0.0,
-                                forced_break: taffy::BreakBetween::Auto,
-                                page_name,
-                            });
-                        } else {
-                            let content_height =
-                                (last_bottom - first_top.unwrap_or(0.0)).max(0.0);
-                            if end_line < line_count {
-                                final_size.height = top_inset + content_height;
-                                break_token = Some(BreakToken {
-                                    kind: BreakTokenKind::Inline,
-                                    node: crate::taffy_node_id(node_id),
-                                    child_index: 0,
-                                    line_index: end_line as u32,
-                                    text_offset: 0,
-                                    consumed_block_size: content_height,
-                                    forced_break: taffy::BreakBetween::Auto,
-                                    page_name,
-                                });
-                            } else if start_line > 0 {
-                                final_size.height =
-                                    top_inset + content_height + content_box_inset.bottom;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if let Some(stream) = inline_layout.interline.as_ref() {
             let container_size = final_size - content_box_inset.sum_axes();
             self.place_inline_boxes_in_layout(
@@ -5125,13 +5288,18 @@ impl LayoutPassState<'_> {
         let has_page_content = inline_layout.layout.len() > 0;
         let output_page_name = if has_page_content { page_name } else { None };
 
-        // Put layout back
-        self.nodes[node_id]
-            .data
-            .downcast_element_mut()
-            .unwrap()
-            .inline_layout_data = Some(inline_layout);
-
+        let scrollable_overflow_rect = {
+            let content_extent = taffy::Size {
+                width: content_width,
+                height: measured_size.height,
+            } + padding.sum_axes();
+            taffy::Rect {
+                left: 0.0,
+                right: content_extent.width,
+                top: 0.0,
+                bottom: content_extent.height + block_offset.max(0.0),
+            }
+        };
         let oof_position_inset = taffy::Rect {
             left: border.left,
             right: border.right + scrollbar_gutter.x,
@@ -5139,20 +5307,68 @@ impl LayoutPassState<'_> {
             bottom: border.bottom + scrollbar_gutter.y,
         };
 
+        let first_fragment = match inputs.break_token {
+            Some(token)
+                if token.kind == BreakTokenKind::Inline
+                    && token.node == crate::taffy_node_id(node_id) =>
+            {
+                token.line_index == 0
+            }
+            None => true,
+            _ => false,
+        };
+        let plain_inline_boxes = inline_layout
+            .layout
+            .inline_boxes()
+            .all(|inline_box| {
+                matches!(
+                    inline_box.kind,
+                    parley::InlineBoxKind::CustomInFlow
+                        | parley::InlineBoxKind::CustomInFlowCentered
+                        | parley::InlineBoxKind::OutOfFlow
+                        | parley::InlineBoxKind::HangBoundary
+                        | parley::InlineBoxKind::InlineEdge
+                        | parley::InlineBoxKind::Anchor
+                )
+            });
+        let can_cache = inputs.run_mode == RunMode::PerformLayout
+            && inputs.fragmentainer.is_some()
+            && inputs.known_dimensions.height.is_none()
+            && first_fragment
+            && !context_has_floats
+            && atomic_break_token.is_none()
+            && inline_layout.interline.is_none()
+            && inline_layout.margin_anchors.is_empty()
+            && oof_candidates.is_empty()
+            && plain_inline_boxes;
+        if can_cache {
+            self.inline_fragment_cache.borrow_mut().insert(
+                node_id,
+                InlineFragmentCache {
+                    inputs: canonical_inline_inputs(inputs),
+                    scale_bits: scale.to_bits(),
+                    base_final_size,
+                    content_box_inset,
+                    first_baseline,
+                    last_baseline,
+                    scrollable_overflow_rect,
+                    oof_position_inset,
+                    has_styles_preventing_being_collapsed_through,
+                    measured_height: measured_size.height,
+                },
+            );
+        }
+
+        // Put layout back
+        self.nodes[node_id]
+            .data
+            .downcast_element_mut()
+            .unwrap()
+            .inline_layout_data = Some(inline_layout);
+
         LayoutOutput {
             size: final_size,
-            scrollable_overflow_rect: {
-                let content_extent = taffy::Size {
-                    width: content_width,
-                    height: measured_size.height,
-                } + padding.sum_axes();
-                taffy::Rect {
-                    left: 0.0,
-                    right: content_extent.width,
-                    top: 0.0,
-                    bottom: content_extent.height + block_offset.max(0.0),
-                }
-            },
+            scrollable_overflow_rect,
             baselines: taffy::Baselines {
                 first: first_baseline,
                 last: last_baseline,

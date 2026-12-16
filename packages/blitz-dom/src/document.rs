@@ -259,6 +259,9 @@ pub struct BaseDocument {
     /// caches such as the painted selection order. `resolve` bumps it for actual
     /// damage, not for every no-op resolve.
     pub(crate) selection_order_epoch: u64,
+    /// Pre-fragmentation inline layouts reused for continuation pages within one layout pass.
+    pub(crate) inline_fragment_cache:
+        RefCell<std::collections::HashMap<NodeId, crate::layout::inline::InlineFragmentCache>>,
     /// Changes to the stylist [`Device`] that have been requested since the
     /// last [`resolve`](Self::resolve), to be applied (coalesced into a single
     /// device rebuild) at the start of the next resolve.
@@ -512,6 +515,7 @@ impl BaseDocument {
             active_page: None,
             selection_segments: RefCell::new(None),
             selection_order_epoch: 1,
+            inline_fragment_cache: RefCell::new(std::collections::HashMap::new()),
             has_margin_notes: false,
             margin_note_roots: Vec::new(),
             pending_device_changes: DeviceChanges::empty(),
