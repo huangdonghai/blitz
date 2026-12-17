@@ -115,7 +115,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) layer_manager: LayerManager,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
-    pub(crate) selection: SelectionPaint,
+    pub(crate) selection: &'a SelectionPaint,
 
     // Pre-computed `Scene`s for each CustomWidget
     #[cfg_attr(not(feature = "custom-widget"), allow(dead_code))]
@@ -132,13 +132,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         initial_x: f64,
         initial_y: f64,
         custom_widget_scenes: &'a CustomWidgetSceneMap,
-        capture_selection: bool,
+        selection: &'a SelectionPaint,
     ) -> Self {
-        let selection = SelectionPaint::new(
-            dom,
-            Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-            capture_selection,
-        );
         let layer_manager = LayerManager::default();
         let root_element_id = dom.try_root_element().map(|el| el.id);
         Self {
@@ -1066,7 +1061,7 @@ impl ElementCx<'_, '_> {
             for &range in self.context.selection.ranges(self.node.id) {
                 crate::text::draw_text_selection(
                     scene,
-                    &self.context.selection,
+                    self.context.selection,
                     &text_layout.layout,
                     transform,
                     range,
@@ -1096,7 +1091,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 cull_rect,
-                &self.context.selection,
+                self.context.selection,
                 &mut draw_text_context,
                 0..text_layout.layout.len(),
             );
@@ -1108,7 +1103,7 @@ impl ElementCx<'_, '_> {
                 self.scale,
                 self.node.id,
                 cull_rect,
-                &self.context.selection,
+                self.context.selection,
                 &mut draw_text_context,
             );
             // A fragment's boxes are already in the flow's page coordinates, so
@@ -1133,7 +1128,7 @@ impl ElementCx<'_, '_> {
                         self.scale,
                         self.node.id,
                         self.clip_rect,
-                        &self.context.selection,
+                        self.context.selection,
                         &mut draw_text_context,
                     );
                 } else {
@@ -1153,7 +1148,7 @@ impl ElementCx<'_, '_> {
                             self.scale,
                             self.node.id,
                             self.clip_rect,
-                            &self.context.selection,
+                            self.context.selection,
                             &mut draw_text_context,
                         );
                     }

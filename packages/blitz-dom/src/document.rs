@@ -3124,7 +3124,14 @@ impl BaseDocument {
             let origin_y = position.y + layout.border.top + layout.padding.top;
             let local = (x - origin_x, y - origin_y);
             let (layout_x, layout_y) = text.layout_point(local.0, local.1);
-            if let Some(hit) = atomic_inline_hit(self, node.id, text, layout_x, layout_y) {
+            if let Some(hit) = atomic_inline_hit(
+                self,
+                node.id,
+                text,
+                layout_x,
+                layout_y,
+                0..text.layout.len(),
+            ) {
                 return Some(hit);
             }
             if let Some(hit) = text.note_text_position_at_point(local.0, local.1, 0..text.layout.len()) {
@@ -3959,7 +3966,9 @@ fn find_text_in_fragment(
         // element boxes, including boxes inside inline and interline
         // notes; test them before the surrounding glyph runs.
         let (layout_x, layout_y) = text.layout_point(point_x, point_y);
-        if let Some(hit) = atomic_inline_hit(doc, node_id, text, layout_x, layout_y) {
+        if let Some(hit) =
+            atomic_inline_hit(doc, node_id, text, layout_x, layout_y, lines.clone())
+        {
             return Some(hit);
         }
         // Inline and interline notes are separate layouts, so the
@@ -3986,7 +3995,7 @@ fn find_text_cluster_in_fragment(
         // body; let the caret hit path answer for them instead of the glyph
         // behind their slot.
         let (layout_x, layout_y) = text.layout_point(point_x, point_y);
-        if atomic_inline_hit(doc, node_id, text, layout_x, layout_y).is_some() {
+        if atomic_inline_hit(doc, node_id, text, layout_x, layout_y, lines.clone()).is_some() {
             return None;
         }
         if text.note_text_position_at_point(point_x, point_y, lines.clone()).is_some() {
@@ -4161,6 +4170,7 @@ fn atomic_inline_hit(
     parent_text: &crate::node::TextLayout,
     logical_x: f32,
     logical_y: f32,
+    lines: std::ops::Range<usize>,
 ) -> Option<(NodeId, usize)> {
     let parent = doc.get_node(parent_id)?;
     let parent_root = *parent.unrounded_layout();
@@ -4185,19 +4195,60 @@ fn atomic_inline_hit(
         )?;
         Some((id, offset))
     };
-    for source in &parent_text.inline_notes {
-        for segment in &source.segments {
-            for unit in &segment.units {
-                if let Some(raw) = unit.atomic_node_id {
-                    if let Some(hit) = try_atom(NodeId::from_u64(raw)) {
-                        return Some(hit);
+    // Atomic units of inline notes on the lines this fragment holds. Note
+    // fragments carry the subranges of the note source they print on this
+    // body line, so atoms in a note's other fragments are not tested here.
+    for line_index in lines.clone() {
+        let Some(line) = parent_text.layout.get(line_index) else {
+            continue;
+        };
+        for item in line.items() {
+            let PositionedLayoutItem::InlineBox(inline_box) = item else {
+                continue;
+            };
+            if inline_box.kind != parley::InlineBoxKind::CustomInFlowCentered {
+                continue;
+            }
+            let Some(Some(fragment)) = parent_text.inline_note_fragments.get(inline_box.index)
+            else {
+                continue;
+            };
+            let Some(source) = parent_text.inline_notes.get(fragment.source_index) else {
+                continue;
+            };
+            let Some(segment) = source.segments.get(fragment.segment_index) else {
+                continue;
+            };
+            for unit_range in [&fragment.first_unit_range, &fragment.second_unit_range] {
+                let Some(units) = segment.units.get(unit_range.clone()) else {
+                    continue;
+                };
+                for unit in units {
+                    if let Some(raw) = unit.atomic_node_id {
+                        if let Some(hit) = try_atom(NodeId::from_u64(raw)) {
+                            return Some(hit);
+                        }
                     }
                 }
             }
         }
     }
+    // Interline atomic boxes belong to the slots carried by these lines.
     if let Some(stream) = parent_text.interline.as_ref() {
-        for line in stream.layout.lines() {
+        let slots: Vec<usize> = parent_text
+            .interline_body_slots
+            .iter()
+            .enumerate()
+            .filter(|(line, _)| lines.contains(line))
+            .map(|(_, &slot)| slot)
+            .collect();
+        for (index, interline_line) in parent_text.interline_lines.iter().enumerate() {
+            if !slots.contains(&interline_line.slot_index) {
+                continue;
+            }
+            let Some(line) = stream.layout.get(index) else {
+                continue;
+            };
             for item in line.items() {
                 let PositionedLayoutItem::InlineBox(inline_box) = item else {
                     continue;
@@ -4210,7 +4261,11 @@ fn atomic_inline_hit(
             }
         }
     }
-    for line in parent_text.layout.lines() {
+    // The body's own inline boxes, only on the lines this fragment prints.
+    for line_index in lines {
+        let Some(line) = parent_text.layout.get(line_index) else {
+            continue;
+        };
         for item in line.items() {
             let PositionedLayoutItem::InlineBox(inline_box) = item else {
                 continue;

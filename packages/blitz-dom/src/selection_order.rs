@@ -33,6 +33,8 @@ pub(crate) struct Segment {
     block: f32,
     inline: f32,
     order: u32,
+    /// An atomic inline (an inline-block badge), selected as one unit.
+    atomic: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -627,6 +629,7 @@ fn push_segment(
         block: key.1,
         inline,
         order: *order,
+        atomic: false,
     });
     *order += 1;
 }
@@ -819,6 +822,9 @@ fn push_atomic_lines(
             key,
             inline + line.metrics().inline_min_coord / scale,
         );
+        if let Some(segment) = segments.last_mut() {
+            segment.atomic = true;
+        }
     }
 }
 
@@ -952,12 +958,20 @@ pub(crate) fn selection_ranges(
     let (anchor_index, anchor_offset) = locate(&segments, anchor_node, anchor_offset)?;
     let (focus_index, focus_offset) = locate(&segments, focus_node, focus_offset)?;
 
-    let (first_index, first_offset, last_index, last_offset) =
+    let (first_index, mut first_offset, last_index, mut last_offset) =
         if (anchor_index, anchor_offset) <= (focus_index, focus_offset) {
             (anchor_index, anchor_offset, focus_index, focus_offset)
         } else {
             (focus_index, focus_offset, anchor_index, anchor_offset)
         };
+    // An atomic inline is one visible box: a press or a drag anywhere on it
+    // selects the whole label rather than a glyph at the caret offset.
+    if segments[first_index].atomic {
+        first_offset = segments[first_index].range.start;
+    }
+    if segments[last_index].atomic {
+        last_offset = segments[last_index].range.end;
+    }
 
     let mut ranges: Vec<(NodeId, usize, usize)> = Vec::new();
     for (index, segment) in segments

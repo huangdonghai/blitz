@@ -110,7 +110,7 @@ pub(crate) fn paint_page(
         0.0,
         0.0,
         &custom_widget_scenes,
-        false,
+        &selection,
     );
     let mut context = DrawTextContext::default();
     draw_fragment(
@@ -248,7 +248,7 @@ pub(crate) fn paint_screen_page(
         0.0,
         0.0,
         &custom_widget_scenes,
-        false,
+        &selection,
     );
     let mut context = DrawTextContext::default();
     draw_fragment(
@@ -1294,6 +1294,48 @@ fn draw_lines(
         cull_rect,
         context,
     );
+
+    // Atomic boxes on the body lines (inline-block badges) are element boxes. A
+    // printed page skips fitting atomic fragments and expects the line painter to
+    // draw them; paint those boxes at the line placement and let render_element draw
+    // their own content and selection ranges.
+    if screen_initial.is_none() {
+        let page_area_height = doc
+            .page_box_size()
+            .zip(doc.page_box_margin())
+            .map(|(paper, margin)| paper.height - margin.top - margin.bottom)
+            .unwrap_or(f32::INFINITY);
+        let mut painted = Vec::new();
+        for line_index in lines.start as usize..lines.end as usize {
+            let Some(line) = text_layout.layout.get(line_index) else {
+                continue;
+            };
+            for item in line.items() {
+                let parley::PositionedLayoutItem::InlineBox(inline_box) = item else {
+                    continue;
+                };
+                if inline_box.kind != parley::InlineBoxKind::InFlow {
+                    continue;
+                }
+                let id = NodeId::from_u64(inline_box.id);
+                if painted.contains(&id) || painted_layout(doc, id).size.height > page_area_height + 0.5 {
+                    continue;
+                }
+                painted.push(id);
+                if let Some(atom_transform) = text::inline_atomic_parent_transform(
+                    doc,
+                    node_id,
+                    id,
+                    transform,
+                    vertical.as_ref(),
+                    scale,
+                    f64::from(text_layout.block_offset),
+                ) {
+                    painter.render_element(scene, id, atom_transform, clip);
+                }
+            }
+        }
+    }
 
     // Inline and interline notes hang off the lines of this fragment. Both layouts are
     // separate from the paragraph's line stream, so the body text above never draws
