@@ -1001,7 +1001,7 @@ fn draw_box(
             None
         },
         text_input: screen.then(|| element.text_input_data()).flatten(),
-        list_item: screen
+        list_item: (screen || fragment.flags.is_first)
             .then(|| element.list_item_data.as_deref())
             .flatten(),
         devtools: doc.devtools(),
@@ -1045,11 +1045,11 @@ fn draw_box(
     cx.draw_image(scene);
     #[cfg(feature = "svg")]
     cx.draw_svg(scene);
+    let content_position = kurbo::Point::new(
+        f64::from(layout.border.left + layout.padding.left),
+        f64::from(layout.border.top + layout.padding.top),
+    );
     if screen {
-        let content_position = kurbo::Point::new(
-            f64::from(layout.border.left + layout.padding.left),
-            f64::from(layout.border.top + layout.padding.top),
-        );
         cx.draw_sub_document(scene);
         cx.draw_input(scene);
         cx.draw_text_input_text(scene, content_position);
@@ -1064,6 +1064,10 @@ fn draw_box(
         if containment {
             scene.pop_layer();
         }
+    } else if fragment.flags.is_first {
+        // A printed list item's outside marker belongs to its first fragment; later
+        // fragments continue the item's flow without repeating the marker.
+        cx.draw_marker(scene, content_position, false);
     }
     cx.maybe_pop_css_mask_layer(scene, mask_layer);
 }
