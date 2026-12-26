@@ -116,6 +116,10 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) oof_page_fragment: Option<taffy::Fragmentainer>,
     /// Out-of-flow boxes laid out on this page.
     pub(crate) oof_laid_out: Vec<taffy::NodeId>,
+    /// The taffy node of a collapsing-border table cell currently being laid out for
+    /// the table grid: its own border is laid out as the table's collapsed border, so
+    /// the cell box lays out without one.
+    pub(crate) collapsed_cell: Option<taffy::NodeId>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -151,6 +155,19 @@ impl<'doc> LayoutPassState<'doc> {
         }
     }
 
+    /// The node's own layout style, with the collapsed-table-cell override applied while
+    /// the node is measured as a grid item of a collapsing-border table.
+    pub(crate) fn layout_style_of(
+        &self,
+        node_id: crate::NodeId,
+    ) -> TaffyStyloStyle<ComputedStyleRef<'_>> {
+        let mut style = self.nodes[node_id].layout_style();
+        if self.collapsed_cell == Some(crate::taffy_node_id(node_id)) {
+            style.flags |= stylo_taffy::StyleFlags::COLLAPSED_TABLE_CELL;
+        }
+        style
+    }
+
     pub(crate) fn new(doc: &'doc mut BaseDocument) -> Self {
         #[cfg(feature = "writing-mode")]
         let root_id = doc.try_root_element().map(|root| root.id);
@@ -172,6 +189,7 @@ impl<'doc> LayoutPassState<'doc> {
             oof_resume_tokens: Vec::new(),
             oof_page_fragment: None,
             oof_laid_out: Vec::new(),
+            collapsed_cell: None,
         }
     }
 }
@@ -845,11 +863,18 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             let dom_id = dom_node_id(node_id);
             let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
+            if self.collapsed_cell == Some(node_id) {
+                style.flags |= stylo_taffy::StyleFlags::COLLAPSED_TABLE_CELL;
+            }
             style
         }
         #[cfg(not(feature = "writing-mode"))]
         {
-            self.node_from_id(node_id).layout_style()
+            let mut style = self.node_from_id(node_id).layout_style();
+            if self.collapsed_cell == Some(node_id) {
+                style.flags |= stylo_taffy::StyleFlags::COLLAPSED_TABLE_CELL;
+            }
+            style
         }
     }
 

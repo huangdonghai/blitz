@@ -140,7 +140,7 @@ pub(super) fn table_grid_geometry<S: taffy::CheapCloneStr>(
     };
 
     if !vertical && captions.iter().any(|(top, _)| *top) {
-        let shift = border.top.max(table.style.gap.height.into_raw().value());
+        let shift = border.top;
         for track in &mut y {
             track.line.start -= shift;
             track.line.end -= shift;
@@ -342,7 +342,7 @@ fn push_border_candidate(
 fn resolve_border_candidates(
     candidates: &[BorderCandidate],
     prefer_after: bool,
-) -> Option<Color> {
+) -> Option<(f64, Color, BorderStyle)> {
     let mut winner: Option<BorderCandidate> = None;
     for candidate in candidates.iter().copied() {
         if candidate.style == BorderStyle::Hidden {
@@ -354,7 +354,7 @@ fn resolve_border_candidates(
     }
     winner
         .filter(|candidate| candidate.width > 0.0 && candidate.style != BorderStyle::None)
-        .map(|candidate| candidate.color)
+        .map(|candidate| (candidate.width, candidate.color, candidate.style))
 }
 
 /// A darker version of a colour (mirrors WebKit/Blink's `Color::Dark`): the
@@ -494,6 +494,15 @@ impl ElementCx<'_, '_> {
         scene: &mut impl PaintScene,
         fragment: Option<&blitz_dom::Fragment>,
     ) {
+        if let SpecialElementData::TableRoot(table) = &self.element.special_data
+            && table.border_collapse == BorderCollapse::Collapse
+            && table.computed_grid_info.borrow().is_some()
+        {
+            // A collapsing-border table's borders (its own included) are resolved and
+            // painted grid edge by grid edge in `draw_table_borders`, at the widths
+            // the layout reserved for them. Its CSS border box must not be drawn again.
+            return;
+        }
         // A column-sliced table fragment paints its own border box; the grid box belongs
         // to the whole table, whose other slices are other fragments.
         let sliced = fragment
@@ -875,7 +884,7 @@ impl ElementCx<'_, '_> {
     /// side of its own border box that meets the edge. A cell grid is built once per table so a
     /// spanned cell contributes the same border along every grid segment it covers.
     #[allow(clippy::too_many_arguments)]
-    fn resolve_table_border_color(
+    fn resolve_table_border(
         &self,
         element: &SpecialElementData,
         cell_grid: &[Option<NodeId>],
@@ -886,10 +895,24 @@ impl ElementCx<'_, '_> {
         cross_axis: TableAxis,
         cross: usize,
         outer: bool,
-    ) -> Option<Color> {
+    ) -> Option<(f64, Color, BorderStyle)> {
         let SpecialElementData::TableRoot(table) = element else {
             return None;
         };
+        // An edge inside one spanning cell is not a cell edge: no border lies there.
+        if let (Some((before_index, _)), Some((after_index, _))) = (before, after) {
+            let cell_at = |index: usize| {
+                let (row, column) = match boundary_axis {
+                    TableAxis::Row => (index, cross),
+                    TableAxis::Column => (cross, index),
+                };
+                cell_grid.get(row * grid_columns + column).copied().flatten()
+            };
+            let before_cell = cell_at(before_index);
+            if before_cell.is_some() && before_cell == cell_at(after_index) {
+                return None;
+            }
+        }
         let mut candidates: SmallVec<[BorderCandidate; 16]> = SmallVec::new();
 
         let track = |axis: TableAxis, index: usize| -> Option<(NodeId, Option<NodeId>, BorderOrigin, BorderOrigin)> {
@@ -1184,22 +1207,43 @@ impl ElementCx<'_, '_> {
             }
         }
 
-        // The borders are laid out as the gutters between the tracks, and as the border
-        // of the table around them. Track positions are relative to the table's border box.
-        let border_width = table.style.gap.map(|gap| gap.into_raw().value() as f64);
-        let (x_border, y_border) = if vertical {
-            (border_width.height, border_width.width)
-        } else {
-            (border_width.width, border_width.height)
+        // The collapsed borders are the gutters between the tracks and the table's
+        // border around them (CSS 2.1 §17.6.2.1). Internal borders are centered in the
+        // gap between two tracks; the outer borders sit in the table's resolved outer
+        // border strips. Track positions are relative to the table's border box.
+        let outer_border = taffy::Rect {
+            left: table.collapsed_border.left as f64,
+            right: table.collapsed_border.right as f64,
+            top: table.collapsed_border.top as f64,
+            bottom: table.collapsed_border.bottom as f64,
         };
+        // The thickness of the horizontal gutters between rows (physical).
+        let gap = table.style.gap.map(|gap| gap.into_raw().value() as f64);
+        let y_gap = if vertical { gap.width } else { gap.height };
         let x_origin = x_tracks.first().map_or(0.0, |track| track.start) as f64;
         let x_end = x_tracks.last().map_or(0.0, |track| track.end) as f64;
         let y_origin = y_tracks.first().map_or(0.0, |track| track.start) as f64;
         let y_end = y_tracks.last().map_or(0.0, |track| track.end) as f64;
-        let left = x_origin - x_border;
-        let right = x_end + x_border;
-        let top = y_origin - y_border;
-        let bottom = y_end + y_border;
+        // The table's border box is the frame for its outer borders. When the tracks do not
+        // fill the table (e.g. fixed-width columns in a wider table) the tracks alone would
+        // leave the rest of the outer border unpainted. Sliced fragments and caption tables
+        // keep deriving the frame from their tracks.
+        let has_captions = table.cells.iter().any(|cell| cell.caption);
+        let (left, right, top, bottom) = if sliced_fragment.is_some() || has_captions {
+            (
+                x_origin - outer_border.left,
+                x_end + outer_border.right,
+                y_origin - outer_border.top,
+                y_end + outer_border.bottom,
+            )
+        } else {
+            (
+                0.0,
+                layout.size.width as f64,
+                0.0,
+                layout.size.height as f64,
+            )
+        };
         let table_clip = self
             .multicol_clip_rect()
             .map(|clip| clip.intersect(self.clip_rect))
@@ -1230,10 +1274,11 @@ impl ElementCx<'_, '_> {
         };
 
         // Every physical horizontal edge, split by the crossing tracks so a column's
-        // border can win over the row's on that segment.
+        // border can win over the row's on that segment. Each segment is centered on
+        // its grid line at the width the conflict resolution gives it: the center of
+        // the outer border strip at the table edge, or of the gutter between tracks.
         let horizontal_edges: Vec<_> = std::iter::once((
-            top,
-            top + y_border,
+            top + outer_border.top / 2.0,
             None,
             y_indices.first().copied().map(|index| (index, TableBorderSide::Top)),
             true,
@@ -1246,8 +1291,7 @@ impl ElementCx<'_, '_> {
                 .enumerate()
                 .map(|(index, (previous, next))| {
                     (
-                        previous.end as f64,
-                        next.start as f64,
+                        (previous.end as f64 + next.start as f64) / 2.0,
                         Some((y_indices[index], TableBorderSide::Bottom)),
                         Some((y_indices[index + 1], TableBorderSide::Top)),
                         false,
@@ -1256,8 +1300,7 @@ impl ElementCx<'_, '_> {
                 }),
         )
         .chain(std::iter::once((
-            bottom - y_border,
-            bottom,
+            bottom - outer_border.bottom / 2.0,
             y_indices
                 .last()
                 .copied()
@@ -1267,19 +1310,19 @@ impl ElementCx<'_, '_> {
             false,
         )))
         .collect();
-        for (y0, y1, before, after, outer, outside) in horizontal_edges {
+        for (center, before, after, outer_edge, outside) in horizontal_edges {
             if outside {
                 continue;
             }
             for (index, track) in x_tracks.iter().enumerate() {
-                let x0 = if !outer {
+                let x0 = if !outer_edge {
                     track.start as f64
                 } else if index == 0 {
                     left
                 } else {
                     x_tracks[index - 1].end as f64
                 };
-                let x1 = if !outer {
+                let x1 = if !outer_edge {
                     track.end as f64
                 } else if index + 1 == x_tracks.len() {
                     right
@@ -1287,7 +1330,7 @@ impl ElementCx<'_, '_> {
                     track.end as f64
                 };
                 let cross = x_indices[index];
-                let Some(color) = self.resolve_table_border_color(
+                let Some((width, color, style)) = self.resolve_table_border(
                     &self.element.special_data,
                     &cell_grid,
                     grid_columns,
@@ -1296,18 +1339,24 @@ impl ElementCx<'_, '_> {
                     after,
                     x_axis,
                     cross,
-                    outer,
+                    outer_edge,
                 ) else {
                     continue;
                 };
-                fill(x0, y0, x1, y1, color);
+                let (y0, y1) = (center - width / 2.0, center + width / 2.0);
+                if style == BorderStyle::Double && width >= 3.0 {
+                    let third = width / 3.0;
+                    fill(x0, y0, x1, y0 + third, color);
+                    fill(x0, y1 - third, x1, y1, color);
+                } else {
+                    fill(x0, y0, x1, y1, color);
+                }
             }
         }
 
         // Every physical vertical edge, split by the crossing tracks.
         let vertical_edges: Vec<_> = std::iter::once((
-            left,
-            left + x_border,
+            left + outer_border.left / 2.0,
             None,
             x_indices.first().copied().map(|index| (index, TableBorderSide::Left)),
             true,
@@ -1319,8 +1368,7 @@ impl ElementCx<'_, '_> {
                 .enumerate()
                 .map(|(index, (previous, next))| {
                     (
-                        previous.end as f64,
-                        next.start as f64,
+                        (previous.end as f64 + next.start as f64) / 2.0,
                         Some((x_indices[index], TableBorderSide::Right)),
                         Some((x_indices[index + 1], TableBorderSide::Left)),
                         false,
@@ -1328,8 +1376,7 @@ impl ElementCx<'_, '_> {
                 }),
         )
         .chain(std::iter::once((
-            right - x_border,
-            right,
+            right - outer_border.right / 2.0,
             x_indices
                 .last()
                 .copied()
@@ -1338,18 +1385,18 @@ impl ElementCx<'_, '_> {
             true,
         )))
         .collect();
-        for (x0, x1, before, after, outer) in vertical_edges {
+        for (center, before, after, outer_edge) in vertical_edges {
             for (index, track) in y_tracks.iter().enumerate() {
-                let y0 = if !outer {
+                let y0 = if !outer_edge {
                     track.start as f64
                 } else if index == 0 {
                     top
                 } else {
                     y_tracks[index - 1].end as f64
                 };
-                let y1 = if !outer {
+                let y1 = if !outer_edge {
                     if row_outside(index) {
-                        track.end as f64 - y_border
+                        track.end as f64 - y_gap
                     } else {
                         track.end as f64
                     }
@@ -1359,7 +1406,7 @@ impl ElementCx<'_, '_> {
                     track.end as f64
                 };
                 let cross = y_indices[index];
-                let Some(color) = self.resolve_table_border_color(
+                let Some((width, color, style)) = self.resolve_table_border(
                     &self.element.special_data,
                     &cell_grid,
                     grid_columns,
@@ -1368,11 +1415,18 @@ impl ElementCx<'_, '_> {
                     after,
                     y_axis,
                     cross,
-                    outer,
+                    outer_edge,
                 ) else {
                     continue;
                 };
-                fill(x0, y0, x1, y1, color);
+                let (x0, x1) = (center - width / 2.0, center + width / 2.0);
+                if style == BorderStyle::Double && width >= 3.0 {
+                    let third = width / 3.0;
+                    fill(x0, y0, x0 + third, y1, color);
+                    fill(x1 - third, y0, x1, y1, color);
+                } else {
+                    fill(x0, y0, x1, y1, color);
+                }
             }
         }
         if table_clip.is_some() {

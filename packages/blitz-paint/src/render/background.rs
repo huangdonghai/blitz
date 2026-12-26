@@ -559,6 +559,38 @@ impl ElementCx<'_, '_> {
 
         // Draw background color (if any)
         self.draw_solid_bg(scene, &background_clip_path);
+        if background_clip == BoxModelBox::BorderBox
+            && let Some((left, top, right, bottom)) = self.collapsed_cell_background_expansion()
+        {
+            // In the collapsing border model a cell's border box reaches the middle of
+            // the collapsed borders around it; the layout keeps the borders in gutters
+            // between the tracks, so the cell colour is grown by its half of each
+            // internal border to tile the gutters with its neighbours (CSS 2.1 §17.6.2).
+            let rect = self.frame.border_box;
+            let current_color = self.style.clone_color();
+            let color = self.style.get_background().background_color
+                .resolve_to_absolute(&current_color)
+                .as_srgb_color();
+            if color != Color::TRANSPARENT {
+                let strips = [
+                    Rect::new(rect.x0 - left, rect.y0 - top, rect.x1 + right, rect.y0),
+                    Rect::new(rect.x0 - left, rect.y1, rect.x1 + right, rect.y1 + bottom),
+                    Rect::new(rect.x0 - left, rect.y0, rect.x0, rect.y1),
+                    Rect::new(rect.x1, rect.y0, rect.x1 + right, rect.y1),
+                ];
+                for strip in strips {
+                    if strip.width() > 0.0 && strip.height() > 0.0 {
+                        scene.fill(
+                            Fill::NonZero,
+                            self.transform,
+                            color,
+                            None,
+                            &strip.to_path(0.1),
+                        );
+                    }
+                }
+            }
+        }
 
         for idx in (0..layer_count).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
@@ -1342,6 +1374,67 @@ impl ElementCx<'_, '_> {
             .scale_from_origin(self.scale);
             scene.fill(Fill::NonZero, self.transform, color, None, &rect);
         }
+    }
+
+    /// The half-gutter a collapsing-border table cell's background grows into on each
+    /// internal side, in this element's scaled coordinates: (left, top, right, bottom).
+    fn collapsed_cell_background_expansion(&self) -> Option<(f64, f64, f64, f64)> {
+        let mut current = self.node.parent;
+        let table = loop {
+            let node = self.context.dom.get_node(current?)?;
+            if let Some(element) = node.element_data()
+                && let SpecialElementData::TableRoot(table) = &element.special_data
+            {
+                break table;
+            }
+            current = node.parent;
+        };
+        if table.border_collapse != BorderCollapse::Collapse {
+            return None;
+        }
+        if table.cells.iter().any(|cell| cell.caption) {
+            return None;
+        }
+        let cell = table
+            .cells
+            .iter()
+            .find(|cell| cell.node_id == self.node.id)?;
+        let span = |name| {
+            self.node
+                .attr(name)
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|span| *span > 0)
+                .unwrap_or(1)
+        };
+        let rowspan = span(local_name!("rowspan"));
+        let colspan = span(local_name!("colspan"));
+        let grid_columns = table
+            .cells
+            .iter()
+            .filter(|cell| !cell.caption)
+            .map(|cell| cell.column as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let grid_rows = table.rows.len();
+        let gap = table.style.gap.map(|gap| gap.into_raw().value() as f64);
+        let before = (gap.width / 2.0).ceil();
+        let before_y = (gap.height / 2.0).ceil();
+        let after = gap.width - before;
+        let after_y = gap.height - before_y;
+        let left = if cell.column > 0 { before } else { 0.0 } * self.scale;
+        let right = if cell.column as usize + colspan < grid_columns {
+            after
+        } else {
+            0.0
+        } * self.scale;
+        let top = if cell.row > 0 { before_y } else { 0.0 } * self.scale;
+        let bottom = if cell.row as usize + rowspan < grid_rows {
+            after_y
+        } else {
+            0.0
+        } * self.scale;
+        (left > 0.0 || top > 0.0 || right > 0.0 || bottom > 0.0)
+            .then_some((left, top, right, bottom))
     }
 
     fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &BezPath) {

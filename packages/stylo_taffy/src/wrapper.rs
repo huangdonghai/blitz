@@ -35,6 +35,9 @@ bitflags! {
         const IS_BUTTON_INPUT = 1 << 4;
         /// Whether the node is an inline root: a block-level box that holds a line layout.
         const IS_INLINE_ROOT = 1 << 5;
+        /// Whether the node is a cell of a `border-collapse: collapse` table. Its borders
+        /// are painted as the table's collapsed grid borders, so its own box has none.
+        const COLLAPSED_TABLE_CELL = 1 << 6;
     }
 }
 
@@ -358,6 +361,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.flags.contains(StyleFlags::COLLAPSED_TABLE_CELL) {
+            // In the collapsing border model a cell's border belongs to the grid edge it
+            // shares with its neighbours (or to the table's outer border), which the table
+            // lays out as a gutter; the cell box itself is borderless (CSS 2.1 §17.6.2).
+            let zero = taffy::LengthPercentage::length(0.0);
+            return taffy::Rect {
+                left: zero,
+                right: zero,
+                top: zero,
+                bottom: zero,
+            };
+        }
         let border_styles = self.style.get_border();
         self.rect(taffy::Rect {
             left: convert::border(

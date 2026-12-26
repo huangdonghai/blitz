@@ -6,14 +6,13 @@ use style::properties::ComputedValues;
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
-use style::properties::style_structs::Border;
-use style::servo_arc::Arc as ServoArc;
 use style::typed_om::NumericBaseType;
 use style::values::computed::calc::CalcPercentageLeaf;
 use style::values::computed::length_percentage::{
     CalcLengthPercentage, CalcNode, ComputedLeaf, Unpacked as UnpackedLengthPercentage,
 };
 use style::values::computed::table::CaptionSide;
+use stylo_taffy::WritingModeExt as _;
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -66,8 +65,10 @@ pub struct TableContext {
     /// The slice of the table's own flow contained by each multicol band.
     /// `None` until the surrounding fragmentation pass records it.
     pub fragment_slices: AtomicRefCell<Vec<TableFragmentSlice>>,
-    pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
+    /// The resolved collapsed outer border widths (CSS 2.1 §17.6.2.1), in physical
+    /// sides. Zero when `border_collapse` is `Separate`.
+    pub collapsed_border: taffy::Rect<f32>,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -250,6 +251,483 @@ fn side_width(width: app_units::Au, style: BorderStyle) -> f32 {
     }
 }
 
+/// A physical side of a table grid edge, as CSS 2.1 §17.6.2.1 names borders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapsedSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+/// The origin classes of CSS 2.1 §17.6.2.1, lowest to highest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CollapsedOrigin {
+    Table,
+    ColumnGroup,
+    Column,
+    RowGroup,
+    Row,
+    Cell,
+}
+
+/// One border competing for a collapsed grid edge.
+#[derive(Clone, Copy, Debug)]
+struct CollapsedCandidate {
+    width: f32,
+    style: BorderStyle,
+    origin: CollapsedOrigin,
+    /// Zero for the physical before side of the edge (left/top), one for after
+    /// (right/bottom).
+    order: u8,
+}
+
+impl CollapsedCandidate {
+    fn beats(self, other: Self, prefer_after: bool) -> bool {
+        if self.style == BorderStyle::Hidden {
+            return other.style != BorderStyle::Hidden;
+        }
+        if other.style == BorderStyle::Hidden {
+            return false;
+        }
+        if self.width != other.width {
+            return self.width > other.width;
+        }
+        let rank = |style| match style {
+            BorderStyle::Double => 8,
+            BorderStyle::Solid => 7,
+            BorderStyle::Dashed => 6,
+            BorderStyle::Dotted => 5,
+            BorderStyle::Ridge => 4,
+            BorderStyle::Outset => 3,
+            BorderStyle::Groove => 2,
+            BorderStyle::Inset => 1,
+            BorderStyle::None => 0,
+            BorderStyle::Hidden => u8::MAX,
+        };
+        let style = rank(self.style);
+        let other_style = rank(other.style);
+        if style != other_style {
+            return style > other_style;
+        }
+        if self.origin != other.origin {
+            return self.origin > other.origin;
+        }
+        let order = |candidate: Self| {
+            if prefer_after {
+                1 - candidate.order
+            } else {
+                candidate.order
+            }
+        };
+        order(self) < order(other)
+    }
+}
+
+/// The widths a collapsing-border table resolves for its grid edges.
+///
+/// The outer sides are physical CSS sides; the gaps are the widest internal
+/// collapsed border along each of taffy's grid axes (columns and rows), which is
+/// what the grid reserves between tracks (`gap`).
+struct CollapsedBorderWidths {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    column_gap: f32,
+    row_gap: f32,
+}
+
+fn collapsed_border_candidate(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    origin: CollapsedOrigin,
+    side: CollapsedSide,
+    order: u8,
+) -> Option<CollapsedCandidate> {
+    let styles = doc.nodes[node_id].primary_styles()?;
+    let border = styles.get_border();
+    let (width, style) = match side {
+        CollapsedSide::Top => (border.border_top_width.clone(), border.border_top_style),
+        CollapsedSide::Right => (border.border_right_width.clone(), border.border_right_style),
+        CollapsedSide::Bottom => (border.border_bottom_width.clone(), border.border_bottom_style),
+        CollapsedSide::Left => (border.border_left_width.clone(), border.border_left_style),
+    };
+    Some(CollapsedCandidate {
+        width: side_width(width.0, style),
+        style,
+        origin,
+        order,
+    })
+}
+
+/// Resolve the collapsed borders of a table by CSS 2.1 §17.6.2.1.
+///
+/// Every grid edge segment is settled among the borders of the table, the rows,
+/// row groups, columns, column groups and the two cells that meet there: `hidden`
+/// suppresses the border, wider borders win, then the border-style order, then the
+/// origin (cell over row over row group over column over column group over table),
+/// and finally the direction (the physical before side wins, or after in RTL).
+/// The layout reserves the widest segment of each outer side as the table's border
+/// and the widest internal segment of each axis as the grid's gap; the paint side
+/// resolves each segment for its own colour and width.
+#[allow(clippy::too_many_arguments)]
+fn resolve_collapsed_borders(
+    doc: &BaseDocument,
+    table_node: NodeId,
+    rows: &[TableRow],
+    columns: &[TableColumn],
+    cells: &[TableCell],
+    grid_columns: usize,
+    wm: WritingMode,
+    rtl: bool,
+) -> CollapsedBorderWidths {
+    let vertical = wm.is_vertical();
+    let vertical_rl = vertical && wm.is_vertical_rl();
+
+    let grid_rows = rows.len();
+    let mut caption_row = vec![false; grid_rows];
+    for cell in cells.iter().filter(|cell| cell.caption) {
+        if let Some(flag) = caption_row.get_mut(cell.row as usize) {
+            *flag = true;
+        }
+    }
+    let real_rows: Vec<usize> = (0..grid_rows).filter(|row| !caption_row[*row]).collect();
+
+    // Cell occupancy, including spans, so each edge segment finds the cells on
+    // both of its sides (a spanned cell contributes to every segment it covers).
+    let mut cell_grid = vec![None; grid_rows.saturating_mul(grid_columns)];
+    for cell in cells.iter().filter(|cell| !cell.caption) {
+        let span = |name| {
+            doc.nodes[cell.node_id]
+                .attr(name)
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|span| *span > 0)
+                .unwrap_or(1)
+        };
+        let row_end = (cell.row as usize + span(local_name!("rowspan"))).min(grid_rows);
+        let column_end = (cell.column as usize + span(local_name!("colspan"))).min(grid_columns);
+        for row in cell.row as usize..row_end {
+            for column in cell.column as usize..column_end {
+                cell_grid[row * grid_columns + column] = Some(cell.node_id);
+            }
+        }
+    }
+
+    let push = |candidates: &mut Vec<CollapsedCandidate>,
+                node_id: NodeId,
+                origin: CollapsedOrigin,
+                side: CollapsedSide,
+                order: u8| {
+        if let Some(candidate) = collapsed_border_candidate(doc, node_id, origin, side, order) {
+            candidates.push(candidate);
+        }
+    };
+    let resolve = |candidates: &[CollapsedCandidate], prefer_after: bool| -> f32 {
+        if candidates
+            .iter()
+            .any(|candidate| candidate.style == BorderStyle::Hidden)
+        {
+            return 0.0;
+        }
+        let mut winner: Option<CollapsedCandidate> = None;
+        for candidate in candidates.iter().copied() {
+            if winner.is_none_or(|current| candidate.beats(current, prefer_after)) {
+                winner = Some(candidate);
+            }
+        }
+        match winner {
+            Some(candidate)
+                if candidate.width > 0.0 && candidate.style != BorderStyle::None =>
+            {
+                candidate.width
+            }
+            _ => 0.0,
+        }
+    };
+
+    // Physical sides of a boundary along taffy's row axis and along its column
+    // axis. A horizontal table stacks rows down the page (their boundaries are
+    // horizontal edges to the bottom/top); a vertical table stacks them along
+    // physical x, so the same boundaries are physical left/right edges.
+    let row_sides = if !vertical {
+        (CollapsedSide::Bottom, CollapsedSide::Top)
+    } else if vertical_rl {
+        (CollapsedSide::Left, CollapsedSide::Right)
+    } else {
+        (CollapsedSide::Right, CollapsedSide::Left)
+    };
+    let row_outer_start_side = if !vertical {
+        CollapsedSide::Top
+    } else if vertical_rl {
+        CollapsedSide::Right
+    } else {
+        CollapsedSide::Left
+    };
+    let row_outer_end_side = if !vertical {
+        CollapsedSide::Bottom
+    } else if vertical_rl {
+        CollapsedSide::Left
+    } else {
+        CollapsedSide::Right
+    };
+    let column_sides = if vertical {
+        (CollapsedSide::Bottom, CollapsedSide::Top)
+    } else {
+        (CollapsedSide::Right, CollapsedSide::Left)
+    };
+    let column_outer_start_side = if vertical {
+        CollapsedSide::Top
+    } else {
+        CollapsedSide::Left
+    };
+    let column_outer_end_side = if vertical {
+        CollapsedSide::Bottom
+    } else {
+        CollapsedSide::Right
+    };
+
+    // The collapsed width of the boundary before `real_rows[boundary]` (or after
+    // the last row when `boundary == real_rows.len()`), on one column segment.
+    let row_boundary_width = |boundary: usize, column: usize, outer: Option<CollapsedSide>| -> f32 {
+        let before_row = boundary
+            .checked_sub(1)
+            .and_then(|index| real_rows.get(index).copied());
+        let after_row = real_rows.get(boundary).copied();
+        // An edge inside one row-spanning cell is not a cell edge: no collapsed border
+        // lies there.
+        if let (Some(before), Some(after)) = (before_row, after_row) {
+            let before_cell = cell_grid.get(before * grid_columns + column).copied().flatten();
+            let after_cell = cell_grid.get(after * grid_columns + column).copied().flatten();
+            if before_cell.is_some() && before_cell == after_cell {
+                return 0.0;
+            }
+        }
+        let mut candidates: Vec<CollapsedCandidate> = Vec::new();
+        if let Some(row_index) = before_row {
+            let row = &rows[row_index];
+            push(&mut candidates, row.node_id, CollapsedOrigin::Row, row_sides.0, 0);
+            if let Some(group) = row.group {
+                push(&mut candidates, group, CollapsedOrigin::RowGroup, row_sides.0, 0);
+            }
+            if let Some(cell) = cell_grid
+                .get(row_index * grid_columns + column)
+                .copied()
+                .flatten()
+            {
+                push(&mut candidates, cell, CollapsedOrigin::Cell, row_sides.0, 0);
+            }
+        }
+        if let Some(row_index) = after_row {
+            let row = &rows[row_index];
+            push(&mut candidates, row.node_id, CollapsedOrigin::Row, row_sides.1, 1);
+            if let Some(group) = row.group {
+                push(&mut candidates, group, CollapsedOrigin::RowGroup, row_sides.1, 1);
+            }
+            if let Some(cell) = cell_grid
+                .get(row_index * grid_columns + column)
+                .copied()
+                .flatten()
+            {
+                push(&mut candidates, cell, CollapsedOrigin::Cell, row_sides.1, 1);
+            }
+        }
+        let edge_side = outer.unwrap_or_else(|| {
+            if after_row.is_some() {
+                row_sides.1
+            } else {
+                row_sides.0
+            }
+        });
+        if let Some(edge_side) = outer {
+            if let Some(column_node) = columns.get(column) {
+                push(
+                    &mut candidates,
+                    column_node.node_id,
+                    CollapsedOrigin::Column,
+                    edge_side,
+                    2,
+                );
+                if let Some(group) = column_node.group {
+                    push(
+                        &mut candidates,
+                        group,
+                        CollapsedOrigin::ColumnGroup,
+                        edge_side,
+                        2,
+                    );
+                }
+            }
+            push(&mut candidates, table_node, CollapsedOrigin::Table, edge_side, 2);
+        }
+        let prefer_after = matches!(edge_side, CollapsedSide::Left | CollapsedSide::Right) && rtl;
+        resolve(&candidates, prefer_after)
+    };
+
+    // The same for a boundary along taffy's column axis, on one row segment.
+    let column_boundary_width =
+        |boundary: usize, row_index: usize, outer: Option<CollapsedSide>| -> f32 {
+            let before_column = boundary.checked_sub(1);
+            let after_column = (boundary < grid_columns).then_some(boundary);
+            // An edge inside one column-spanning cell carries no collapsed border.
+            if let (Some(before), Some(after)) = (before_column, after_column) {
+                let before_cell = cell_grid.get(row_index * grid_columns + before).copied().flatten();
+                let after_cell = cell_grid.get(row_index * grid_columns + after).copied().flatten();
+                if before_cell.is_some() && before_cell == after_cell {
+                    return 0.0;
+                }
+            }
+            let mut candidates: Vec<CollapsedCandidate> = Vec::new();
+            if let Some(column_index) = before_column {
+                if let Some(column_node) = columns.get(column_index) {
+                    push(
+                        &mut candidates,
+                        column_node.node_id,
+                        CollapsedOrigin::Column,
+                        column_sides.0,
+                        0,
+                    );
+                    if let Some(group) = column_node.group {
+                        push(
+                            &mut candidates,
+                            group,
+                            CollapsedOrigin::ColumnGroup,
+                            column_sides.0,
+                            0,
+                        );
+                    }
+                }
+                if let Some(cell) = cell_grid
+                    .get(row_index * grid_columns + column_index)
+                    .copied()
+                    .flatten()
+                {
+                    push(&mut candidates, cell, CollapsedOrigin::Cell, column_sides.0, 0);
+                }
+            }
+            if let Some(column_index) = after_column {
+                if let Some(column_node) = columns.get(column_index) {
+                    push(
+                        &mut candidates,
+                        column_node.node_id,
+                        CollapsedOrigin::Column,
+                        column_sides.1,
+                        1,
+                    );
+                    if let Some(group) = column_node.group {
+                        push(
+                            &mut candidates,
+                            group,
+                            CollapsedOrigin::ColumnGroup,
+                            column_sides.1,
+                            1,
+                        );
+                    }
+                }
+                if let Some(cell) = cell_grid
+                    .get(row_index * grid_columns + column_index)
+                    .copied()
+                    .flatten()
+                {
+                    push(&mut candidates, cell, CollapsedOrigin::Cell, column_sides.1, 1);
+                }
+            }
+            let edge_side = outer.unwrap_or_else(|| {
+                if after_column.is_some() {
+                    column_sides.1
+                } else {
+                    column_sides.0
+                }
+            });
+            if let Some(edge_side) = outer {
+                if let Some(row) = rows.get(row_index) {
+                    push(&mut candidates, row.node_id, CollapsedOrigin::Row, edge_side, 2);
+                    if let Some(group) = row.group {
+                        push(&mut candidates, group, CollapsedOrigin::RowGroup, edge_side, 2);
+                    }
+                }
+                push(&mut candidates, table_node, CollapsedOrigin::Table, edge_side, 2);
+            }
+            let prefer_after = matches!(edge_side, CollapsedSide::Left | CollapsedSide::Right) && rtl;
+            resolve(&candidates, prefer_after)
+        };
+
+    let real_count = real_rows.len();
+    let row_segments: Vec<usize> = if real_count == 0 {
+        vec![0]
+    } else {
+        real_rows.clone()
+    };
+    let column_segments = grid_columns.max(1);
+
+    // Taffy reserves one gap for every internal grid line on an axis, so the gutter can
+    // only carry an internal border when every internal line on that axis has the same
+    // width; a mixed set falls back to no gutter (the borders still paint, centered on the
+    // shared grid line) rather than spacing lines that have no border at all.
+    let uniform_gap = |widths: &[f32]| -> f32 {
+        let Some(first) = widths.first().copied() else {
+            return 0.0;
+        };
+        if widths.iter().all(|width| *width == first) {
+            first
+        } else {
+            0.0
+        }
+    };
+
+    let mut outer_row_start = 0.0f32;
+    let mut outer_row_end = 0.0f32;
+    let mut row_boundaries = vec![0.0f32; real_count.saturating_sub(1)];
+    for column in 0..column_segments {
+        outer_row_start =
+            outer_row_start.max(row_boundary_width(0, column, Some(row_outer_start_side)));
+        outer_row_end =
+            outer_row_end.max(row_boundary_width(real_count, column, Some(row_outer_end_side)));
+        for boundary in 1..real_count {
+            let width = row_boundary_width(boundary, column, None);
+            row_boundaries[boundary - 1] = row_boundaries[boundary - 1].max(width);
+        }
+    }
+    let row_gap = uniform_gap(&row_boundaries);
+
+    let mut outer_column_start = 0.0f32;
+    let mut outer_column_end = 0.0f32;
+    let mut column_boundaries = vec![0.0f32; grid_columns.saturating_sub(1)];
+    for row_index in &row_segments {
+        outer_column_start = outer_column_start.max(column_boundary_width(
+            0,
+            *row_index,
+            Some(column_outer_start_side),
+        ));
+        outer_column_end = outer_column_end.max(column_boundary_width(
+            grid_columns,
+            *row_index,
+            Some(column_outer_end_side),
+        ));
+        for boundary in 1..grid_columns {
+            let width = column_boundary_width(boundary, *row_index, None);
+            column_boundaries[boundary - 1] = column_boundaries[boundary - 1].max(width);
+        }
+    }
+    let column_gap = uniform_gap(&column_boundaries);
+
+    let (left, right, top, bottom) = if !vertical {
+        (outer_column_start, outer_column_end, outer_row_start, outer_row_end)
+    } else if vertical_rl {
+        (outer_row_end, outer_row_start, outer_column_start, outer_column_end)
+    } else {
+        (outer_row_start, outer_row_end, outer_column_start, outer_column_end)
+    };
+    CollapsedBorderWidths {
+        left,
+        right,
+        top,
+        bottom,
+        column_gap,
+        row_gap,
+    }
+}
+
 /// Build a `calc(<percent> + <length>)` track sizing function. The calc value is
 /// boxed and stored in `calc_values` so that the raw pointer Taffy holds stays valid.
 fn percent_plus_length(
@@ -320,6 +798,7 @@ pub(crate) fn build_table_context(
 
     let border_collapse = stylo_styles.clone_border_collapse();
     let border_spacing = stylo_styles.clone_border_spacing().0;
+    let rtl = stylo_styles.clone_direction() == style::computed_values::direction::T::Rtl;
 
     drop(stylo_styles);
 
@@ -336,7 +815,6 @@ pub(crate) fn build_table_context(
             }
         }
     }
-    let mut first_cell_border: Option<ServoArc<Border>> = None;
     // Percentage widths set on first-row cells: (column index, percentage, padding + border)
     let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
@@ -423,7 +901,6 @@ pub(crate) fn build_table_context(
                 &mut oof_children,
                 &mut rows,
                 &mut column_sizes,
-                &mut first_cell_border,
                 &mut percent_columns,
             );
         }
@@ -683,6 +1160,18 @@ pub(crate) fn build_table_context(
         })
         .collect();
 
+    let collapsed = (border_collapse == BorderCollapse::Collapse).then(|| {
+        resolve_collapsed_borders(
+            doc,
+            table_root_node_id,
+            &rows,
+            &columns,
+            &cells,
+            num_columns as usize,
+            wm,
+            rtl,
+        )
+    });
     style.gap = match border_collapse {
         BorderCollapse::Separate => {
             // In the separated borders model, `border-spacing` also applies between
@@ -708,32 +1197,36 @@ pub(crate) fn build_table_context(
                 height: style_helpers::length(spacing_y),
             }
         }
-        BorderCollapse::Collapse => first_cell_border
-            .as_ref()
-            .map(|border| {
-                let x = side_width(border.border_left_width.0, border.border_left_style).max(
-                    side_width(border.border_right_width.0, border.border_right_style),
-                );
-                let y = side_width(border.border_top_width.0, border.border_top_style).max(
-                    side_width(border.border_bottom_width.0, border.border_bottom_style),
-                );
-                taffy::Size {
-                    width: style_helpers::length(x),
-                    height: style_helpers::length(y),
-                }
-            })
-            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
+        BorderCollapse::Collapse => {
+            let collapsed = collapsed.as_ref().expect("collapsed borders are resolved");
+            // In the collapsed borders model the borders are the gutters between the
+            // tracks: the grid's `gap` is the widest internal collapsed border on each
+            // axis. The outer borders are the table's `border` (set below).
+            taffy::Size {
+                width: style_helpers::length(collapsed.column_gap),
+                height: style_helpers::length(collapsed.row_gap),
+            }
+        }
     };
     if repeat_extra_height > 0.0 {
         let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
         style.padding.bottom = style_helpers::length(padding.bottom + repeat_extra_height);
     }
-    if border_collapse == BorderCollapse::Collapse {
+    if let Some(collapsed) = collapsed.as_ref() {
+        // The grid's outer borders reserve their resolved collapsed width on each
+        // side (in taffy's axes, like every other style field of a vertical table).
+        let physical = taffy::Rect {
+            left: collapsed.left,
+            right: collapsed.right,
+            top: collapsed.top,
+            bottom: collapsed.bottom,
+        };
+        let border = wm.logical_rect(physical);
         style.border = taffy::Rect {
-            left: style.gap.width,
-            right: style.gap.width,
-            top: style.gap.height,
-            bottom: style.gap.height,
+            left: style_helpers::length(border.left),
+            right: style_helpers::length(border.right),
+            top: style_helpers::length(border.top),
+            bottom: style_helpers::length(border.bottom),
         };
     }
 
@@ -762,7 +1255,15 @@ pub(crate) fn build_table_context(
             pagination_plan: AtomicRefCell::new(None),
             fragment_slices: AtomicRefCell::new(Vec::new()),
             border_collapse,
-            border_style: first_cell_border,
+            collapsed_border: collapsed
+                .as_ref()
+                .map(|borders| taffy::Rect {
+                    left: borders.left,
+                    right: borders.right,
+                    top: borders.top,
+                    bottom: borders.bottom,
+                })
+                .unwrap_or(taffy::Rect::ZERO),
             calc_values,
         },
         layout_children,
@@ -858,7 +1359,6 @@ fn collect_table_cells(
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
-    first_cell_border: &mut Option<ServoArc<Border>>,
     percent_columns: &mut Vec<(u16, f32, f32)>,
 ) {
     let node = &mut doc.nodes[node_id];
@@ -930,7 +1430,6 @@ fn collect_table_cells(
                     oof_children,
                     rows,
                     columns,
-                    first_cell_border,
                     percent_columns,
                 );
                 doc.nodes[node_id].children = children;
@@ -957,7 +1456,6 @@ fn collect_table_cells(
                     oof_children,
                     rows,
                     columns,
-                    first_cell_border,
                     percent_columns,
                 );
             }
@@ -1005,7 +1503,6 @@ fn collect_table_cells(
                     oof_children,
                     rows,
                     columns,
-                    first_cell_border,
                     percent_columns,
                 );
             }
@@ -1030,10 +1527,6 @@ fn collect_table_cells(
             // the cells (see the table's `gap`) rather than as part of the cells
             if border_collapse == BorderCollapse::Collapse {
                 style.border = taffy::Rect::ZERO.map(style_helpers::length);
-            }
-
-            if first_cell_border.is_none() {
-                *first_cell_border = Some(stylo_style.clone_border());
             }
 
             // In the fixed table layout algorithm the widths of columns are not
@@ -1319,7 +1812,16 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
         let node_id = crate::taffy_node_id(cell.node_id);
-        self.doc.compute_child_layout(node_id, inputs)
+        if self.ctx.border_collapse != BorderCollapse::Collapse {
+            return self.doc.compute_child_layout(node_id, inputs);
+        }
+        // A collapsing-border cell lays out without its own borders: they are the table's
+        // collapsed grid borders, which the table reserves as its border and gap
+        // (CSS 2.1 §17.6.2). Mark the cell for the duration of its own layout pass.
+        let previous = self.doc.collapsed_cell.replace(node_id);
+        let output = self.doc.compute_child_layout(node_id, inputs);
+        self.doc.collapsed_cell = previous;
+        output
     }
 }
 
