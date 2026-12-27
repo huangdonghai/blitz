@@ -1423,9 +1423,7 @@ impl BaseDocument {
                 };
                 self.apply_iframe_html(node_id, res.request_id, res.resolved_url, &html);
             }
-            Resource::Font(bytes, overrides, face_index) => {
-                let font = Blob::new(Arc::new(bytes));
-
+            Resource::Font(font, overrides, face_index) => {
                 // Build a `FontInfoOverride` from the `@font-face` descriptors
                 // captured during stylesheet parsing. Without this, parley
                 // reads the family name from the TTF's own metadata, which
@@ -4938,7 +4936,9 @@ mod font_face_override_tests {
             node_id: None,
             resolved_url: Some(String::from("test://aliased-family")),
             result: Ok(Resource::Font(
-                blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
+                Blob::new(Arc::new(blitz_traits::net::Bytes::from_static(
+                    crate::BULLET_FONT,
+                ))),
                 FontFaceOverrides {
                     family_name: Some(String::from(ALIAS)),
                     weight: Some(800.0),
@@ -4982,7 +4982,9 @@ mod font_face_override_tests {
                 node_id: None,
                 resolved_url: Some(String::from("test://indexed-family")),
                 result: Ok(Resource::Font(
-                    blitz_traits::net::Bytes::from_static(crate::BULLET_FONT),
+                    Blob::new(Arc::new(blitz_traits::net::Bytes::from_static(
+                        crate::BULLET_FONT,
+                    ))),
                     FontFaceOverrides {
                         family_name: Some(String::from(ALIAS)),
                         weight: Some(400.0),
@@ -5017,5 +5019,45 @@ mod font_face_override_tests {
             .expect("registered family should exist");
         assert_eq!(family.fonts().len(), 1, "only the named face is registered");
         assert_eq!(family.fonts()[0].index(), 0);
+    }
+
+    #[test]
+    fn a_font_resource_keeps_its_shared_blob() {
+        const ALIAS: &str = "SharedBlobFamily";
+        let blob = Blob::new(Arc::new(blitz_traits::net::Bytes::from_static(
+            crate::BULLET_FONT,
+        )));
+        let blob_id = blob.id();
+        let response = ResourceLoadResponse {
+            request_id: 0,
+            node_id: None,
+            resolved_url: Some(String::from("test://shared-blob")),
+            result: Ok(Resource::Font(
+                blob.clone(),
+                FontFaceOverrides {
+                    family_name: Some(String::from(ALIAS)),
+                    ..Default::default()
+                },
+                None,
+            )),
+        };
+
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        document.load_resource(response);
+        let mut ctx = document.font_ctx.lock().unwrap();
+        let family_id = ctx
+            .collection
+            .family_id(ALIAS)
+            .expect("shared font should be registered under the alias");
+        let family = ctx
+            .collection
+            .family(family_id)
+            .expect("registered family should exist");
+        match family.fonts()[0].source().kind() {
+            parley::fontique::SourceKind::Memory(registered) => {
+                assert_eq!(registered.id(), blob_id, "font bytes must be shared, not copied");
+            }
+            source => panic!("expected a memory font source, got {source:?}"),
+        }
     }
 }

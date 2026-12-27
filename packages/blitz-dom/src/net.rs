@@ -21,6 +21,7 @@ use style::{
 
 use blitz_traits::net::{AbortSignal, Bytes, NetHandler, NetProvider, Request};
 use blitz_traits::shell::ShellProvider;
+use linebender_resource_handle::Blob;
 
 use url::Url;
 
@@ -68,10 +69,10 @@ pub enum Resource {
     Css(DocumentStyleSheet),
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
-    /// Font bytes, the `@font-face` descriptors, and the face index when the
-    /// source names one face of a collection (a `local()` reference); `None`
-    /// registers every face in an ordinary font file.
-    Font(Bytes, FontFaceOverrides, Option<u32>),
+    /// Shared font data, the `@font-face` descriptors, and the face index when
+    /// the source names one face of a collection (a `local()` reference);
+    /// `None` registers every face in an ordinary font file.
+    Font(Blob<u8>, FontFaceOverrides, Option<u32>),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
     None,
@@ -383,7 +384,7 @@ impl FontFaceHandler {
         }
 
         Ok(Resource::Font(
-            bytes,
+            Blob::new(Arc::new(bytes)),
             std::mem::take(&mut self.overrides),
             None,
         ))
@@ -485,7 +486,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
             if let Some(font_ctx) = font_ctx
                 && overrides.family_name.is_some()
             {
-                let mut bytes = None;
+                let mut font_blob = None;
                 let mut face_index = None;
                 {
                     let mut ctx = font_ctx.lock().unwrap();
@@ -518,7 +519,9 @@ pub(crate) fn fetch_font_face_rules<'a>(
                             .or_else(|| family.fonts().first());
                         let Some(info) = info else { continue };
                         if let Some(blob) = info.load(Some(&mut ctx.source_cache)) {
-                            bytes = Some(blob.as_ref().to_vec());
+                            // Share the installed font's blob instead of
+                            // copying its bytes into a new allocation.
+                            font_blob = Some(blob);
                             // The file may be a collection; remember which
                             // face `local()` named so registration does not
                             // fall back to the first one.
@@ -527,7 +530,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         }
                     }
                 }
-                if let Some(bytes) = bytes {
+                if let Some(blob) = font_blob {
                     // Hand it to the document exactly like a downloaded font:
                     // that path also registers the font in every per-thread font
                     // context (layout runs in parallel) and invalidates the
@@ -536,11 +539,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
                         request_id: 0,
                         node_id,
                         resolved_url: None,
-                        result: Ok(Resource::Font(
-                            Bytes::from(bytes),
-                            overrides,
-                            face_index,
-                        )),
+                        result: Ok(Resource::Font(blob, overrides, face_index)),
                     }));
                     return;
                 }
