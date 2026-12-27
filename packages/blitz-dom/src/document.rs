@@ -256,7 +256,7 @@ pub struct BaseDocument {
     pub(crate) active_page: Option<usize>,
     /// Painted-order selection segments, rebuilt when layout changes.
     pub(crate) selection_segments:
-        RefCell<Option<(u64, Rc<Vec<crate::selection_order::Segment>>)>>,
+        RefCell<Option<(u64, Arc<Vec<crate::selection_order::Segment>>)>>,
     /// Whether the last layout produced any margin-note groups.
     pub(crate) has_margin_notes: bool,
     /// Inline roots that own at least one margin-note group.

@@ -1,7 +1,7 @@
 use crate::{BaseDocument, Document, DocumentConfig, DocumentMutator, PlainDocument};
 use blitz_traits::node_id::NodeId;
 
-pub trait HtmlParserProvider {
+pub trait HtmlParserProvider: Send + Sync {
     fn parse_inner_html<'m, 'doc>(
         &self,
         mutr: &'m mut DocumentMutator<'doc>,

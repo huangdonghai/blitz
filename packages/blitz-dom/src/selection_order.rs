@@ -20,7 +20,7 @@ use parley::InlineBoxKind;
 use parley::PositionedLayoutItem;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Segment {
@@ -322,14 +322,14 @@ fn margin_key(
 }
 
 /// Build or reuse the painted-order segments for the current layout.
-fn segments(doc: &BaseDocument) -> Rc<Vec<Segment>> {
+fn segments(doc: &BaseDocument) -> Arc<Vec<Segment>> {
     if let Some((epoch, segments)) = doc.selection_segments.borrow().as_ref()
         && *epoch == doc.selection_order_epoch
     {
-        return Rc::clone(segments);
+        return Arc::clone(segments);
     }
-    let segments = Rc::new(build_segments(doc));
-    *doc.selection_segments.borrow_mut() = Some((doc.selection_order_epoch, Rc::clone(&segments)));
+    let segments = Arc::new(build_segments(doc));
+    *doc.selection_segments.borrow_mut() = Some((doc.selection_order_epoch, Arc::clone(&segments)));
     segments
 }
 
