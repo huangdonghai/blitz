@@ -1097,74 +1097,85 @@ fn page_box(doc: &BaseDocument) -> PageBox {
                     ordered.push((spec, entry));
                 }
                 ordered.sort_by_key(|(spec, _)| *spec);
-                for (_, entry) in ordered {
-                    let rule = entry.rule.read_with(&guard);
-                    for declaration in rule.block.read_with(&guard).declarations() {
-                        match declaration {
-                            PropertyDeclaration::Size(size) => {
-                                apply_size(size, &mut sheet.size, doc)
+                // Page declarations follow the cascade: normal first, then
+                // `!important`, each in specificity and source order so a later
+                // rule at the same specificity wins.
+                for important in [false, true] {
+                    for (_, entry) in &ordered {
+                        let rule = entry.rule.read_with(&guard);
+                        for (declaration, importance) in
+                            rule.block.read_with(&guard).declaration_importance_iter()
+                        {
+                            if importance.important() != important {
+                                continue;
                             }
-                            // A shorthand reaches a declaration block as its four longhands.
-                            PropertyDeclaration::MarginTop(value) => {
-                                sheet.margin.top = margin_px(value, sheet.size.height);
+                            match declaration {
+                                PropertyDeclaration::Size(size) => {
+                                    apply_size(size, &mut sheet.size, doc)
+                                }
+                                // A shorthand reaches a declaration block as its four longhands.
+                                PropertyDeclaration::MarginTop(value) => {
+                                    sheet.margin.top = margin_px(value, sheet.size.height);
+                                }
+                                PropertyDeclaration::MarginRight(value) => {
+                                    sheet.margin.right = margin_px(value, sheet.size.width);
+                                }
+                                PropertyDeclaration::MarginBottom(value) => {
+                                    sheet.margin.bottom = margin_px(value, sheet.size.height);
+                                }
+                                PropertyDeclaration::MarginLeft(value) => {
+                                    sheet.margin.left = margin_px(value, sheet.size.width);
+                                }
+                                // `width` and `height` in a page rule size the page *area* — the
+                                // box the content is laid out in — so the paper grows to fit them
+                                // and their margins (`page-size-013-print`, whose `size: 500px;
+                                // width: 200px; height: 300px; margin: 50px` prints on paper 300px
+                                // by 400px).
+                                PropertyDeclaration::Width(value) => {
+                                    area.width =
+                                        page_edge(value, sheet.size.width).unwrap_or(area.width);
+                                }
+                                PropertyDeclaration::Height(value) => {
+                                    area.height =
+                                        page_edge(value, sheet.size.height).unwrap_or(area.height);
+                                }
+                                // A CSS-wide keyword reaches an expanded declaration block one per
+                                // longhand. `inherit` asks for the root element's margin, `initial`
+                                // and `unset` for nothing, which is what a margin starts at; a
+                                // reverted page rule is not read here, and leaves the margin as
+                                // the rules before it made it.
+                                PropertyDeclaration::CSSWideKeyword(keyword) => {
+                                    use style::properties::{
+                                        CSSWideKeyword as Keyword, LonghandId,
+                                        PropertyDeclarationId,
+                                    };
+                                    let PropertyDeclarationId::Longhand(id) = declaration.id()
+                                    else {
+                                        continue;
+                                    };
+                                    let (target, inherited): (&mut f32, f32) = match id {
+                                        LonghandId::MarginTop => {
+                                            (&mut sheet.margin.top, inherited_margin.top)
+                                        }
+                                        LonghandId::MarginRight => {
+                                            (&mut sheet.margin.right, inherited_margin.right)
+                                        }
+                                        LonghandId::MarginBottom => {
+                                            (&mut sheet.margin.bottom, inherited_margin.bottom)
+                                        }
+                                        LonghandId::MarginLeft => {
+                                            (&mut sheet.margin.left, inherited_margin.left)
+                                        }
+                                        _ => continue,
+                                    };
+                                    *target = match keyword.keyword {
+                                        Keyword::Inherit => inherited,
+                                        Keyword::Initial | Keyword::Unset => 0.0,
+                                        _ => continue,
+                                    };
+                                }
+                                _ => {}
                             }
-                            PropertyDeclaration::MarginRight(value) => {
-                                sheet.margin.right = margin_px(value, sheet.size.width);
-                            }
-                            PropertyDeclaration::MarginBottom(value) => {
-                                sheet.margin.bottom = margin_px(value, sheet.size.height);
-                            }
-                            PropertyDeclaration::MarginLeft(value) => {
-                                sheet.margin.left = margin_px(value, sheet.size.width);
-                            }
-                            // `width` and `height` in a page rule size the page *area* — the
-                            // box the content is laid out in — so the paper grows to fit them
-                            // and their margins (`page-size-013-print`, whose `size: 500px;
-                            // width: 200px; height: 300px; margin: 50px` prints on paper 300px
-                            // by 400px).
-                            PropertyDeclaration::Width(value) => {
-                                area.width =
-                                    page_edge(value, sheet.size.width).unwrap_or(area.width);
-                            }
-                            PropertyDeclaration::Height(value) => {
-                                area.height =
-                                    page_edge(value, sheet.size.height).unwrap_or(area.height);
-                            }
-                            // A CSS-wide keyword reaches an expanded declaration block one per
-                            // longhand. `inherit` asks for the root element's margin, `initial`
-                            // and `unset` for nothing, which is what a margin starts at; a
-                            // reverted page rule is not read here, and leaves the margin as
-                            // the rules before it made it.
-                            PropertyDeclaration::CSSWideKeyword(keyword) => {
-                                use style::properties::{
-                                    CSSWideKeyword as Keyword, LonghandId, PropertyDeclarationId,
-                                };
-                                let PropertyDeclarationId::Longhand(id) = declaration.id()
-                                else {
-                                    continue;
-                                };
-                                let (target, inherited): (&mut f32, f32) = match id {
-                                    LonghandId::MarginTop => {
-                                        (&mut sheet.margin.top, inherited_margin.top)
-                                    }
-                                    LonghandId::MarginRight => {
-                                        (&mut sheet.margin.right, inherited_margin.right)
-                                    }
-                                    LonghandId::MarginBottom => {
-                                        (&mut sheet.margin.bottom, inherited_margin.bottom)
-                                    }
-                                    LonghandId::MarginLeft => {
-                                        (&mut sheet.margin.left, inherited_margin.left)
-                                    }
-                                    _ => continue,
-                                };
-                                *target = match keyword.keyword {
-                                    Keyword::Inherit => inherited,
-                                    Keyword::Initial | Keyword::Unset => 0.0,
-                                    _ => continue,
-                                };
-                            }
-                            _ => {}
                         }
                     }
                 }
