@@ -828,7 +828,19 @@ fn push_atomic_lines(
     }
 }
 
-pub(crate) fn atomic_inline_roots(doc: &BaseDocument) -> HashSet<NodeId> {
+pub(crate) fn atomic_inline_roots(doc: &BaseDocument) -> Arc<HashSet<NodeId>> {
+    if let Some((epoch, roots)) = doc.selection_atomic_roots.borrow().as_ref()
+        && *epoch == doc.selection_order_epoch
+    {
+        return Arc::clone(roots);
+    }
+    let roots = Arc::new(build_atomic_inline_roots(doc));
+    *doc.selection_atomic_roots.borrow_mut() =
+        Some((doc.selection_order_epoch, Arc::clone(&roots)));
+    roots
+}
+
+fn build_atomic_inline_roots(doc: &BaseDocument) -> HashSet<NodeId> {
     let mut roots = HashSet::new();
     for (_, node) in doc.tree().iter() {
         let Some(layout) = node
@@ -900,22 +912,11 @@ fn margin_physical(
     }
 }
 
-/// Locate an endpoint in the visual segments. At a line boundary the caret
-/// belongs to the following segment, so a run of text after a note starts at
-/// the same byte offset as the note's end without ambiguity.
-fn locate(segments: &[Segment], node_id: NodeId, offset: usize) -> Option<(usize, usize)> {
-    let mut candidates = Vec::new();
-    for (index, segment) in segments.iter().enumerate() {
-        if segment.node_id == node_id
-            && segment.range.start <= offset
-            && offset <= segment.range.end
-        {
-            candidates.push(index);
-        }
-    }
-    if candidates.is_empty() {
-        return None;
-    }
+fn choose_candidate(
+    segments: &[Segment],
+    candidates: &[usize],
+    offset: usize,
+) -> Option<(usize, usize)> {
     let chosen = candidates
         .iter()
         .copied()
@@ -935,11 +936,42 @@ fn locate(segments: &[Segment], node_id: NodeId, offset: usize) -> Option<(usize
                 range.end == offset
             })
         })
-        .unwrap_or(candidates[0]);
+        .unwrap_or(*candidates.first()?);
     Some((
         chosen,
         offset.clamp(segments[chosen].range.start, segments[chosen].range.end),
     ))
+}
+
+/// Locate both endpoints in one pass over the visual segments. At a line
+/// boundary the caret belongs to the following segment, so a run of text after
+/// a note starts at the same byte offset as the note's end without ambiguity.
+fn locate_pair(
+    segments: &[Segment],
+    anchor_node: NodeId,
+    anchor_offset: usize,
+    focus_node: NodeId,
+    focus_offset: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let mut anchor_candidates = Vec::new();
+    let mut focus_candidates = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if segment.node_id == anchor_node
+            && segment.range.start <= anchor_offset
+            && anchor_offset <= segment.range.end
+        {
+            anchor_candidates.push(index);
+        }
+        if segment.node_id == focus_node
+            && segment.range.start <= focus_offset
+            && focus_offset <= segment.range.end
+        {
+            focus_candidates.push(index);
+        }
+    }
+    let anchor = choose_candidate(segments, &anchor_candidates, anchor_offset)?;
+    let focus = choose_candidate(segments, &focus_candidates, focus_offset)?;
+    Some((anchor, focus))
 }
 
 /// Selection ranges in painted order, or `None` when an endpoint is not in a
@@ -955,8 +987,13 @@ pub(crate) fn selection_ranges(
     if segments.is_empty() {
         return None;
     }
-    let (anchor_index, anchor_offset) = locate(&segments, anchor_node, anchor_offset)?;
-    let (focus_index, focus_offset) = locate(&segments, focus_node, focus_offset)?;
+    let ((anchor_index, anchor_offset), (focus_index, focus_offset)) = locate_pair(
+        &segments,
+        anchor_node,
+        anchor_offset,
+        focus_node,
+        focus_offset,
+    )?;
 
     let (first_index, mut first_offset, last_index, mut last_offset) =
         if (anchor_index, anchor_offset) <= (focus_index, focus_offset) {

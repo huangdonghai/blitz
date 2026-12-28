@@ -113,6 +113,31 @@ pub fn selection_geometry_for_ranges(
     )
 }
 
+/// Like [`selection_geometry_for_ranges`], but only paints `page`.
+#[allow(clippy::too_many_arguments)]
+pub fn selection_geometry_for_ranges_on_page(
+    doc: &mut BaseDocument,
+    ranges: &[(NodeId, usize, usize)],
+    page: usize,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+) -> SelectionGeometry {
+    paint_region(
+        &mut NullScenePainter,
+        doc,
+        Some(ranges),
+        scale,
+        width,
+        height,
+        (x_offset.into(), y_offset.into()),
+        Some(page),
+        true,
+    )
+}
+
 /// Paint just one sheet, with its paper origin at the surface origin.
 pub fn paint_page(
     scene: &mut impl PaintScene,

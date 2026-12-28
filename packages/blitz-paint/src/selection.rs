@@ -72,13 +72,14 @@ impl SelectionPaint {
         viewport: Rect,
         capture: bool,
     ) -> Self {
+        let count = ranges.len();
         let mut by_node = HashMap::<_, Vec<_>>::new();
-        for &(node, start, end) in ranges {
+        for (index, &(node, start, end)) in ranges.iter().enumerate() {
             by_node.entry(node).or_default().push(SelectionRange {
                 start,
                 end,
-                first: false,
-                last: false,
+                first: capture && index == 0,
+                last: capture && index + 1 == count,
             });
         }
         Self {

@@ -257,6 +257,10 @@ pub struct BaseDocument {
     /// Painted-order selection segments, rebuilt when layout changes.
     pub(crate) selection_segments:
         RefCell<Option<(u64, Arc<Vec<crate::selection_order::Segment>>)>>,
+    /// Atomic inline roots that selection spacing treats as notes, rebuilt
+    /// with the selection order.
+    pub(crate) selection_atomic_roots:
+        RefCell<Option<(u64, Arc<HashSet<NodeId>>)>>,
     /// Whether the last layout produced any margin-note groups.
     pub(crate) has_margin_notes: bool,
     /// Inline roots that own at least one margin-note group.
@@ -523,6 +527,7 @@ impl BaseDocument {
             physicalised_tables: std::collections::HashSet::new(),
             active_page: None,
             selection_segments: RefCell::new(None),
+            selection_atomic_roots: RefCell::new(None),
             selection_order_epoch: 1,
             inline_fragment_cache: RefCell::new(std::collections::HashMap::new()),
             has_margin_notes: false,
@@ -3460,33 +3465,42 @@ impl BaseDocument {
     /// Get the selected text content, supporting selection across multiple inline roots.
     pub fn get_selected_text(&self) -> Option<String> {
         let ranges = self.get_text_selection_ranges();
+        self.selected_text_for_ranges(&ranges)
+    }
+
+    /// The selected text for already-resolved painted ranges, sparing callers
+    /// that also need the ranges from resolving them a second time.
+    pub fn selected_text_for_ranges(&self, ranges: &[(NodeId, usize, usize)]) -> Option<String> {
         if ranges.is_empty() {
             return None;
         }
 
         let mut result = String::new();
         let mut previous: Option<NodeId> = None;
-        let atomic_note_roots = crate::selection_order::atomic_inline_roots(self);
-        for (node_id, start, end) in &ranges {
-            let Some(text) = self.selection_text(*node_id, *start, *end) else {
+        let mut atomic_note_roots: Option<Arc<HashSet<NodeId>>> = None;
+        for &(node_id, start, end) in ranges {
+            let Some(text) = self.selection_text(node_id, start, end) else {
                 continue;
             };
 
             // Ranges arrive in painted order. Keep a space only at the
             // boundary between two inline roots (two paragraphs, say), not
             // between a root and a note layout or an atomic badge inside a
-            // note.
+            // note. Most selections stay inside one root, so build the atomic
+            // root set only when a boundary actually needs it.
             if let Some(previous) = previous
-                && previous != *node_id
+                && previous != node_id
                 && self.is_inline_root_node(previous)
-                && self.is_inline_root_node(*node_id)
-                && !atomic_note_roots.contains(&previous)
-                && !atomic_note_roots.contains(node_id)
+                && self.is_inline_root_node(node_id)
             {
-                result.push(' ');
+                let roots = atomic_note_roots
+                    .get_or_insert_with(|| crate::selection_order::atomic_inline_roots(self));
+                if !roots.contains(&previous) && !roots.contains(&node_id) {
+                    result.push(' ');
+                }
             }
             result.push_str(text);
-            previous = Some(*node_id);
+            previous = Some(node_id);
         }
 
         if result.is_empty() {
