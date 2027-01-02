@@ -4046,11 +4046,9 @@ fn find_text_in_fragment_with<T>(
         return None;
     }
     if let Some(lines) = fragment.lines {
-        let inside = x >= fragment.offset.x - 1.0
-            && x <= fragment.offset.x + fragment.size.width + 1.0
-            && y >= fragment.offset.y - 1.0
+        let y_inside = y >= fragment.offset.y - 1.0
             && y <= fragment.offset.y + fragment.size.height + 1.0;
-        if inside {
+        if y_inside {
             if let Some(node) = doc.get_node(fragment.node) {
                 if let Some(text) = node
                     .element_data()
@@ -4078,42 +4076,90 @@ fn find_text_in_fragment_with<T>(
                             line.metrics().block_min_coord / scale
                         })
                     };
-                    // A fragment's lines are the layout's global ones: shift the point
-                    // by the first line's block offset. A vertical flow's block axis is
-                    // physical x (mirrored for `vertical-rl`) and its extent is the
-                    // inline root's full text block extent, not the fragment's.
-                    let (point_x, point_y) = match text.vertical_text {
-                        Some(vertical) => {
-                            let local_x = x - content_x;
-                            // The fragment owns the slice of the block axis that printed on
-                            // this page; measuring it against the page's right edge would
-                            // put points on every fragment that is not right-aligned there
-                            // several columns to the block-end.
-                            let content_width = (fragment.size.width
-                                - layout.border.left
-                                - layout.border.right
-                                - layout.padding.left
-                                - layout.padding.right)
-                                .max(0.0);
-                            if vertical.block_axis_starts_at_right {
-                                (
-                                    vertical.block_extent - first_top - content_width + local_x,
-                                    y - content_y,
-                                )
-                            } else {
-                                (first_top + local_x, y - content_y)
+                    // Text can paint outside its inline root's border box: a negative
+                    // `text-indent` hangs the first line into the left margin, and hanging
+                    // punctuation can overhang the line end. Check the fragment box first,
+                    // then the actual horizontal extents of the lines it holds so those
+                    // glyphs remain selectable.
+                    let box_inside = x >= fragment.offset.x - 1.0
+                        && x <= fragment.offset.x + fragment.size.width + 1.0;
+                    let line_inside = !box_inside
+                        && text.vertical_text.is_none()
+                        && {
+                            let scale = f64::from(scale).max(f64::MIN_POSITIVE);
+                            let line_start = lines.start as usize;
+                            let line_end = lines.end as usize;
+                            let point_y =
+                                f64::from(y - content_y + first_top) * scale;
+                            let point_x = f64::from(x);
+                            text.layout
+                                .lines()
+                                .skip(line_start)
+                                .take(line_end.saturating_sub(line_start))
+                                .any(|line| {
+                                    let metrics = line.metrics();
+                                    if point_y
+                                        < f64::from(metrics.block_min_coord) - scale
+                                        || point_y
+                                            > f64::from(metrics.block_max_coord) + scale
+                                    {
+                                        return false;
+                                    }
+                                    let inline_start = f64::from(metrics.offset)
+                                        + f64::from(metrics.inline_min_coord)
+                                        - f64::from(metrics.start_hanging_advance);
+                                    let inline_end = f64::from(metrics.offset)
+                                        + f64::from(metrics.inline_max_coord)
+                                        + f64::from(metrics.hanging_advance);
+                                    if !inline_start.is_finite() || !inline_end.is_finite() {
+                                        return false;
+                                    }
+                                    let left =
+                                        f64::from(content_x) + inline_start / scale;
+                                    let right =
+                                        f64::from(content_x) + inline_end / scale;
+                                    point_x >= left - 1.0 && point_x <= right + 1.0
+                                })
+                        };
+                    if box_inside || line_inside {
+                        // A fragment's lines are the layout's global ones: shift the point
+                        // by the first line's block offset. A vertical flow's block axis is
+                        // physical x (mirrored for `vertical-rl`) and its extent is the
+                        // inline root's full text block extent, not the fragment's.
+                        let (point_x, point_y) = match text.vertical_text {
+                            Some(vertical) => {
+                                let local_x = x - content_x;
+                                // The fragment owns the slice of the block axis that printed on
+                                // this page; measuring it against the page's right edge would
+                                // put points on every fragment that is not right-aligned there
+                                // several columns to the block-end.
+                                let content_width = (fragment.size.width
+                                    - layout.border.left
+                                    - layout.border.right
+                                    - layout.padding.left
+                                    - layout.padding.right)
+                                    .max(0.0);
+                                if vertical.block_axis_starts_at_right {
+                                    (
+                                        vertical.block_extent - first_top - content_width
+                                            + local_x,
+                                        y - content_y,
+                                    )
+                                } else {
+                                    (first_top + local_x, y - content_y)
+                                }
                             }
+                            None => (x - content_x, y - content_y + first_top),
+                        };
+                        if let Some(found) = hit(
+                            fragment.node,
+                            text,
+                            lines.start as usize..lines.end as usize,
+                            point_x,
+                            point_y,
+                        ) {
+                            return Some(found);
                         }
-                        None => (x - content_x, y - content_y + first_top),
-                    };
-                    if let Some(found) = hit(
-                        fragment.node,
-                        text,
-                        lines.start as usize..lines.end as usize,
-                        point_x,
-                        point_y,
-                    ) {
-                        return Some(found);
                     }
                 }
             }
