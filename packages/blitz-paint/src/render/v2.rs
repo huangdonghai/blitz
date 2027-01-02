@@ -3,8 +3,10 @@
 //! The v1 painter walks one continuous layout tree and clips it to each band. This painter walks
 //! the fragments the v2 layout produced instead: each box is drawn at the position its fragment
 //! recorded, and each inline root draws only the lines its fragment holds. A line therefore
-//! belongs to exactly one page, and the page's clip is the page area rather than the break point,
-//! so glyph ink that reaches past the line box is not shaved by the cut.
+//! belongs to exactly one page. The page's clip is its sheet — the bleed area, at present the
+//! paper — not the page area: the page area is the layout fragmentainer, so ink that overflows
+//! it (hanging punctuation, ink overflow, boxes positioned into the margin) is painted out to the
+//! sheet's edge, and only boxes that clip their own overflow are cut inside it.
 
 use anyrender::PaintScene;
 use blitz_dom::{BaseDocument, Fragment, LineRange, NodeId};
@@ -93,20 +95,21 @@ pub(crate) fn paint_page(
         );
     }
 
-    // The page area is the fragmentainer. Clipping here, rather than at the break point, is what
-    // lets a line's ink reach the edge of the space the page actually has.
+    // The page area lays the flow out; it is not a paint boundary (CSS Page 3 §3, §7.3). The
+    // page's content is clipped to its sheet — the bleed area once pages have one — so hanging
+    // punctuation and other ink overflow reaches the paper margin instead of being shaved at the
+    // page area's edge. Boxes that clip their own overflow still clip inside the sheet.
     #[cfg(debug_assertions)]
     if std::env::var_os("CUOTUO_DEBUG_V2_PAINT").is_some() {
         eprintln!("v2 paint page {page}: origin {origin:?} paper {paper:?} area {page_area:?}");
     }
-    let page_clip = page_area.intersect(clip);
-    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &page_clip);
+    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &visible);
     let custom_widget_scenes = crate::CustomWidgetSceneMap::new();
     let painter = super::BlitzDomPainter::new(
         doc,
         scale,
-        page_clip.width().max(1.0) as u32,
-        page_clip.height().max(1.0) as u32,
+        visible.width().max(1.0) as u32,
+        visible.height().max(1.0) as u32,
         0.0,
         0.0,
         &custom_widget_scenes,
@@ -128,7 +131,7 @@ pub(crate) fn paint_page(
         sheet.margin.top,
         sheet.area().width,
         scale,
-        page_clip,
+        visible,
         None,
         None,
         &selection,
@@ -143,7 +146,7 @@ pub(crate) fn paint_page(
         sheet.margin.left,
         sheet.margin.top,
         scale,
-        page_clip,
+        visible,
         &selection,
         &mut context,
     );
@@ -395,9 +398,9 @@ fn draw_margin_notes(
 ///
 /// `screen_scroll` is the viewport scroll offset in CSS pixels when the page is a screen
 /// document's viewport page. It pins `position: fixed` boxes to the viewport and enables the
-/// viewport behaviours a continuous flow has but a printed page does not: per-box overflow
-/// clipping, opacity/filter groups and `visibility`. A printed page passes `None`, which keeps
-/// its output the fragment tree's own geometry.
+/// viewport behaviours a continuous flow has but a printed page does not: opacity/filter groups
+/// and `visibility`. A printed page passes `None`. Per-box overflow clipping applies to both:
+/// a page's clip is its sheet, so a box that clips its own content has to do so itself.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn draw_fragment(
@@ -643,12 +646,13 @@ fn draw_fragment(
         frame
     };
 
-    // A screen box that clips its overflow narrows its descendants' clip to its padding box.
-    // The v1 painter draws the same scrollport; the printed path keeps the page clip because a
-    // fragment's own cut is the page's.
+    // A box that clips its overflow narrows its descendants' clip to its padding box, on a
+    // printed page as on screen: the page's own clip is the sheet, so it cannot stand in for a
+    // box's scrollport or `contain: paint`. A fragment's geometry is the part of the box this
+    // page holds, so a box split across pages clips each piece to that piece.
     let mut child_clip = clip;
     let mut content_hidden = clipped_away;
-    if screen && !clipped_away && clips_overflow(doc, fragment.node) {
+    if !clipped_away && clips_overflow(doc, fragment.node) {
         let layout = painted_layout(doc, fragment.node);
         let padding_box = Rect::new(
             f64::from(layout.border.left) * scale,
